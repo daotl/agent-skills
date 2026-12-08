@@ -1,0 +1,8 @@
+{
+  "name": "daotl-agent-skills",
+  "private": true,
+  "packageManager": "aube@2.11.3",
+  "dependencies": {
+    "skills": "1.10.1"
+  }
+}
