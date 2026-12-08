@@ -1,0 +1,30 @@
+# Built-in execute-plan template: do each step with the Compound Engineering skills
+# already installed for the assistant. Select it with `template = "compound-engineering"`
+# in .execute-plan/config.toml. A stage omitted here keeps the generic default.
+
+[stages]
+plan_review = """
+Load the actual ce-doc-review SKILL.md and its referenced procedures from the assistant's normally installed \
+Compound Engineering skills. Run it with mode:non-interactive on the plan. Use the assistant's native subagent \
+dispatch; if required reviewers cannot actually be dispatched, report incomplete coverage instead of replacing \
+them with a solo review. Report it in skills as "compound-engineering <version> (ce-doc-review)", reading the version from the plugin manifest (plugin.json) of the installation the skill was loaded from."""
+
+implement = """
+Load ce-work from the assistant's normally installed Compound Engineering skills. Invoke it with \
+mode:return-to-caller and a concrete work statement limited to this module scope; pass the plan path as the \
+execution argument only when scope is whole-plan. Commit completed units as ce-work directs. Take status from the \
+actual ce-work receipt and set not_published from its standalone_shipping_skipped field. \
+When ce-work reports the module complete, load ce-simplify-code from the same installation and run it with \
+mode:pipeline on this module's changes (the module base in the scope to HEAD), passing each test ce-work relied on \
+as proof-test:<path>. Then rerun the relevant tests and commit any simplification as its own commit before \
+returning; if the tests fail, fix the cause or report the module as failed. If ce-simplify-code is unavailable, \
+report a blocker instead of skipping it. Report both in skills, as "compound-engineering <version> (ce-work)" and \
+"compound-engineering <version> (ce-simplify-code)", reading the version from the plugin manifest (plugin.json) of the \
+installation the skills were loaded from."""
+
+code_review = """
+Load the actual ce-code-review SKILL.md from the assistant's normally installed Compound Engineering skills. \
+Run it with mode:agent base:<the base SHA in the scope file>. Add plan:<review_plan> ONLY when review_plan is \
+non-null; otherwise omit plan: and give every reviewer the active deliverable and acceptance check as its \
+completeness criteria, and do not retain inferred whole-plan omissions. If the assistant cannot dispatch the \
+required reviewers, report incomplete coverage. Report it in skills as "compound-engineering <version> (ce-code-review)", reading the version from the plugin manifest (plugin.json) of the installation the skill was loaded from."""

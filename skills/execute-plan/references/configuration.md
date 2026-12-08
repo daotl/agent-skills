@@ -1,0 +1,70 @@
+# Repository configuration: `.execute-plan/config.toml`
+
+All keys are optional. The file is read from the approved commit, so it must be committed before a plan is approved; approval is refused while `.execute-plan/` has uncommitted changes, and a run cannot modify it.
+
+```toml
+# Where plans and review logs live. When omitted: <docs_root>/plans from
+# .compound-engineering/config.yaml if that file exists, otherwise docs/plans.
+plan_dir = "docs/plans"
+
+# A built-in template from this skill's templates/ directory.
+template = "compound-engineering"
+
+# Extra paths a run may never change, on top of the built-in ones.
+# Top-level keys must come before the first [table].
+protected = ["CLAUDE.md", "deploy/*"]
+
+# Per-step overrides on top of the template or the defaults.
+[stages]
+plan_review = "..."
+implement = "..."
+code_review = "..."
+fix = "..."
+
+# Verification commands the driver runs itself after implementation and after every fix.
+[[verify]]
+paths = ["*.rs", "Cargo.toml", "Cargo.lock"]
+except = ["fuzz/*"]
+run = ["cargo", "test", "--locked"]
+```
+
+## Stages
+
+A stage text says only HOW the assistant should do a step: which skill or method, with which arguments. The workflow always adds the rules of the step (what may be edited, that reviews are read-only, that the implementer commits and the fixer does not, the review scope, the receipt fields), so a stage text cannot switch them off.
+
+| Stage | Default |
+|---|---|
+| `plan_review` | Check the plan yourself for gaps, contradictions, unverifiable steps, missing tests or acceptance checks, and conflicts with the current code. |
+| `implement` | Implement the module yourself, following the conventions of the surrounding code. |
+| `code_review` | Review the patch yourself for bugs, regressions, missing or weak tests and deviations from the plan. |
+| `fix` | Fix the findings yourself. |
+
+The review log records findings, not how the review was done. A clean result is as strong as the review step that was configured.
+
+## Templates
+
+- `compound-engineering`: plan review with `ce-doc-review`, implementation with `ce-work` followed by `ce-simplify-code` on the module's changes before review, code review with `ce-code-review`, using the assistant's normally installed Compound Engineering skills. Nothing is installed, pinned or copied. If a skill is unavailable the step must report a blocker and the run stops.
+
+`python3 <skill directory>/scripts/execute_plan.py templates` lists the templates; `... stage <name>` prints the instruction in effect for one stage in the current repository.
+
+## Verification
+
+Each `[[verify]]` entry runs `run` (an argument list, executed from the repository root without a shell) when any changed path of the active scope matches one of `paths` and none of `except`.
+
+- Patterns are shell-style and matched against the whole repository-relative path. `*` also crosses directories: `ui/*` is everything under `ui/`, `*.rs` is every Rust file, `go.mod` is only the root file.
+- Entries run in file order. The first failing command stops the run.
+- Commands run in the fresh worktree of the run, which has no installed dependencies and no untracked files. A test command that needs dependencies must be preceded by an entry with the same `paths` that installs them (for example `["pnpm", "install", "--frozen-lockfile"]`). A command that needs an untracked file, a secret or a running service does not belong here.
+- A zero-finding review of the same verified commit in the same scope does not run them again; the final whole-plan review checks the combined scope.
+- The driver always runs `git diff --check` on the reviewed range. With no `[[verify]]` entries that is the only check it runs itself; the implementing step is still told to run the relevant tests.
+- Commands come only from this committed file. The driver never runs a command copied from a review or a receipt.
+
+## Protected paths
+
+A run stops if the implementation or a fix changes a protected path. Always protected: the plan directory (plans and review logs), `.execute-plan/`, `.compound-engineering/config.yaml`, `.githooks/` and the root `AGENTS.md`. `protected` adds more, using the same patterns as `[[verify]]` (`*` also crosses directories). The built-in list cannot be shortened; a plan that must change one of those paths has to be carried out by hand.
+
+## Plans
+
+- A plan is `<plan_dir>/<name>-plan.md`. Its plan-review log is `<name>-plan-review.md` and its code-review journal is `<name>-code-review.md`, in the same directory.
+- Each log entry has a `Versions:` line with the `execute-plan` version and a `Review skills:` line; code-review entries for a module also have `Implementation skills:`. The skill lines are what the assistant reported for that step (`none reported` when it loaded none), so they are a record for later reconciliation, not something the driver verifies. A skill used for a fix is named in that entry's `Fix and verification:` text.
+- Numbered unit headings such as `### U1. ...` must each be assigned to exactly one module. Plans without them use distinct deliverable names, or one `whole-plan` module.
+- A plan may fix the grouping with a comment: `<!-- plan-modules: U1,U3 U2 -->` (modules separated by spaces, units by commas).

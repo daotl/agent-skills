@@ -1,2 +1,26 @@
 [tools]
 node = "26"
+# The execute-plan skill's driver and tests: Python 3.11+ and uv for the isolated smoke test.
+python = "latest"
+uv = "latest"
+
+# The execute-plan workflow runs on Archon. Use the official CLI asset, never the server
+# or one of the provider binaries.
+[tools."github:coleam00/Archon"]
+version = "0.18.0"
+matching_regex = "^archon-(darwin|linux|windows)-"
+bin = "archon"
+
+[env]
+ARCHON_TELEMETRY_DISABLED = "1"
+
+[tasks.execute-plan-check]
+description = "Run the execute-plan driver unit tests and validate its Archon workflow (no model calls)"
+run = [
+  "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/execute-plan/tests",
+  "archon validate workflows execute-plan --workflow-source skills/execute-plan/assets",
+]
+
+[tasks.execute-plan-smoke]
+description = "Run execute-plan against a disposable repository with real Archon and Git and synthetic agents"
+run = "PYTHONDONTWRITEBYTECODE=1 uvx --from xonsh --with pyyaml xonsh --no-rc skills/execute-plan/tests/smoke.xsh"
