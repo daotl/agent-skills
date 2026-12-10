@@ -159,6 +159,35 @@ def checks():
     return rules
 
 
+def archon_json(env, *args):
+    result = subprocess.run(['archon', 'project', *args, '--json'], capture_output=True, text=True, env=env)
+    if result.returncode:
+        try:
+            error = json.loads(result.stdout).get('error')
+        except json.JSONDecodeError:
+            error = None
+        raise ValueError(error or result.stderr.strip() or f'Archon project {args[0]} failed ({result.returncode})')
+    return json.loads(result.stdout)
+
+
+def archon_project(common, primary, env):
+    def same_repo(project):
+        cwd = project.get('default_cwd')
+        if project.get('kind') != 'repo' or not cwd or not Path(cwd).is_dir():
+            return False
+        result = subprocess.run(['git', '-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                                capture_output=True, text=True)
+        return result.returncode == 0 and Path(result.stdout.rstrip('\n')).resolve() == common
+
+    # A linked worktree registered by an older driver is still this repository.
+    projects = [p for p in archon_json(env, 'list')['projects'] if same_repo(p)]
+    require(len(projects) <= 1, f'multiple Archon projects reference the same Git repository: {primary}')
+    # Let Archon apply its own remote identity rules and reject registration in a different clone.
+    project = projects[0] if projects else archon_json(env, 'add', str(primary))['project']
+    require(same_repo(project) and project.get('id'), f'Archon project is not registered to this Git repository: {primary}')
+    return project['id']
+
+
 def approve(name, approved_rev):
     require(not git('branch', '--show-current').startswith('execute-plan/'), 'never re-dispatch an implementation checkout')
     plan = plan_path(name)
@@ -177,13 +206,19 @@ def approve(name, approved_rev):
     subprocess.run(['archon', 'validate', 'workflows', 'execute-plan', '--workflow-source', str(WORKFLOWS)], check=True, env=env)
     # A named, single-use branch is also the atomic duplicate-dispatch guard.
     ref = branch(plan, rev)
-    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir'))
-    workspace = common.parent.parent / (common.parent.name + '-execute-plan-runs') / ref.split('/')[1]
+    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
+    main_entry = git('worktree', 'list', '--porcelain', '-z').split('\0')
+    require('bare' not in main_entry[1:main_entry.index('')], 'execute-plan requires a main checkout, not a bare repository')
+    primary = Path(main_entry[0].removeprefix('worktree ')).resolve()
+    project = archon_project(common, primary, env)
+    workspace = primary.parent / (primary.name + '-execute-plan-runs') / ref.split('/')[1]
     workspace.parent.mkdir(parents=True, exist_ok=True)
     git('worktree', 'add', '-b', ref, str(workspace), rev)
+    require(git('-C', str(workspace), 'rev-parse', 'HEAD') == rev, 'worktree HEAD does not match the approved revision')
     print(f'Isolated checkout: {workspace}\nBranch: {ref}', flush=True)
-    subprocess.run(['archon', 'workflow', 'run', 'execute-plan', '--cwd', str(workspace), '--workflow-source', str(WORKFLOWS),
-                    '--no-worktree', '--input', f'plan={plan}', '--input', f'rev={rev}', '--input', f'home={HOME}'],
+    subprocess.run(['archon', 'workflow', 'run', 'execute-plan', '--project', project, '--cwd', str(workspace),
+                    '--no-worktree', '--workflow-source', str(WORKFLOWS),
+                    '--input', f'plan={plan}', '--input', f'rev={rev}', '--input', f'home={HOME}'],
                    check=True, env=env)
 
 

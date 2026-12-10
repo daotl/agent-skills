@@ -2,7 +2,7 @@
 name: execute-plan
 description: Execute a human-approved implementation plan as reviewed local Git commits - plan review until clean, implementation module by module, a code review loop per module, and a whole-plan review for multi-module plans. Use when a human approves a specific committed plan and revision for implementation, or asks to execute or run an approved plan. Never pushes, opens a PR or deploys.
 metadata:
-  version: "0.1.0"
+  version: "0.1.1"
 ---
 
 # execute-plan
@@ -28,7 +28,8 @@ python3 <this skill's directory>/scripts/execute_plan.py approve <plan-path> <ap
 
 - `<plan-path>` is `<plan_dir>/<name>-plan.md`, committed, with no uncommitted edits.
 - `<approved-full-commit-sha>` must be the current `HEAD`.
-- The command creates branch `execute-plan/<id>` and a sibling worktree `<repo>-execute-plan-runs/<id>` from that exact commit, then runs the workflow there. The current checkout and its untracked files are not used.
+- Before creating a run worktree, the driver reuses the Archon project for the same Git common directory, even if it was registered from a linked worktree. On first use it registers the main checkout, not the run worktree. If Archon has registered the same remote to a different clone, approval stops without moving the registration or creating a run worktree.
+- The driver creates branch `execute-plan/<id>` and a sibling worktree `<repo>-execute-plan-runs/<id>` from the approved commit and checks its full SHA. It passes the registered ID with `--project` and executes in the new worktree with `--cwd` and `--no-worktree`. The workflow does not run in the registered checkout or see its untracked files.
 - The branch name is derived from the plan and revision, so the same approval cannot start twice.
 
 While it runs, do not drive the review loops by hand in parallel. Inside an `execute-plan/*` worktree never start another run: Archon owns the active one. Do not push, merge or open a PR as part of this workflow.
@@ -47,4 +48,4 @@ Report the stop to the human with the checkout path and branch that the command 
 
 ## Checking the skill itself
 
-From a checkout of the repository that ships this skill: `mise run execute-plan-check` (unit tests and workflow validation) and `mise run execute-plan-smoke` (real Archon and Git in a disposable repository, with synthetic agents in place of the prompts). Neither calls a model.
+From a checkout of the repository that ships this skill, run `mise run execute-plan-check` for unit tests and workflow validation. Run `mise run execute-plan-smoke` to verify that real Archon and Git can run successive approved revisions in separate worktrees under one project, reuse a legacy worktree registration, and reject a different clone. The smoke test uses synthetic agents; neither check calls a model.
