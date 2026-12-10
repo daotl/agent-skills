@@ -1,6 +1,6 @@
 ---
 name: execute-plan-setup
-description: Prepare a repository for the execute-plan workflow - install what it needs (Python 3.11+, the Archon CLI) through the repository's mise.toml, then configure which skill or method does each step (plan review, implementation, code review, fixes), where plans live, which verification commands the driver runs and which paths a run may not change. Use when setting up execute-plan in a repository, when its dependencies are missing, when the user wants a step to use a specific skill, or when they ask to switch to or away from a built-in template such as compound-engineering.
+description: Prepare a repository for the execute-plan workflow - install what it needs (Python 3.11+, Bun 1.3+, the Archon CLI) through the repository's mise.toml, then configure which skill or method does each step (plan review, implementation, code review, fixes), where plans live, which verification commands the driver runs and which paths a run may not change. Use when setting up execute-plan in a repository, when its dependencies are missing, when the user wants a step to use a specific skill, or when they ask to switch to or away from a built-in template such as compound-engineering.
 ---
 
 # execute-plan setup
@@ -13,7 +13,7 @@ Your job has two parts: make the dependencies available through the repository's
 
 ## 1. Install the dependencies
 
-`execute-plan` needs Git, Python 3.11 or newer and the Archon CLI. Git is a host prerequisite. Python and Archon are installed by [mise](https://mise.jdx.dev/) from the repository's `mise.toml`, so every checkout and worktree of the repository gets the same versions.
+`execute-plan` needs Git, Python 3.11+, Bun 1.3+ and the Archon CLI. Git is a host prerequisite. Python, Bun and Archon are installed by [mise](https://mise.jdx.dev/) from the repository's `mise.toml`, so every checkout and worktree of the repository gets the same versions.
 
 1. Check what is already there, from the repository root:
 
@@ -21,16 +21,19 @@ Your job has two parts: make the dependencies available through the repository's
    git --version
    mise --version
    mise exec -- python3 -c 'import sys; print(sys.version_info >= (3, 11))'
+   mise exec -- bun --version
    mise exec -- archon --version
    ```
 
-   If `mise` itself is missing, do not install it. Tell the user it is required, point to the mise installation guide, and stop. If Python 3.11+ and Archon both already resolve, skip to step 4.
+   If `mise` itself is missing, do not install it. Tell the user it is required, point to the mise installation guide, and stop. If Python 3.11+, Bun 1.3+ and Archon already resolve, skip to step 4.
 
 2. Edit the `mise.toml` at the repository root (create it if the repository has none). Add only what is missing and leave every other entry as it is:
 
    ```toml
    [tools]
    python = "latest"   # only if no Python 3.11+ resolves; keep an existing pin that is 3.11 or newer
+
+   bun = "1.3.12"     # only if Bun 1.3+ is missing; used for YAML and URL parsing
 
    # Archon runs the execute-plan workflow. Use the official CLI asset, never the server
    # or one of the provider binaries.

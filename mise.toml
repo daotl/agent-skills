@@ -1,5 +1,6 @@
 [tools]
 node = "26"
+bun = "1.3.12"  # Archon-compatible YAML and URL parsing in the approval preflight
 # The execute-plan skill's driver and tests: Python 3.11+ and uv for the isolated smoke test.
 python = "latest"
 uv = "latest"
@@ -18,7 +19,7 @@ ARCHON_TELEMETRY_DISABLED = "1"
 description = "Run the execute-plan driver unit tests and validate its Archon workflow (no model calls)"
 run = [
   "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/execute-plan/tests",
-  "archon validate workflows execute-plan --workflow-source skills/execute-plan/assets",
+  "DATABASE_URL='' archon validate workflows execute-plan --workflow-source skills/execute-plan/assets",
 ]
 
 [tasks.execute-plan-smoke]

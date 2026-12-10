@@ -2,7 +2,7 @@
 name: execute-plan
 description: Execute a human-approved implementation plan as reviewed local Git commits - plan review until clean, implementation module by module, a code review loop per module, and a whole-plan review for multi-module plans. Use when a human approves a specific committed plan and revision for implementation, or asks to execute or run an approved plan. Never pushes, opens a PR or deploys.
 metadata:
-  version: "0.1.0"
+  version: "0.1.1"
 ---
 
 # execute-plan
@@ -27,15 +27,18 @@ python3 <this skill's directory>/scripts/execute_plan.py approve <plan-path> <ap
 ```
 
 - `<plan-path>` is `<plan_dir>/<name>-plan.md`, committed, with no uncommitted edits.
-- `<approved-full-commit-sha>` must be the current `HEAD`.
-- The command creates branch `execute-plan/<id>` and a sibling worktree `<repo>-execute-plan-runs/<id>` from that exact commit, then runs the workflow there. The current checkout and its untracked files are not used.
+- `<approved-full-commit-sha>` must be the current `HEAD`. Run `approve` from a normal checkout, not an environment that overrides Git’s repository, worktree, index, namespace, or object store (as Git hooks may do). The driver refuses these overrides rather than passing them to the run worktree.
+- The approved commit’s `.archon/config.yaml` selects the remote with `worktree.remote`; without it, the driver uses `origin` or the sole remote. If the choice is ambiguous, set `worktree.remote` explicitly. The working copy must select the same repository as the approved commit. If the commit supplies `.archon/config.yaml`, it must be a regular file in a tracked directory, not a symlink. A relative local remote must still name that repository from the planned run directory; if not, use an absolute path or `file:` URL. These checks run before project registration or branch creation.
+- The registered path must still be a Git checkout root in the same Git common directory. A linked worktree backed by a bare repository qualifies; an ordinary subdirectory left behind by a moved checkout does not. If there is one verified root, a retired nested registration for a different, known remote does not block it. If the retired path is the only candidate, or its ownership cannot be established, approval stops. A matching remote owned by another clone stops approval; neither registration is moved. An unrelated legacy registration with no stored URL whose checkout cannot be read produces a warning, not a veto. The selected project must still be verifiable. On first registration the main and approving checkouts must select the same repository.
+- On first use the driver registers the main working checkout, never the Git metadata directory or the run worktree. With `--separate-git-dir`, start the first approval from the main checkout if Git cannot identify it from a linked worktree. For a bare repository with no main checkout, register a stable working checkout once with `archon project add <checkout>` before approving.
+- The driver creates branch `execute-plan/<id>` and a sibling worktree `<repo>-execute-plan-runs/<id>` from the approved commit and checks its full SHA and effective remote in the new worktree before starting Archon. It passes the registered ID with `--project` and executes in the new worktree with `--cwd` and `--no-worktree`. The workflow does not run in the registered checkout or see its untracked files.
 - The branch name is derived from the plan and revision, so the same approval cannot start twice.
 
 While it runs, do not drive the review loops by hand in parallel. Inside an `execute-plan/*` worktree never start another run: Archon owns the active one. Do not push, merge or open a PR as part of this workflow.
 
 ## Requirements
 
-- Git, Python 3.11 or newer, and the Archon CLI on `PATH`, with an assistant configured in Archon (`archon setup`, or `archon ai default <provider> [model]`). The `execute-plan-setup` skill installs the missing ones through the repository's `mise.toml`.
+- Git, Python 3.11+, Bun 1.3+ (for the approval preflight), and the Archon CLI on `PATH`, with an assistant configured in Archon (`archon setup`, or `archon ai default <provider> [model]`). The `execute-plan-setup` skill installs the missing ones through the repository's `mise.toml`.
 - Nothing from this skill has to be copied into the repository. The driver, the workflow and the templates are read from this skill's directory at the version installed when the run starts.
 - Optional repository settings in `.execute-plan/config.toml`; see `references/configuration.md`, or use the `execute-plan-setup` skill to write them. With no configuration every step is a plain instruction to the assistant, no skill is required, and only Git whitespace checks are run as verification.
 
@@ -47,4 +50,4 @@ Report the stop to the human with the checkout path and branch that the command 
 
 ## Checking the skill itself
 
-From a checkout of the repository that ships this skill: `mise run execute-plan-check` (unit tests and workflow validation) and `mise run execute-plan-smoke` (real Archon and Git in a disposable repository, with synthetic agents in place of the prompts). Neither calls a model.
+From a checkout of the repository that ships this skill, run `mise run execute-plan-check` for the driver tests, real Archon registration and intake checks, and workflow validation. Run `mise run execute-plan-smoke` to verify that real Archon and Git can run successive approved revisions in separate worktrees under one project, reuse a legacy worktree registration, and reject a different clone. The Python and smoke fixtures discard inherited Git settings before the first Git command, so hook-provided indexes and object stores are not used. Real Archon runs in those fixtures use SQLite in a temporary `ARCHON_HOME`, not the caller’s `DATABASE_URL`. The smoke test uses synthetic agents; neither check calls a model.

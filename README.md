@@ -16,8 +16,8 @@ The `skills` CLI is the published package from [vercel-labs/skills](https://gith
 
 ## Skills
 
-- [`execute-plan`](skills/execute-plan/SKILL.md): execute a human-approved implementation plan as reviewed local Git commits. It fixes the process (plan review, module-by-module implementation, a review loop per module, a whole-plan review for multi-module plans) and leaves the method of each step to repository configuration. Requires Git, Python 3.11+ and the [Archon](https://github.com/coleam00/Archon) CLI.
-- [`execute-plan-setup`](skills/execute-plan-setup/SKILL.md): prepare a repository for `execute-plan`: install Python and the Archon CLI through the repository's `mise.toml`, then write `.execute-plan/config.toml` (step methods, plan directory, verification commands, protected paths).
+- [`execute-plan`](skills/execute-plan/SKILL.md): execute a human-approved implementation plan as reviewed local Git commits. It fixes the process (plan review, module-by-module implementation, a review loop per module, a whole-plan review for multi-module plans) and leaves the method of each step to repository configuration. Requires Git, Python 3.11+, Bun 1.3+ and the [Archon](https://github.com/coleam00/Archon) CLI.
+- [`execute-plan-setup`](skills/execute-plan-setup/SKILL.md): prepare a repository for `execute-plan`: install Python, Bun and the Archon CLI through the repository's `mise.toml`, then write `.execute-plan/config.toml` (step methods, plan directory, verification commands, protected paths).
 
 Checks for `execute-plan`, neither of which calls a model:
 

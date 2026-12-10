@@ -159,7 +159,88 @@ def checks():
     return rules
 
 
+def archon_json(env, *args):
+    result = subprocess.run(['archon', 'project', *args, '--json'], capture_output=True, text=True, env=env)
+    if result.returncode:
+        try:
+            error = json.loads(result.stdout).get('error')
+        except json.JSONDecodeError:
+            error = None
+        raise ValueError(error or result.stderr.strip() or f'Archon project {args[0]} failed ({result.returncode})')
+    return json.loads(result.stdout)
+
+
+def git_path(cwd, flag):
+    result = subprocess.run(['git', '-C', str(cwd), 'rev-parse', '--path-format=absolute', flag],
+                            capture_output=True, text=True)
+    if result.returncode == 0:
+        return Path(result.stdout.rstrip('\n')).resolve()
+
+
+def main_checkout(common):
+    # The first worktree record may name a bare or separate metadata directory. Only a
+    # working tree using the common directory as its *own* git dir can be the primary.
+    listed = git('worktree', 'list', '--porcelain', '-z').split('\0', 1)[0].removeprefix('worktree ')
+    for candidate in (Path.cwd(), listed):
+        root = git_path(candidate, '--show-toplevel')
+        if root and git_path(root, '--absolute-git-dir') == common:
+            return root
+    return None
+
+
+def project_identity(args, env):
+    try:
+        result = subprocess.run(['bun', '--no-env-file', '--config=' + os.devnull, 'project_identity.mjs'],
+                                cwd=HOME / 'scripts', env=env, input=json.dumps(args), capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        raise ValueError('execute-plan approval needs Bun 1.3+ on PATH; run execute-plan-setup') from exc
+    require(result.returncode == 0, result.stderr.strip() or 'cannot verify Archon remote ownership')
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    return json.loads(result.stdout)
+
+
+def shares_git_dir(project, common):
+    cwd = Path(project['default_cwd'])
+    return cwd.is_absolute() and cwd.is_dir() and git_path(cwd, '--git-common-dir') == common
+
+
+def is_checkout_root(project):
+    cwd = Path(project['default_cwd'])
+    return git_path(cwd, '--show-toplevel') == cwd.resolve()
+
+
+def archon_project(common, primary, workspace, rev, env):
+    repos = [p for p in archon_json(env, 'list')['projects'] if p['kind'] == 'repo']
+    matches, stale = [], []
+    for repo in repos:
+        if shares_git_dir(repo, common):
+            (matches if is_checkout_root(repo) else stale).append(repo)
+    require(len(matches) <= 1, f'multiple Archon projects reference the same Git repository: {common}')
+    project = matches[0] if matches else None
+    # Git can find our metadata from a retired nested checkout. Never reuse that row.
+    # With a valid match, its saved URL can still prove or exclude a conflict below.
+    for row in stale:
+        require(project and row.get('repository_url'), f'registered path is not a Git checkout root: {row["default_cwd"]}')
+    require(project or primary, 'cannot identify a main checkout for first registration; approve from the main checkout '
+            'or explicitly register a stable checkout with archon project add')
+    # Archon's config view omits worktree.remote. Resolve it before any project add or worktree add.
+    expected = project_identity({'cwd': str(Path.cwd()), 'primary': str(primary) if primary else None,
+                                 'workspace': str(workspace), 'rev': rev,
+                                 'matchId': project['id'] if project else None, 'repos': repos}, env)
+    if not project:
+        project = archon_json(env, 'add', str(primary))['project']
+        require(project['kind'] == 'repo' and shares_git_dir(project, common) and is_checkout_root(project),
+                f'Archon project is not registered to this Git repository: {primary}')
+    require(project.get('id'), 'Archon returned no project ID')
+    return project['id'], expected
+
+
 def approve(name, approved_rev):
+    # -C and --cwd do not override a caller-supplied index, worktree or object database.
+    routing = {'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+               'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'} & os.environ.keys()
+    require(not routing, 'approve from a normal checkout without Git repository overrides: ' + ', '.join(sorted(routing)))
     require(not git('branch', '--show-current').startswith('execute-plan/'), 'never re-dispatch an implementation checkout')
     plan = plan_path(name)
     for step in STAGES:
@@ -177,13 +258,20 @@ def approve(name, approved_rev):
     subprocess.run(['archon', 'validate', 'workflows', 'execute-plan', '--workflow-source', str(WORKFLOWS)], check=True, env=env)
     # A named, single-use branch is also the atomic duplicate-dispatch guard.
     ref = branch(plan, rev)
-    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir'))
-    workspace = common.parent.parent / (common.parent.name + '-execute-plan-runs') / ref.split('/')[1]
+    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
+    primary = main_checkout(common)
+    anchor = primary or common
+    workspace = anchor.parent / (anchor.name + '-execute-plan-runs') / ref.split('/')[1]
+    project, expected = archon_project(common, primary, workspace, rev, env)
     workspace.parent.mkdir(parents=True, exist_ok=True)
     git('worktree', 'add', '-b', ref, str(workspace), rev)
     print(f'Isolated checkout: {workspace}\nBranch: {ref}', flush=True)
-    subprocess.run(['archon', 'workflow', 'run', 'execute-plan', '--cwd', str(workspace), '--workflow-source', str(WORKFLOWS),
-                    '--no-worktree', '--input', f'plan={plan}', '--input', f'rev={rev}', '--input', f'home={HOME}'],
+    require(git('-C', str(workspace), 'rev-parse', 'HEAD') == rev, 'worktree HEAD does not match the approved revision')
+    require(project_identity({'executionCwd': str(workspace)}, env) == expected,
+            'run worktree remote does not match the approved remote; workflow not started')
+    subprocess.run(['archon', 'workflow', 'run', 'execute-plan', '--project', project, '--cwd', str(workspace),
+                    '--no-worktree', '--workflow-source', str(WORKFLOWS),
+                    '--input', f'plan={plan}', '--input', f'rev={rev}', '--input', f'home={HOME}'],
                    check=True, env=env)
 
 

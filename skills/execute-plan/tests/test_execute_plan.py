@@ -5,12 +5,16 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from fixture_env import isolate_fixture_env
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d  # noqa: E402
 
 
 class ExecutePlanTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        isolate_fixture_env(os.environ)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         old = Path.cwd()
@@ -218,7 +222,7 @@ class ExecutePlanTest(unittest.TestCase):
         before = d.git('worktree', 'list', '--porcelain')
         # Use the actual CLI to reject the malformed definition without running a model.
         with patch.object(d, 'WORKFLOWS', source), \
-                patch.dict(os.environ, ARCHON_HOME=str(self.out / 'archon'), ARCHON_TELEMETRY_DISABLED='1'):
+                patch.dict(os.environ, DATABASE_URL='', ARCHON_HOME=str(self.out / 'archon'), ARCHON_TELEMETRY_DISABLED='1'):
             with self.assertRaises(d.subprocess.CalledProcessError):
                 d.approve(str(self.plan), self.sha)
         self.assertEqual(d.git('worktree', 'list', '--porcelain'), before)
