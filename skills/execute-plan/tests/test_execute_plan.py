@@ -41,9 +41,12 @@ class ExecutePlanTest(unittest.TestCase):
         self.addCleanup(mod.stop)
         d.init()
 
+    def finish_plan(self, sha, report):
+        return d.finish('plan', sha, d.review_receipt('plan', sha, report))
+
     def report(self, **changes):
         return dict({'coverage_complete': True, 'findings': [], 'blockers': [],
-                     'summary': 'checked scope'}, **changes)
+                     'summary': 'checked scope', 'skills': []}, **changes)
 
     def test_plan_directory_follows_docs_root(self):
         self.assertEqual(d.plan_dir(), Path('docs/dev/plans'))
@@ -85,13 +88,13 @@ class ExecutePlanTest(unittest.TestCase):
 
     def test_review_log_records_versions(self):
         self.assertRegex(d.version(), r'^\d+\.\d+\.\d+$')
-        d.finish('plan', d.begin('plan'), self.report(skills=['compound-engineering 3.40.0\n(ce-doc-review)']))
+        self.finish_plan(d.begin('plan'), self.report(skills=['compound-engineering 3.40.0\n(ce-doc-review)']))
         log = Path(str(self.plan).replace('-plan.md', '-plan-review.md')).read_text()
         self.assertIn(f'Versions: execute-plan {d.version()}\n'
                       'Review skills: compound-engineering 3.40.0 (ce-doc-review)\n', log)
         self.assertNotIn('Implementation skills', log)
         with self.assertRaisesRegex(ValueError, 'skills'):
-            d.finish('plan', d.begin('plan'), self.report(skills='ce'))
+            self.finish_plan(d.begin('plan'), self.report(skills='ce'))
 
     def test_code_review_log_records_implementation_skills(self):
         path, reviewed = self.start_review()
@@ -119,13 +122,200 @@ class ExecutePlanTest(unittest.TestCase):
     def test_plan_rounds_and_stale_replay(self):
         sha = d.begin('plan')
         self.plan.write_text(self.plan.read_text() + 'detail\n')
-        self.assertEqual(d.finish('plan', sha, self.report(findings=['missing detail'])), 'again')
+        self.assertEqual(self.finish_plan(sha, self.report(findings=['missing detail'])), 'again')
         files = d.git('show', '--pretty=', '--name-only', 'HEAD').splitlines()
         self.assertEqual(set(files), {str(self.plan), str(self.plan).replace('-plan.md', '-plan-review.md')})
         with self.assertRaises(ValueError):
             d.finish('plan', sha, self.report())
-        self.assertEqual(d.finish('plan', d.begin('plan'), self.report()), 'clean')
+        self.assertEqual(self.finish_plan(d.begin('plan'), self.report()), 'clean')
         self.assertEqual(len(d.git('show', '--pretty=', '--name-only', 'HEAD').splitlines()), 1)
+
+    def test_mixed_recovery_preserves_draft_and_rejects_stale_replacement(self):
+        sha = d.begin('plan')
+        self.plan.write_text('corrected draft\n')
+        mixed = self.report(missing_tasks=['whole-plan: transport'], decisions=['choose API'])
+        with self.assertRaisesRegex(ValueError, 'recovery'):
+            d.review_receipt('plan', sha, mixed)
+        record = d.load('recovery')
+        self.assertEqual(record['report'], mixed)
+        self.assertEqual(self.plan.read_text(), 'corrected draft\n')
+        fresh = self.report(findings=['corrected ambiguity'], missing_tasks=[], decisions=[], prerequisites=[])
+        with self.assertRaisesRegex(ValueError, 'blocked review'):
+            d.begin('plan')
+        token = d.recovery_context()
+        with self.assertRaisesRegex(ValueError, 'prerequisites'):
+            d.supply_review(token, {**fresh, 'prerequisites': ['restore authentication']})
+        Path('unrelated').touch()
+        with self.assertRaisesRegex(ValueError, 'outside'):
+            d.supply_review(token, fresh)
+        Path('unrelated').unlink()
+        d.supply_review(token, fresh)
+        self.assertEqual(d.begin('plan'), sha)
+        self.assertIn('Do not edit', d.workflow_stage('plan_review'))
+        effective = d.review_receipt('plan', sha, fresh)
+        self.assertEqual(effective, {**fresh, '_recovery_token': token})
+        self.plan.write_text('another draft\n')
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            d.finish('plan', sha, effective)
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            d.review_receipt('plan', sha, fresh)
+        self.assertEqual(d.head(), sha)
+
+    def test_recovery_does_not_override_live_receipts(self):
+        _, sha = self.start_review()
+        d.implemented(dict(status='complete', not_published=True, verification='checked'))
+        fresh = self.report(missing_tasks=[], decisions=[], prerequisites=[])
+        with self.assertRaises(ValueError):
+            d.review_receipt('code', sha, {**fresh, 'missing_tasks': ['offline']})
+        d.supply_review(d.recovery_context(), fresh)
+        for failed in (dict(status='blocked', not_published=True), dict(status='complete', not_published=False)):
+            with self.assertRaisesRegex(ValueError, 'implementation blocked'):
+                d.implemented({**failed, 'verification': 'new evidence'})
+        blocked = {**fresh, 'decisions': ['new question']}
+        with self.assertRaisesRegex(ValueError, 'blocked'):
+            d.review_receipt('code', sha, blocked)
+        self.assertEqual(d.load('recovery')['report'], blocked)
+        self.assertFalse(d.file_for('replacement').exists())
+
+    def test_recovery_after_draft_without_receipt(self):
+        sha = d.begin('plan')
+        self.plan.write_text('interrupted edit')
+        with self.assertRaisesRegex(ValueError, 'recovery'):
+            d.begin('plan')
+        self.assertEqual(d.load('recovery')['sha'], sha)
+        self.assertEqual(self.plan.read_text(), 'interrupted edit')
+        self.assertFalse(d.file_for('replacement').exists())
+
+    def test_bound_plan_receipt_rejects_changed_draft(self):
+        sha = d.begin('plan')
+        self.plan.write_text('reviewed draft')
+        report = d.review_receipt('plan', sha, self.report(findings=['correction']))
+        self.plan.write_text('unreviewed draft')
+        with self.assertRaisesRegex(ValueError, 'draft changed'):
+            d.finish('plan', sha, report)
+        self.assertEqual(d.head(), sha)
+        self.assertEqual(self.plan.read_text(), 'unreviewed draft')
+
+    def test_bound_implementation_replay_requires_scope_base_and_head(self):
+        _, sha = self.start_review()
+        d.implemented(dict(status='complete', not_published=True, verification='checks passed'))
+        self.assertEqual(d.implementation_route(), 'review')
+        ctx = d.load('scope')
+        d.store('scope', {**ctx, 'base': sha})
+        with self.assertRaises(ValueError):
+            d.implementation_route()
+        d.store('scope', ctx)
+        d.git('commit', '--allow-empty', '-qm', 'changed HEAD')
+        with self.assertRaises(ValueError):
+            d.implementation_route()
+
+    def test_plan_commit_rejects_superseded_receipts_before_staging(self):
+        sha = d.begin('plan')
+        self.plan.write_text('corrected draft')
+        report = self.report(findings=['corrected'], decisions=[], missing_tasks=[], prerequisites=[])
+        ordinary = d.review_receipt('plan', sha, report)
+        with self.assertRaisesRegex(ValueError, 'recovery'):
+            d.begin('plan')
+        index = d.git('write-tree')
+        with self.assertRaisesRegex(ValueError, 'review'):
+            d.finish('plan', sha, ordinary)
+        token = d.recovery_context()
+        d.supply_review(token, report)
+        replaced = d.review_receipt('plan', sha, report)
+        d.supply_review(token, {**report, 'findings': ['different correction']})
+        with self.assertRaisesRegex(ValueError, 'review'):
+            d.finish('plan', sha, replaced)
+        self.assertEqual((d.head(), d.git('write-tree')), (sha, index))
+        self.assertFalse(d.file_for('plan-commit').exists())
+
+    def test_journal_filter_that_erases_receipt_cannot_commit(self):
+        Path('.git/info/attributes').write_text('*-review.md filter=empty\n')
+        d.git('config', 'filter.empty.clean', "sed -e 'd'")
+        with self.assertRaisesRegex(ValueError, 'journal'):
+            self.finish_plan(d.begin('plan'), self.report())
+        self.assertEqual(d.head(), self.sha)
+
+    def test_finalize_rejects_unreviewed_index_mode(self):
+        d.git('config', 'core.filemode', 'false')
+        sha = d.begin('plan')
+        self.plan.write_text('clarified')
+        report = d.review_receipt('plan', sha, self.report(findings=['clarified']))
+        d.git('update-index', '--chmod=+x', '--', str(self.plan))
+        with self.assertRaisesRegex(ValueError, 'mode'):
+            d.finish('plan', sha, report)
+        self.assertEqual(d.head(), sha)
+
+    def test_finalize_interrupted_clean_commit(self):
+        sha = d.begin('plan')
+        commit = d.commit_review
+        def interrupt(*args, **kwargs):
+            commit(*args, **kwargs)
+            raise KeyboardInterrupt
+        with patch.object(d, 'commit_review', side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.finish_plan(sha, self.report())
+        landed = d.head()
+        self.assertNotEqual(landed, sha)
+        Path('unrelated').touch()
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            d.plan_route()
+        Path('unrelated').unlink()
+        self.assertEqual(d.plan_route(), 'clean')
+        self.assertEqual(d.plan_route(), 'clean')
+        self.assertFalse(d.file_for('plan-start').exists())
+        self.assertEqual(d.head(), landed)
+
+    def test_finalize_rejects_different_commit_with_expected_parent_and_subject(self):
+        sha = d.begin('plan')
+        d.store('plan-commit', {'parent': sha, 'tree': d.git('rev-parse', 'HEAD^{tree}'),
+                                'subject': 'plan review (plan): no findings', 'result': 'clean'})
+        Path('unreviewed').touch()
+        d.git('add', 'unreviewed')
+        d.git('commit', '-qm', 'plan review (plan): no findings')
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            d.plan_route()
+        self.assertTrue(d.file_for('plan-start').exists())
+
+    def test_finalize_reports_legacy_workflow_mismatch(self):
+        with self.assertRaisesRegex(ValueError, 'original skill version'):
+            d.finish('plan', d.begin('plan'), self.report())
+
+    def test_checkpoint_refuses_new_head_in_clean_tree(self):
+        sha = d.begin('plan')
+        original = d.load('plan-start')
+        d.git('commit', '--allow-empty', '-qm', 'unexpected commit')
+        with self.assertRaisesRegex(ValueError, 'HEAD changed'):
+            d.begin('plan')
+        self.assertNotEqual(d.head(), sha)
+        self.assertEqual(d.load('plan-start'), original)
+
+    def test_checkpoint_survives_between_receipt_and_commit(self):
+        sha = d.begin('plan')
+        self.plan.write_text('clarified draft')
+        report = self.report(findings=['clarified'], missing_tasks=[], decisions=[], prerequisites=[])
+        d.review_receipt('plan', sha, report)
+        with self.assertRaisesRegex(ValueError, 'recovery'):
+            d.begin('plan')
+        self.assertEqual(d.load('recovery')['report'], report)
+        d.supply_review(d.recovery_context(), report)
+        reviewed = d.begin('plan')
+        self.assertEqual(d.finish('plan', reviewed, d.review_receipt('plan', reviewed, report)), 'again')
+        self.assertFalse(d.file_for('plan-start').exists())
+        self.assertEqual(d.begin('plan'), d.head())
+
+    def test_checkpoint_rejects_nonreplayable_replacement(self):
+        sha = d.begin('plan')
+        report = self.report(missing_tasks=[], decisions=[], prerequisites=[])
+        with self.assertRaises(ValueError):
+            d.review_receipt('plan', sha, {**report, 'blockers': ['question']})
+        token = d.recovery_context()
+        for key in report:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                d.supply_review(token, {k: v for k, v in report.items() if k != key})
+        with self.assertRaisesRegex(ValueError, 'extra'):
+            d.supply_review(token, {**report, 'extra': True})
+        with self.assertRaisesRegex(ValueError, 'object'):
+            d.supply_review(token, [])
+        self.assertFalse(d.file_for('replacement').exists())
 
     def test_fail_closed(self):
         sha = d.begin('plan')
@@ -272,11 +462,11 @@ class ExecutePlanTest(unittest.TestCase):
         self.plan.write_text(self.plan.read_text() + 'first\n')
         with self.assertRaisesRegex(ValueError, 'disagree'):
             d.finish('plan', sha, self.report())
-        d.finish('plan', sha, self.report(findings=['same']))
+        self.finish_plan(sha, self.report(findings=['same']))
         sha = d.begin('plan')
         self.plan.write_text(self.plan.read_text() + 'second\n')
-        self.assertEqual(d.finish('plan', sha, self.report(findings=['same'])), 'again')
-        self.assertEqual(d.finish('plan', d.begin('plan'), self.report()), 'clean')
+        self.assertEqual(self.finish_plan(sha, self.report(findings=['same'])), 'again')
+        self.assertEqual(self.finish_plan(d.begin('plan'), self.report()), 'clean')
 
     def proposal(self, *groups):
         return {'modules': [{'refs': g.split(','), 'reason': 'One testable outcome',
@@ -409,6 +599,78 @@ class ExecutePlanTest(unittest.TestCase):
         self.assertEqual(d.git('show', ':feature.md'), 'index only')
         self.assertFalse(Path('docs/dev/plans/feature-code-review.md').exists())
 
+    def interrupt_code_commit(self, reviewed, report):
+        commit = d.commit_review
+
+        def interrupt(*args, **kwargs):
+            commit(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with patch.object(d, 'commit_review', side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            d.finish('code', reviewed, report)
+        return d.head()
+
+    def test_replay_landed_code_fix_then_clean(self):
+        path, reviewed = self.start_review()
+        d.implemented(dict(status='complete', not_published=True, verification='ok'))
+        path.write_text('fixed\n')
+        fixed = self.interrupt_code_commit(reviewed, self.report(findings=['fix']))
+        self.assertEqual(d.load('verified')[-1], reviewed)
+        self.assertEqual(d.implementation_route(), 'review')
+        self.assertEqual(d.code_route(), 'review')
+        self.assertEqual(d.load('verified'), ['U1,U2', self.sha, fixed])
+        self.assertFalse(d.file_for('clean').exists())
+        clean = self.interrupt_code_commit(d.begin('code'), self.report())
+        self.assertEqual(d.implementation_route(), 'review')  # bypass implementation, then bypass the reviewer
+        for _ in range(2):  # clean node result may be lost again
+            self.assertEqual(d.code_route(), 'clean')
+            self.assertEqual(d.committed_code_result(), 'clean')
+        self.assertEqual(d.head(), clean)
+        self.assertEqual(d.load('clean'), ['U1,U2', self.sha, clean])
+        self.assertEqual(d.advance('U1,U2'), 'done')
+        self.assertEqual(d.code_journal().read_text().count('\n## '), 2)
+
+    def test_code_commit_mismatch_preserves_state(self):
+        _, reviewed = self.start_review()
+        d.implemented(dict(status='complete', not_published=True, verification='ok'))
+        self.interrupt_code_commit(reviewed, self.report())
+        intent = d.load('code-commit')
+        for key, wrong in [('parent', self.sha), ('base', reviewed), ('scope', 'final-plan'),
+                           ('subject', 'unrelated'), ('tree', reviewed), ('result', 'again')]:
+            with self.subTest(key=key):
+                d.store('code-commit', {**intent, key: wrong})
+                with self.assertRaises(ValueError):
+                    d.implementation_route()
+                self.assertEqual(d.load('verified')[-1], reviewed)
+                self.assertFalse(d.file_for('clean').exists())
+        d.store('code-commit', intent)
+        d.git('commit', '--allow-empty', '-qm', intent['subject'])
+        with self.assertRaises(ValueError):
+            d.code_route()
+
+    def test_replay_final_code_review(self):
+        d.prepare(self.proposal('U1', 'U2'), self.sha)
+        for unit in ('U1', 'U2'):
+            d.select()
+            self.assertEqual(d.implementation_route(), 'implement')
+            Path(unit).write_text('implemented\n')
+            d.git('add', unit)
+            d.git('commit', '-qm', 'implement')
+            d.finish('code', d.begin('code'), self.report())
+            d.advance(unit)
+        self.assertEqual(d.final_scope(), 'required')
+        reviewed = d.begin('code')
+        Path('U2').write_text('integration fix\n')
+        fixed = self.interrupt_code_commit(reviewed, self.report(findings=['integration']))
+        self.assertEqual(d.final_scope(), 'required')
+        self.assertEqual(d.code_route(), 'review')
+        self.assertEqual(d.load('verified'), ['final-plan', self.sha, fixed])
+        clean = self.interrupt_code_commit(d.begin('code'), self.report())
+        self.assertEqual(d.final_scope(), 'required')
+        self.assertEqual(d.code_route(), 'clean')
+        self.assertEqual(d.load('clean'), ['final-plan', self.sha, clean])
+        self.assertEqual(d.code_journal().read_text().count('\n## final-plan @'), 2)
+
     def start_review(self):
         d.prepare(self.proposal('U1,U2'), self.sha)
         d.select()
@@ -416,6 +678,124 @@ class ExecutePlanTest(unittest.TestCase):
         path.write_text('implementation\n')
         d.git('add', 'feature'); d.git('commit', '-qm', 'implement')
         return path, d.begin('code')
+
+    def test_code_recovery_verifies_patch_and_requires_fresh_evidence_after_repair(self):
+        _, sha = self.start_review()
+        patch_path = self.out / 'execute-plan-review.diff'
+        expected = patch_path.read_bytes()
+        fresh = self.report(missing_tasks=[], decisions=[], prerequisites=[])
+        with self.assertRaisesRegex(ValueError, 'recovery'):
+            d.review_receipt('code', sha, self.report(blockers=['review interrupted']))
+        token = d.recovery_context()
+        d.supply_review(token, fresh)
+        patch_path.write_bytes(b'wrong evidence\xff')
+        for gate in (d.recovery_context, lambda: d.supply_review(token, fresh), lambda: d.begin('code')):
+            with self.assertRaisesRegex(ValueError, 'repair-patch'):
+                gate()
+        self.assertEqual(patch_path.read_bytes(), b'wrong evidence\xff')
+        patch_path.unlink()
+        with self.assertRaisesRegex(ValueError, 'repair-patch'):
+            d.recovery_context()
+        self.assertIsNone(d.recovery_context('repair-patch'))
+        self.assertEqual(patch_path.read_bytes(), expected)
+        self.assertFalse(d.file_for('replacement').exists())
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            d.supply_review(token, fresh)
+        d.supply_review(d.recovery_context(), fresh)
+        self.assertEqual(d.begin('code'), sha)
+        self.assertNotIn('retry only that task', d.workflow_stage('code_review'))
+        with self.assertRaisesRegex(ValueError, 'recovery'):
+            d.review_receipt('code', sha, self.report(blockers=['review interrupted']))
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            d.supply_review(token, fresh)
+
+    def test_ordinary_code_receipt_requires_authoritative_patch(self):
+        _, sha = self.start_review()
+        patch_path = self.out / 'execute-plan-review.diff'
+        expected = patch_path.read_bytes()
+        for bad in (None, b'wrong review patch'):
+            with self.subTest(bad=bad):
+                if bad is None:
+                    patch_path.unlink()
+                else:
+                    patch_path.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, 'repair-patch'):
+                    d.review_receipt('code', sha, self.report())
+                self.assertTrue(d.pending_review('code'))
+                d.recovery_context('repair-patch')
+                self.assertEqual(patch_path.read_bytes(), expected)
+                with self.assertRaisesRegex(ValueError, 'fresh review'):
+                    d.review_receipt('code', sha, self.report())
+                fresh = self.report(summary='reviewed restored evidence', missing_tasks=[], decisions=[], prerequisites=[])
+                d.supply_review(d.recovery_context(), fresh)
+                self.assertIn('_recovery_token', d.review_receipt('code', sha, fresh))
+                # Reset only scratch artifacts for the other ordinary-receipt case.
+                d.file_for('replacement').unlink()
+                d.file_for('recovery').unlink()
+
+    def test_recovered_code_finish_rechecks_evidence_before_staging(self):
+        path, sha = self.start_review()
+        fresh = self.report(findings=['fix feature'], missing_tasks=[], decisions=[], prerequisites=[])
+        with self.assertRaisesRegex(ValueError, 'recovery'):
+            d.review_receipt('code', sha, self.report(blockers=['interrupted']))
+        d.supply_review(d.recovery_context(), fresh)
+        effective = d.review_receipt('code', sha, fresh)
+        self.assertEqual(d.review_action(sha, effective), 'fix')
+        path.write_text('fixed feature\n')
+        before = d.git('write-tree')
+        def rejected(report):
+            with self.assertRaises(ValueError):
+                d.finish('code', sha, report)
+            self.assertEqual(d.head(), sha)
+            self.assertEqual(d.git('write-tree'), before)
+            self.assertFalse(d.code_journal().exists())
+
+        rejected(fresh)  # stripped token
+        rejected({**effective, 'summary': 'different report'})
+        replacement = d.load('replacement')
+        d.file_for('replacement').unlink()
+        rejected(effective)
+        d.store('replacement', {**replacement, 'token': 'obsolete'})
+        rejected(effective)
+        d.store('replacement', replacement)
+        scope = d.load('scope')
+        d.store('scope', {**scope, 'scope': 'another module'})
+        rejected(effective)
+        d.store('scope', scope)
+        patch_path = self.out / 'execute-plan-review.diff'
+        expected = patch_path.read_bytes()
+        patch_path.unlink()
+        rejected(effective)
+        patch_path.write_bytes(expected)
+        self.assertEqual(d.finish('code', sha, effective), 'again')
+        self.assertFalse(d.pending_review('code'))
+
+    def test_invalid_implementation_skills_cannot_mark_verified(self):
+        self.start_review()
+        with self.assertRaisesRegex(ValueError, 'skills'):
+            d.implemented(dict(status='complete', not_published=True, verification='ok', skills='invalid'))
+        self.assertFalse(d.file_for('verified').exists())
+        with self.assertRaisesRegex(ValueError, 'unverified'):
+            d.implementation_route()
+
+    def test_code_recovery_token_binds_git_patch_bytes(self):
+        _, sha = self.start_review()
+        patch_path = self.out / 'execute-plan-review.diff'
+        before = patch_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'recovery'):
+            d.review_receipt('code', sha, self.report(blockers=['review interrupted']))
+        token = d.recovery_context()
+        # Change only Git's rendering and provide the matching new authoritative bytes.
+        d.git('config', 'diff.noprefix', 'true')
+        patch_path.write_bytes(d.subprocess.check_output(['git', 'diff', '--binary', self.sha, sha, '--', '.']))
+        self.assertNotEqual(before, patch_path.read_bytes())
+        self.assertNotEqual(token, d.recovery_context())
+
+    def test_retry_policy_only_in_normal_review_methods(self):
+        for method in ('plan_review', 'code_review'):
+            self.assertEqual(d.workflow_stage(method).count('retry only that task'), 1)
+        for method in ('implement', 'fix'):
+            self.assertEqual(d.workflow_stage(method), d.stage(method))
 
     def test_empty_module_after_fix_cannot_pass(self):
         path, reviewed = self.start_review()

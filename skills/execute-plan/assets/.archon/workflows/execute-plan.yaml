@@ -13,42 +13,60 @@ nodes:
     depends_on: [intake]
     loop_group:
       max_iterations: 5
-      until_bash: 'result=$plan_commit.output; test "$result" = clean'
+      until_bash: 'result=$plan_result.output; test "$result" = clean'
       nodes:
+        - id: plan_route
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" plan-route
         - id: plan_sha
+          depends_on: [plan_route]
+          when: "$plan_route.output == 'review'"
           bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" begin plan
         - id: plan_method
           depends_on: [plan_sha]
-          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" stage plan_review
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" workflow-stage plan_review
         - id: plan_review
           depends_on: [plan_method]
           prompt: |
             Review the implementation plan $INPUTS.plan at commit $plan_sha.output.
             How to do it: $plan_method.output
+            Leave any plan draft intact on stop.
             Rules of this step: Edit only the plan file. Do not commit, edit review logs or start another workflow run. Count every substantive finding of this round, INCLUDING ones already corrected. If a correction is within the approved scope and needs no decision, apply it to the plan before returning. Never invent a product decision. Return the full review summary (including corrections and coverage), individually identifiable findings, and blockers. If the review could not be done as instructed (a missing skill, missing evidence, reviewers that could not be dispatched, or a needed user decision), set coverage_complete to false or report a blocker; that is never a clean pass. In skills, list every skill or plugin you loaded to do this step, each as `<name> <version>` with the version read from its manifest or metadata (write `unknown` when it declares none); return an empty list when you used none.
           output_format: &review
             type: object
             additionalProperties: false
-            required: [coverage_complete, findings, blockers, summary, skills]
+            required: [coverage_complete, findings, blockers, missing_tasks, decisions, prerequisites, summary, skills]
             properties:
               coverage_complete: {type: boolean}
               findings: {type: array, items: {type: string}}
               blockers: {type: array, items: {type: string}}
+              missing_tasks: {type: array, items: {type: string}}
+              decisions: {type: array, items: {type: string}}
+              prerequisites: {type: array, items: {type: string}}
               summary: {type: string, minLength: 1}
               skills: {type: array, items: {type: string}}
-        - id: plan_commit
+        - id: plan_receipt
           depends_on: [plan_review]
           bash: |
             receipt=$plan_review.output
             sha=$plan_sha.output
+            printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" review-receipt plan "$sha"
+        - id: plan_commit
+          depends_on: [plan_receipt]
+          bash: |
+            receipt=$plan_receipt.output
+            sha=$plan_sha.output
             printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" finish plan "$sha"
+        - id: plan_result
+          depends_on: [plan_route, plan_commit]
+          trigger_rule: none_failed_min_one_success
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" committed-plan-result
   - id: sizing_base
     depends_on: [review_plan]
-    bash: git rev-parse HEAD
+    bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" sizing-base
   - id: size_modules
     depends_on: [sizing_base]
     prompt: |
-      Read the final reviewed plan $INPUTS.plan at $sizing_base.output and inspect the affected repository code/tests as needed. Read only; do not edit, commit or change the plan's scope. Return the ordered implementation modules that should EACH receive one implement/verify/review loop.
+      Read the final reviewed plan from its committed blob (`git cat-file blob "$sizing_base.output:$INPUTS.plan"`), not the working copy, and inspect the affected repository code/tests as needed. Read only; do not edit, commit or change the plan's scope. Return the ordered implementation modules that should EACH receive one implement/verify/review loop.
       Prefer ONE module if the change can be implemented, tested and reviewed coherently in one pass, even if it has many small U-headings. Split only when distinct testable outcomes, dependencies, effort, risk or review complexity justify the extra review boundaries. Group related units (behavior and its tests, shared contract, coupled files); one particularly large or risky unit can stand alone. Do not target any fixed module size/count, and do not group by heading adjacency alone. Schedule prerequisites first and respect explicit sequencing constraints. For each module state why its scope fits together at this workload and give its observable acceptance check.
       With U-headings use their exact uppercase IDs in refs, once each across all modules. Honor an explicit approved plan-modules declaration. Without U-headings use [whole-plan] for one pass, or give each module a distinct, short deliverable name in refs. Identify relevant sections in the rationale and give an observable acceptance check. Context and constraints may be shared; cover the work, not every line of Markdown.
     output_format:
@@ -80,15 +98,19 @@ nodes:
       nodes:
         - id: module
           bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" select
-        - id: implement_method
+        - id: implementation_route
           depends_on: [module]
-          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" stage implement
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" implementation-route
+        - id: implement_method
+          depends_on: [implementation_route]
+          when: "$implementation_route.output == 'implement'"
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" workflow-stage implement
         - id: implement
           depends_on: [implement_method]
           prompt: |
             Implement one module of an approved plan. Read $module.output (plan, scope, base, grouping reason and acceptance check). Scope names a deliverable, a set of U-IDs, or the whole plan.
             How to do it: $implement_method.output
-            Rules of this step: Read the complete plan for context, but implement ONLY this module, as one reviewable change set with its tests. Run the relevant tests. Commit the work with ordinary Git commits and leave a clean working tree. Do not modify the plan, workflow, configuration or review logs. Do not push, open a PR, deploy or start another run. Return status complete only when the whole module is implemented and verified. Set not_published to true only if nothing was pushed, published or deployed. Put the verification commands and results, or the blockers, in verification. Never report completion for blocked or partial work. In skills, list every skill or plugin you loaded to do this step, each as `<name> <version>` with the version read from its manifest or metadata (write `unknown` when it declares none); return an empty list when you used none.
+            Rules of this step: Read the complete plan from the committed blob (`git cat-file blob "<base>:<plan>"` using the base and plan from the module), not the working copy, but implement ONLY this module, as one reviewable change set with its tests. Run the relevant tests. Commit the work with ordinary Git commits and leave a clean working tree. Do not modify the plan, workflow, configuration or review logs. Do not push, open a PR, deploy or start another run. Return status complete only when the whole module is implemented and verified. Set not_published to true only if nothing was pushed, published or deployed. Put the verification commands and results, or the blockers, in verification. Never report completion for blocked or partial work. In skills, list every skill or plugin you loaded to do this step, each as `<name> <version>` with the version read from its manifest or metadata (write `unknown` when it declares none); return an empty list when you used none.
           output_format:
             type: object
             required: [status, not_published, verification, skills]
@@ -102,39 +124,54 @@ nodes:
           bash: |
             receipt=$implement.output
             printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" implemented
+        - id: reuse_verified
+          depends_on: [implementation_route]
+          when: "$implementation_route.output == 'review'"
+          bash: 'test "$(python3 "$INPUTS_HOME/scripts/execute_plan.py" implementation-route)" = review'
         - id: review_code
-          depends_on: [verified]
+          depends_on: [verified, reuse_verified]
+          trigger_rule: none_failed_min_one_success
           loop_group: &code_review_loop
             max_iterations: 5
-            until_bash: 'action=$code_action.output; test "$action" = clean'
+            until_bash: 'result=$code_result.output; test "$result" = clean'
             nodes:
+              - id: code_route
+                bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" code-route
               - id: code_sha
+                depends_on: [code_route]
+                when: "$code_route.output == 'review'"
                 bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" begin code
               - id: review_method
                 depends_on: [code_sha]
-                bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" stage code_review
+                bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" workflow-stage code_review
               - id: code_review
                 depends_on: [review_method]
                 prompt: |
                   Review a code change. Read execute-plan-scope.json and execute-plan-review.diff in $ARTIFACTS_DIR. This patch is the authoritative review range, from the fixed base in the scope file to $code_sha.output, excluding the workflow journal.
                   How to do it: $review_method.output
-                  Rules of this step: If review_plan in the scope file is null, this is one module of a larger plan: review ONLY its cumulative changes against its assigned scope and acceptance check. Read the plan for context; earlier modules and unchanged code are not review targets, and work that belongs to other modules is not a missing requirement. If review_plan is non-null (a single module, or scope final-plan), review the changes against the ENTIRE plan; for scope final-plan concentrate on cross-module contracts, missing requirements and end-to-end behavior, not only the last module or previous findings. Report only: no writes or commits. Return the full report in summary, individually identifiable actionable findings (with paths, consequences and suggested fixes), and blockers. If the review could not be done as instructed (a missing skill, reviewers that could not be dispatched, failed coverage), set coverage_complete to false and name the reason in blockers. A pending decision is a blocker, not a clean pass. In skills, list every skill or plugin you loaded to do this step, each as `<name> <version>` with the version read from its manifest or metadata (write `unknown` when it declares none); return an empty list when you used none.
+                  Rules of this step: If review_plan in the scope file is null, this is one module of a larger plan: review ONLY its cumulative changes against its assigned scope and acceptance check. Use the committed plan at the reviewed SHA for context and requirements; earlier modules and unchanged code are not review targets, and work that belongs to other modules is not a missing requirement. If review_plan is non-null (a single module, or scope final-plan), review the changes against the ENTIRE plan; for scope final-plan concentrate on cross-module contracts, missing requirements and end-to-end behavior, not only the last module or previous findings. Report only: no writes or commits. Return the full report in summary, individually identifiable actionable findings (with paths, consequences and suggested fixes), and blockers. If the review could not be done as instructed (a missing skill, reviewers that could not be dispatched, failed coverage), set coverage_complete to false and name the reason in blockers. A pending decision is a blocker, not a clean pass. In skills, list every skill or plugin you loaded to do this step, each as `<name> <version>` with the version read from its manifest or metadata (write `unknown` when it declares none); return an empty list when you used none.
                 output_format: *review
-              - id: code_action
+              - id: code_receipt
                 depends_on: [code_review]
                 bash: |
                   receipt=$code_review.output
+                  sha=$code_sha.output
+                  printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" review-receipt code "$sha"
+              - id: code_action
+                depends_on: [code_receipt]
+                bash: |
+                  receipt=$code_receipt.output
                   sha=$code_sha.output
                   printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" review-action "$sha"
               - id: fix_method
                 depends_on: [code_action]
                 when: "$code_action.output == 'fix'"
-                bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" stage fix
+                bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" workflow-stage fix
               - id: fix_code
                 depends_on: [fix_method]
                 when: "$code_action.output == 'fix'"
                 prompt: |
-                  Fix the findings of this review receipt: $code_review.output
+                  Fix the findings of this review receipt: $code_receipt.output
                   How to do it: $fix_method.output
                   Rules of this step: If coverage is incomplete, blocked or there are zero findings, change NOTHING. Otherwise fix only the retained findings within the active scope in execute-plan-scope.json (module or final plan), add or update regression tests and run the relevant checks. Do not stage, commit or push; do not edit review logs, workflow, configuration or plan files. Return an accurate summary of the fixes and test evidence, or describe why you are blocked. Never mark partial work complete. If you loaded a skill or plugin for the fix, name it with its version in evidence.
                 output_format:
@@ -148,10 +185,14 @@ nodes:
                 bash: |
                   fixed=$fix_code.output.complete
                   test "$fixed" = true || exit 1
-                  receipt=$code_review.output
+                  receipt=$code_receipt.output
                   evidence=$fix_code.output.evidence
                   sha=$code_sha.output
                   printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" finish code "$sha" "$evidence"
+              - id: code_result
+                depends_on: [code_route, code_action, code_commit]
+                trigger_rule: none_failed_min_one_success
+                bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" committed-code-result
         - id: next_module
           depends_on: [review_code]
           bash: |
