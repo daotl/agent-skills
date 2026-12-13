@@ -1,0 +1,217 @@
+"""Operator entry point: resolve a stopped Archon 0.18 run before loading its pinned driver."""
+import argparse
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from uuid import UUID
+
+
+UNSUPPORTED = 'unsupported run: this run lacks the new pinned plan-acceptance runtime or intake record; old runs cannot be migrated'
+
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def decision_options(parser, required=False):
+    parser.add_argument('--reason', required=required)
+    parser.add_argument('--authorized-by', help='human who authorized this exact plan')
+    parser.add_argument('--executed-by', help='agent acting for that human; omit both names for direct execution')
+
+
+def actors(args):
+    a, e = args.authorized_by, args.executed_by
+    if a is None and e is None:
+        args.authorized_by = args.executed_by = 'direct-human'
+    else:
+        require(a and e and a.strip() and e.strip() and a.strip() != e.strip() and
+                'direct-human' not in (a.strip(), e.strip()),
+                'on-behalf execution requires distinct --authorized-by HUMAN and --executed-by AGENT')
+
+
+def approval(argv):
+    parser = argparse.ArgumentParser(prog='execute_plan.py approve PLAN REV', allow_abbrev=False)
+    parser.add_argument('--accept-plan', action='store_true', help='explicitly accept this revision without plan review')
+    decision_options(parser)
+    args = parser.parse_args(argv)
+    if not args.accept_plan:
+        require(not argv, 'approval decision options require --accept-plan')
+        return None
+    require(args.reason and args.reason.strip(), '--accept-plan requires a nonempty --reason')
+    actors(args)
+    return dict(reason=args.reason, authorized_by=args.authorized_by, executed_by=args.executed_by)
+
+
+def arguments(command, argv):
+    parser = argparse.ArgumentParser(prog=f'execute_plan.py {command}', allow_abbrev=False,
+        description='Run from the exact stopped execute-plan worktree root. For product decisions add a new prose line outside fences: Decision: <question> => <answer> (copy the exact question, including internal whitespace).')
+    parser.add_argument('--run', required=True, help='full Archon workflow run UUID')
+    if command == 'accept-plan':
+        parser.add_argument('--context', required=True)
+        decision_options(parser, required=True)
+    args = parser.parse_args(argv)
+    try:
+        valid = str(UUID(args.run)) == args.run
+    except ValueError:
+        valid = False
+    require(valid, '--run needs a full canonical Archon run UUID')
+    if command == 'accept-plan':
+        actors(args)
+        require(args.context.strip() and args.reason.strip(), 'nonempty context and reason required')
+    return args
+
+
+def archon(*args):
+    try:
+        p = subprocess.run(['archon', *args, '--json'], capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError('Archon lookup timed out; check the run status before retrying') from exc
+    require(p.returncode == 0, p.stderr.strip() or p.stdout.strip() or 'Archon lookup failed')
+    return json.loads(p.stdout)
+
+
+def git_path(cwd, flag):
+    return Path(subprocess.check_output(['git', '-C', str(cwd), 'rev-parse', '--path-format=absolute', flag], text=True).rstrip('\n')).resolve()
+
+
+def absolute(value):
+    require(isinstance(value, str) and Path(value).is_absolute(), 'Archon returned an invalid path')
+    return Path(value).resolve()
+
+
+def stopped(run, record, artifacts):
+    failed = [n for n in record['nodes'] if n['state'] == 'failed']
+    first = record['first_failed_node']
+    eligible = 'not stopped at an eligible plan-review failure or confirmed fifth findings round'
+    require(first in ('review_plan.plan_review', 'review_plan.plan_receipt', 'review_plan.plan_sha',
+                      'review_plan.plan_result'), eligible)
+    nodes = {n['node_id']: n for n in failed}
+    require(len(failed) == 2 and set(nodes) == {'review_plan', first} and
+            nodes['review_plan']['failure_kind'] == 'child_failed', 'ambiguous stopped review node')
+    error = nodes[first].get('error', '')
+    require(isinstance(error, str), 'invalid Archon failure error')
+    recovery = artifacts / 'execute-plan-recovery.json'
+    reason = 'plan review failed'
+    if first == 'review_plan.plan_receipt':
+        # A stale recovery file must not mask a later unrelated Git/hook failure at the same node.
+        require('; recovery: ' in error and 'execute-plan-recovery.json; inspect the receipt' in error and
+                recovery.is_file(), 'not a semantic review-receipt stop')
+        reason = 'semantic review-receipt stop'
+    elif first == 'review_plan.plan_sha':
+        message = error.rstrip().removeprefix("Bash node 'plan_sha' failed [exit 1]: ")
+        require(recovery.is_file() and not recovery.is_symlink(), eligible)
+        # Archon may retain an unresolved root (e.g. /var instead of /private/var on macOS).
+        prefix = 'inspect interrupted draft and re-review; recovery: '
+        if message.startswith(prefix):
+            reported = Path(message.removeprefix(prefix))
+            require(reported.name == recovery.name and absolute(str(reported)) == recovery, eligible)
+            reason = 'interrupted plan draft'
+        elif message == 'review inputs changed; repeat recovery review':
+            require((artifacts / 'execute-plan-replacement.json').is_file(), eligible)
+            reason = 'stale replacement review'
+        else:
+            require(message == 'blocked review: inspect recovery artifact and supply a fresh review', eligible)
+            reason = 'missing replacement review'
+    elif first == 'review_plan.plan_result':
+        # Replay can reach the fifth commit before iteration five. The pinned driver verifies the chain.
+        reason = 'plan review exhausted: five committed findings rounds'
+        rounds = {}
+        for round_ in run['loop_rounds']:
+            path = round_['loop_group_path']
+            if len(path) == 1 and path[0]['groupId'] == 'review_plan':
+                iteration = path[0]['iteration']
+                require(type(iteration) is int and 1 <= iteration <= 5 and iteration not in rounds, eligible)
+                rounds[iteration] = round_['nodes']
+        require(error.rstrip().endswith(reason) and rounds and any(
+            n['state'] == 'completed' and (n['node_id'], n.get('output')) in (
+                ('review_plan.plan_commit', 'again'), ('review_plan.plan_route', 'exhausted'))
+            for n in rounds[max(rounds)]), eligible)
+    # Archon replaces completed_at on each terminal transition. Never expose raw agent stderr.
+    completed = run.get('completed_at')
+    require(isinstance(completed, str) and completed.strip(), 'missing Archon terminal timestamp')
+    try:
+        datetime.fromisoformat(completed)
+    except ValueError:
+        raise ValueError('invalid Archon terminal timestamp') from None
+    return dict(node_id=first, reason=reason, completed_at=completed,
+                error_sha256=hashlib.sha256(error.encode()).hexdigest())
+
+
+def resolve(run_id):
+    require(not ({'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+                  'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'} & os.environ.keys()), 'Git repository overrides are not allowed')
+    run = archon('workflow', 'get', run_id, '--verbose')
+    require(run['id'] == run_id and run['workflow_name'] == 'execute-plan', 'not the exact execute-plan run')
+    cwd = Path.cwd().resolve()
+    require(cwd == absolute(run['working_path']) == git_path(cwd, '--show-toplevel'), 'invoke from the exact run worktree root')
+    gitdir = git_path(cwd, '--absolute-git-dir')
+    common = git_path(cwd, '--git-common-dir')
+    require(gitdir != common, 'not an isolated execute-plan worktree')
+    home = gitdir / 'execute-plan-runtime'
+    driver = home / 'scripts' / 'execute_plan.py'
+    require((home / 'scripts' / 'acceptance_cli.py').is_file() and driver.is_file(), UNSUPPORTED)
+    inputs = run['metadata']['inputs']
+    source = run['metadata']['workflow_source']
+    require(absolute(inputs['home']) == home and absolute(source['origin']) == home / 'assets' and
+            re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', inputs['rev']), 'run was not dispatched from the pinned runtime')
+    projects = [p for p in archon('project', 'list')['projects'] if p['id'] == run['codebase_id'] and p['kind'] == 'repo']
+    require(len(projects) == 1, 'run has no unique registered repository')
+    project = absolute(projects[0]['default_cwd'])
+    require(git_path(project, '--show-toplevel') == project and git_path(project, '--git-common-dir') == common,
+            'run project and current repository differ')
+    require(run['status'] == 'failed', 'run is not stopped at a failed plan-review stage')
+    record = run['terminal_record']
+    require(record['run_id'] == run_id and record['status'] == 'failed', 'no exact terminal failure record')
+    artifacts = absolute(record['artifacts']['root'])
+    require(artifacts == absolute(run['output_root']) / 'artifacts' / 'runs' / run_id and artifacts.is_dir(),
+            'run artifact root mismatch or missing')
+    marker = artifacts / 'execute-plan-run.json'
+    require(marker.is_file() and not marker.is_symlink(), UNSUPPORTED)
+    identity = json.loads(marker.read_text())
+    require(identity['run_id'] == run_id and absolute(identity['artifacts_dir']) == artifacts and
+            absolute(identity['workspace']) == cwd and absolute(identity['git_dir']) == gitdir and
+            identity['rev'] == inputs['rev'] and identity['plan'] == inputs['plan'], 'run intake binding mismatch')
+    return driver, artifacts, inputs, stopped(run, record, artifacts)
+
+
+def dispatch(command, *argv):
+    args = arguments(command, argv)
+    try:
+        driver, artifacts, inputs, failure = resolve(args.run)
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f'incomplete Archon run or intake metadata: {exc}') from exc
+    # The installed entrypoint may have changed since dispatch. Load the run's own driver and sibling modules.
+    env = dict(os.environ, ARTIFACTS_DIR=str(artifacts), INPUTS_REV=inputs['rev'], INPUTS_PLAN=inputs['plan'], INPUTS_HOME=str(driver.parents[1]))
+    params = [] if command == 'acceptance-context' else [args.context, args.reason, args.authorized_by, args.executed_by]
+    # -I excludes the worktree, inherited PYTHONPATH and user site packages. Never pass user text as Python source.
+    invoke = '''import json, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import execute_plan as d
+import acceptance_cli as cli
+if not (hasattr(d, 'acceptance_status') and hasattr(d, 'accept_plan')):
+    sys.exit(sys.argv[3])
+try:
+    args, run_id, driver, artifacts, inputs, failure = json.load(sys.stdin)
+    if sys.argv[2] == 'acceptance-context':
+        result = d.acceptance_status(failure)
+    else:
+        expected = (Path(driver), Path(artifacts), inputs, failure)
+        def check(current):
+            if current != expected:
+                raise ValueError('run changed before acceptance')
+        result = d.accept_plan(*args, failure=failure, revalidate=lambda: check(cli.resolve(run_id)))
+    print(json.dumps(result))
+except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+    sys.exit(str(exc))
+'''
+    p = subprocess.run([sys.executable, '-I', '-c', invoke, str(driver.parent), command, UNSUPPORTED],
+                       input=json.dumps([params, args.run, str(driver), str(artifacts), inputs, failure]), capture_output=True, text=True, env=env)
+    require(p.returncode == 0, p.stderr.strip() or 'pinned driver failed')
+    return json.loads(p.stdout)

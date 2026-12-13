@@ -119,6 +119,16 @@ class ExecutePlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'protected'):
             d.protected('x')
 
+    def test_plan_round_checkpoint_counts_distinct_reviewed_revisions(self):
+        sha = d.begin('plan')
+        self.assertEqual(d.begin('plan'), sha)
+        self.assertEqual(d.load('plan-round'), {'sha': sha, 'number': 1})
+        self.plan.write_text('clarified draft')
+        self.finish_plan(sha, self.report(findings=['clarified']))
+        self.assertEqual(d.plan_route(), 'review')
+        self.assertEqual(d.begin('plan'), d.head())
+        self.assertEqual(d.load('plan-round'), {'sha': d.head(), 'number': 2})
+
     def test_plan_rounds_and_stale_replay(self):
         sha = d.begin('plan')
         self.plan.write_text(self.plan.read_text() + 'detail\n')

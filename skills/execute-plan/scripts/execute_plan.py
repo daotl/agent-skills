@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from fnmatch import fnmatchcase
 from pathlib import Path
 import re
@@ -238,7 +239,9 @@ def archon_project(common, primary, workspace, rev, env):
     return project['id'], expected
 
 
-def approve(name, approved_rev):
+def approve(name, approved_rev, *options):
+    from acceptance_cli import approval
+    request = approval(options)
     # -C and --cwd do not override a caller-supplied index, worktree or object database.
     routing = {'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
                'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'} & os.environ.keys()
@@ -253,6 +256,8 @@ def approve(name, approved_rev):
     git('cat-file', '-e', f'HEAD:{plan}')
     rev = head()
     require(rev == approved_rev, 'HEAD changed since approval; review the current revision')
+    if request:
+        check_startup_plan(plan, rev)
     # The run reads its configuration from the approved commit, so it must match what was just validated.
     require(not git('status', '--porcelain=v1', '--untracked-files=all', '--', '.execute-plan'),
             'uncommitted .execute-plan configuration; commit or set aside changes before approval')
@@ -281,9 +286,13 @@ def approve(name, approved_rev):
     require(git('-C', str(workspace), 'rev-parse', 'HEAD') == rev, 'worktree HEAD does not match the approved revision')
     require(project_identity({'executionCwd': str(workspace)}, env) == expected,
             'run worktree remote does not match the approved remote; workflow not started')
+    extra = []
+    if request:
+        token = request_startup(plan, rev, request, runtime.parent)
+        extra = ['--input', f'startup={token}']
     subprocess.run(['archon', 'workflow', 'run', 'execute-plan', '--project', project, '--cwd', str(workspace),
                     '--no-worktree', '--workflow-source', str(runtime / 'assets'),
-                    '--input', f'plan={plan}', '--input', f'rev={rev}', '--input', f'home={runtime}'],
+                    '--input', f'plan={plan}', '--input', f'rev={rev}', '--input', f'home={runtime}', *extra],
                    check=True, env=env)
 
 
@@ -302,34 +311,204 @@ def load(key):
     return json.loads(file_for(key).read_text())
 
 
+def check_startup_plan(plan, rev):
+    raw = subprocess.check_output(['git', 'cat-file', 'blob', f'{rev}:{plan}'])
+    require(raw == plan.read_bytes() and git('ls-tree', rev, '--', str(plan)).startswith(plan_git_mode(plan) + ' '),
+            'startup acceptance requires the exact committed plan bytes and mode')
+    plan_units(raw.decode())
+
+
+def request_startup(plan, rev, request, root=None):
+    check_startup_plan(plan, rev)
+    root = root or Path(git('rev-parse', '--absolute-git-dir'))
+    data = json.dumps(dict(plan=str(plan), rev=rev, decision=request)).encode()
+    with (root / 'execute-plan-startup.json').open('xb') as stream:
+        stream.write(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+def accept_startup(plan, rev, token):
+    root = Path(git('rev-parse', '--absolute-git-dir'))
+    data = (root / 'execute-plan-startup.json').read_bytes()
+    request = json.loads(data)
+    require(hashlib.sha256(data).hexdigest() == token and request['plan'] == str(plan) and request['rev'] == rev,
+            'startup acceptance does not match the approved plan')
+    # Only retries of this intake may consume the private authorization again.
+    claim = root / 'execute-plan-startup-run.json'
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        pending = Path(tmp) / 'run.json'
+        pending.write_bytes(file_for('run').read_bytes())
+        try:
+            os.link(pending, claim)
+        except FileExistsError:
+            require(claim.read_bytes() == pending.read_bytes(), 'startup acceptance belongs to a different run')
+    store('startup', token)
+    ctx = acceptance_context()
+    accept_plan(ctx['token'], **request['decision'])
+
+
 def init():
     plan, rev = plan_path(os.environ['INPUTS_PLAN']), os.environ['INPUTS_REV']
     require(head() == rev and git('branch', '--show-current') == branch(plan, rev), 'not the approved checkout')
     require(not dirty(), 'dirty start')
     store('plan', str(plan))
+    from plan_acceptance import run_identity
+    store('run', run_identity(sys.modules[__name__]))
+    if os.environ.get('INPUTS_STARTUP'):
+        accept_startup(plan, rev, os.environ['INPUTS_STARTUP'])
     return str(plan)
 
 
-def outside_fences(text):
-    fence = None
-    for line in text.splitlines():
-        match = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line)
-        if fence is not None:
-            if match and match[1].startswith(fence) and not match[2].strip():
-                fence = None
-        elif match and (match[1][0] != '`' or '`' not in match[2]):
-            fence = match[1]
-        else:
-            yield line
+INLINE_TOKEN = re.compile(
+    r'\\[\\<`]|`+|(?:\]\([ \t]*|^ {0,3}\[[^\]]+\]:[ \t]*)<[^<>\n]*>|<!--|'
+    r'''<(pre|code|textarea|script|style)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>''', re.I)
 
 
-def modules(plan, proposal, *, text=None):
-    if text is None:
-        text = plan.read_text()
-    prose = '\n'.join(outside_fences(text))
+def code_span_end(lines, number, tick):
+    """Match one whole backtick run, stopping at the next Markdown block."""
+    closing = re.compile(r'(?<!`)' + tick[0] + r'(?!`)')
+    for i in range(number, len(lines)):
+        if i != number and (not lines[i].strip() or re.match(r'^ {0,3}(?:#{1,6} |```|~~~|>|<!--)', lines[i])):
+            break
+        end = closing.search(lines[i], tick.end() if i == number else 0)
+        if end:
+            return i, end.end()
+    return number, tick.end()
+
+
+def outside_fences(text, overrides=None):
+    """Yield plan prose and collect explicit partition directives outside examples."""
+    fence = raw_block = None
+    list_indents = [0]
+    comment = []
+    lines = text.splitlines()
+    inline_end = quote_end = -1
+    for number, line in enumerate(lines):
+        if number < inline_end or number < quote_end:
+            continue
+        offset = inline_offset if number == inline_end else 0
+        if not (offset or raw_block or comment):
+            expanded = line.expandtabs(4)
+            indent = len(expanded) - len(expanded.lstrip(' '))
+            if fence is not None:
+                if not expanded.strip() or indent >= container:
+                    if fence.fullmatch(expanded[container:]):
+                        fence = None
+                    continue
+                fence = None  # Leaving a list also closes its fence.
+            if not expanded.strip():
+                continue
+            while indent < list_indents[-1]:
+                list_indents.pop()
+            container = list_indents[-1]
+            while marker := re.match(r' {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?! )', expanded[container:]):
+                container += marker.end()
+                list_indents.append(container)
+            content = expanded[container:]
+            if empty := re.fullmatch(r' {0,3}(?:[-+*]|[0-9]{1,9}[.)]) *', content):
+                list_indents.append(container + len(empty[0].rstrip()) + 1)
+                continue
+            if content.startswith('    '):
+                continue
+            if re.match(r'^ {0,3}>', content):
+                # A callout can carry an explicit partition. Parse it separately
+                # so quoted fences cannot consume later headings or decisions.
+                if overrides is not None:
+                    quoted = []
+                    quote_end = number
+                    while quote_end < len(lines):
+                        part = re.match(r'^(?: {0,3}> ?)+(.*)$', lines[quote_end].expandtabs(4)[container:])
+                        if not part:
+                            break
+                        quoted.append(part[1])
+                        quote_end += 1
+                    list(outside_fences('\n'.join(quoted), overrides))
+                continue
+            match = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', content)
+            if match and (match[1][0] != '`' or '`' not in match[2]):
+                fence = re.compile(r' {0,3}' + match[1] + match[1][0] + r'* *')
+                continue
+
+        # Consume tokens left to right. A closer cannot open a second span, and
+        # a comment or HTML tag inside an example never changes parser state.
+        visible = [] if not offset and not raw_block and not comment else [' ' * 4]
+        while offset < len(line):
+            if raw_block:
+                end = raw_block.search(line, offset)
+                if not end:
+                    break
+                raw_block = None
+                offset = end.end()
+                continue
+            if comment:
+                body, end, _ = line[offset:].partition('-->')
+                comment.append(body)
+                if not end:
+                    break
+                directive = re.fullmatch(r'\s*plan-modules:\s*(.*?)\s*', '\n'.join(comment), re.S)
+                if overrides is not None and directive:
+                    overrides.append(directive[1])
+                comment.clear()
+                offset += len(body) + len(end)
+                continue
+            token = INLINE_TOKEN.search(line, offset)
+            if not token:
+                visible.append(line[offset:])
+                break
+            visible.append(line[offset:token.start()])
+            offset = token.end()
+            if token[0] == '<!--':
+                comment.append('')
+            elif token[1] and not token[0].endswith('/>'):
+                close = re.compile(r'</' + token[1] + r'\s*>', re.I)
+                end_tag = close.search(line, offset)
+                if end_tag:
+                    offset = end_tag.end()
+                    visible.append(line[token.start():offset])
+                else:
+                    # Raw HTML blocks may contain Markdown. Inline <code> is also
+                    # a CLI placeholder: never pair it with a later fenced sample.
+                    block = not line[:token.start()].strip() and token[1].lower() != 'code'
+                    for i in range(number + 1, len(lines)):
+                        following = lines[i]
+                        if not block and (not following.strip() or re.match(r'^\s*(?:#{1,6} |```|~~~|>|<!--)', following)):
+                            break
+                        if close.search(following):
+                            raw_block = close
+                            break
+                    if raw_block is None:
+                        visible.append(token[0])
+            elif token[0].startswith('`'):
+                inline_end, inline_offset = code_span_end(lines, number, token)
+                if inline_end > number:
+                    break
+                offset = inline_offset
+                visible.append(line[token.start():offset])
+            else:
+                visible.append(token[0])
+        yield ''.join(visible)
+
+
+def plan_units(text):
+    overrides = []
+    prose = '\n'.join(outside_fences(text, overrides))
     ids = re.findall(r'^#{2,6}\s+(?:\*\*)?(?:Unit\s+)?(U\d+)\b', prose, re.M | re.I)
     ids = [i.upper() for i in ids]
     require(len(ids) == len(set(ids)), 'duplicate unit heading')
+    if overrides:
+        declared = overrides[0].split()
+        require(len(overrides) == 1 and 1 <= len(declared) <= 32, 'invalid explicit plan-modules')
+        if ids:
+            require(sorted(r for group in declared for r in group.split(',')) == sorted(ids),
+                    'explicit plan-modules must cover every plan unit exactly once')
+        else:
+            require(len(set(declared)) == len(declared) and not {'plan', 'final-plan'} & set(declared) and
+                    ('whole-plan' not in declared or declared == ['whole-plan']), 'invalid explicit plan-modules')
+    return ids, overrides
+
+
+def modules(plan, proposal, *, text=None):
+    ids, overrides = plan_units(text if text is not None else plan.read_text())
     groups = proposal.get('modules')
     require(isinstance(groups, list) and 1 <= len(groups) <= 32, 'expected 1–32 modules')
     for group in groups:
@@ -344,7 +523,6 @@ def modules(plan, proposal, *, text=None):
         require(all(name.strip() and '\n' not in name and name not in ('plan', 'final-plan') for name in names)
                 and len(set(names)) == len(names), 'each module needs a distinct deliverable')
         require('whole-plan' not in refs or refs == ['whole-plan'], 'whole-plan must run alone')
-    overrides = re.findall(r'<!--\s*plan-modules:\s*(.*?)\s*-->', prose)
     if overrides:
         require(len(overrides) == 1 and overrides[0].split() == [','.join(g['refs']) for g in groups], 'partition differs from explicit plan-modules')
     return groups
@@ -360,13 +538,15 @@ def require_canonical_plan(rev):
 
 
 def sizing_base():
-    require(committed_plan_result() == 'clean', 'plan review is not clean')
+    require(committed_plan_result() in ('clean', 'accepted_by_human'), 'plan review has not concluded')
     return head()
 
 
 def prepare(proposal, rev):
     require_branch()
     require(rev == head() and not dirty(), 'reviewed checkout changed during sizing')
+    if has_acceptance():
+        require(committed_plan_result() == 'accepted_by_human', 'missing committed acceptance')
     blob = require_canonical_plan(rev)
     groups = modules(Path(load('plan')), proposal, text=blob.decode())
     store('partition', {'reviewed_sha': rev, 'modules': groups})
@@ -466,7 +646,20 @@ def review_patch(base, reviewed, *, write=False):
         return digest
 
 
+INTERRUPTED_PLAN = 'plan review interrupted before commit; re-review the current draft'
+
+
 def begin(kind):
+    if kind == 'plan' and file_for('run').exists():
+        with review_writer():
+            require(not has_acceptance(), 'decision already recorded; resume at plan-route')
+            # A retry at the same HEAD must invalidate tokens before a reviewer can run.
+            store('plan-attempt', os.urandom(16).hex())
+            return _begin(kind)
+    return _begin(kind)
+
+
+def _begin(kind):
     require_branch()
     require(kind in ('plan', 'code'), 'invalid review kind')
     reviewed = head()
@@ -479,15 +672,21 @@ def begin(kind):
         require(start['sha'] == reviewed, 'HEAD changed during unfinished plan review; inspect the checkout')
         if not pending_review(kind) and dirty() == {load('plan')}:
             store('recovery', {**start, 'kind': 'plan', 'scope': 'plan',
-                               'reason': 'plan review interrupted before commit; re-review the current draft'})
+                               'reason': INTERRUPTED_PLAN})
             raise ValueError(f'inspect interrupted draft and re-review; recovery: {file_for("recovery")}')
     if pending_review(kind):
         recovered_report()  # A loop replay may start with the exact reviewed plan draft.
     else:
         require(not dirty(), 'invalid or dirty review start')
-    if kind == 'plan' and not file_for('plan-start').exists():
-        store('plan-start', {'sha': reviewed, 'report': None})
-    if kind == 'code' and not pending_review(kind):
+    if kind == 'plan':
+        # Only a fresh review supersedes the old receipt. A replacement replay
+        # still needs the original interrupted-draft checkpoint.
+        if not pending_review(kind) or not file_for('plan-start').exists():
+            store('plan-start', {'sha': reviewed, 'report': None})
+        previous = load('plan-round') if file_for('plan-round').exists() else {'sha': None, 'number': 0}
+        if previous['sha'] != reviewed:
+            store('plan-round', {'sha': reviewed, 'number': previous['number'] + 1})
+    elif not pending_review(kind):
         review_patch(load('scope')['base'], reviewed, write=True)
     return reviewed
 
@@ -636,6 +835,13 @@ def workflow_stage(name):
             'simultaneous issues.')
 
 
+def inspected_changes():
+    # Even --no-optional-locks diff can refresh stat data on Apple Git. Porcelain
+    # v1 with renames disabled emits exactly one XY-prefixed record per path.
+    entries = git_paths('--no-optional-locks', 'status', '--porcelain=v1', '-z', '--no-renames', '-uall')
+    return {entry[3:] for entry in entries}
+
+
 def recovery_context(action=None, *, allow_code_fixes=False):
     """Bind a replacement to the stopped run and exact draft, not merely HEAD."""
     record = load('recovery')
@@ -643,7 +849,7 @@ def recovery_context(action=None, *, allow_code_fixes=False):
     require_branch()
     require(head() == record['sha'], 'reviewed HEAD changed; inspect the checkout')
     plan = plan_path(load('plan'))
-    changes = dirty()
+    changes = inspected_changes() if kind == 'plan' else dirty()
     if kind == 'code' and allow_code_fixes:
         require(not any(map(protected, changes)), 'unexpected change to protected files during code fix')
     else:
@@ -667,7 +873,30 @@ def recovery_context(action=None, *, allow_code_fixes=False):
     return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
 
 
+@contextmanager
+def review_writer():
+    # Serialize plan retries, decisions, replay and supply-review across processes. Closing the
+    # existing intake marker releases the lock even if the process is killed.
+    with file_for('run').open('rb') as marker:
+        if os.name == 'nt':
+            import msvcrt
+            marker.seek(0, os.SEEK_END)  # Lock beyond the bytes read by context().
+            msvcrt.locking(marker.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(marker, fcntl.LOCK_EX)
+        yield
+
+
 def supply_review(token, report):
+    if pending_review('plan') and file_for('run').exists():
+        with review_writer():
+            require(not has_acceptance(), 'plan already accepted; resume without supplying another review')
+            return _supply_review(token, report)
+    return _supply_review(token, report)
+
+
+def _supply_review(token, report):
     if pending_review('plan') and file_for('plan-commit').exists():
         require(load('plan-commit')['parent'] != head(), 'plan commit already prepared; inspect its outcome before supplying a review')
     require(token == recovery_context(), 'review inputs changed; review the current draft again')
@@ -680,7 +909,50 @@ def supply_review(token, report):
             'replacement must account for missing tasks, decisions and prerequisites')
     validate_report(report)
     used(report)
-    store('replacement', {'token': token, 'report': report})
+    replacement = {'token': token, 'report': report}
+    if pending_review('plan') and file_for('run').exists():
+        from plan_acceptance import receipt_snapshot
+        replacement['snapshot'] = receipt_snapshot(sys.modules[__name__])
+        require(token == recovery_context(), 'review inputs changed; review the current draft again')
+        if file_for('replacement').exists():
+            prior = load('replacement')
+            history = prior.pop('history', [])
+            if prior != replacement:
+                history.append(prior)
+            if history:
+                replacement['history'] = history
+    store('replacement', replacement)
+
+
+def acceptance_context(failure=None):
+    from plan_acceptance import context
+    return context(sys.modules[__name__], failure)
+
+
+def has_acceptance():
+    # An orphan commit intent must fail closed, never fall back to ordinary review.
+    return file_for('acceptance').exists() or file_for('acceptance-commit').exists()
+
+
+def acceptance_status(failure):
+    with review_writer():
+        if not has_acceptance():
+            return acceptance_context(failure)
+        decision = load('acceptance')
+        original = decision['context']
+        try:
+            matches = acceptance_context(original['failure']) == original
+        except (ValueError, OSError, subprocess.SubprocessError):
+            matches = False
+        return dict(decision=decision, matches=matches,
+                    next_step='resume the same run' if matches else
+                    'preserve edits separately, inspect the decision and restore the exact accepted state before resuming')
+
+
+def accept_plan(token, reason, authorized_by, executed_by, *, failure=None, revalidate=None):
+    from plan_acceptance import decide
+    with review_writer():
+        return decide(sys.modules[__name__], token, reason, authorized_by, executed_by, failure, revalidate)
 
 
 def plan_git_mode(plan):
@@ -691,29 +963,56 @@ def plan_git_mode(plan):
 
 def review_receipt(kind, reviewed, report):
     require_branch()
+    if kind == 'plan' and has_acceptance():
+        # A failed receipt node may be Archon's entry point, with the old report on stdin.
+        # Do not turn the decision into a review or overwrite the stopped evidence.
+        apply_plan_acceptance(reviewed)
+        return {'result': 'accepted_by_human'}
     require(kind in ('plan', 'code') and head() == reviewed, 'stale review')
     if kind == 'code':
         require_canonical_plan(reviewed)
     recovered = recovered_report() if pending_review(kind) else None
+    unchanged = False
+    if kind == 'plan' and file_for('run').exists() and report.get('findings') and not dirty():
+        require_canonical_plan(reviewed)
+        unchanged = True
     try:
         if kind == 'code' and recovered is None:
             review_patch(load('scope')['base'], reviewed)
-        validate_report(report)
+        items, _ = validate_report(report)
         if recovered:
             require(report == {k: v for k, v in recovered.items() if k != '_recovery_token'},
                     'live review differs from supplied review; reconcile the receipts')
+        require(not (items and unchanged), 'outstanding plan findings; no changes applied')
     except ValueError as exc:
         record = {'kind': kind, 'sha': reviewed, 'scope': load('scope') if kind == 'code' else 'plan',
                   'report': report, 'generation': os.urandom(16).hex()}
-        file_for('replacement').unlink(missing_ok=True)
+        if kind == 'plan':
+            from plan_acceptance import receipt_snapshot
+            record['snapshot'] = receipt_snapshot(sys.modules[__name__])
+            record['reason'] = str(exc)
+            if recovered:
+                # The replay agent may report just the new blocker. Preserve both
+                # earlier receipts without making either available for replay.
+                previous = load('recovery')
+                history = previous.pop('history', [])
+                replacement = load('replacement')
+                replacement.setdefault('snapshot', record['snapshot'])
+                history.append({'recovery': previous, 'replacement': replacement})
+                record['history'] = history
         store('recovery', record)
+        file_for('replacement').unlink(missing_ok=True)
         raise ValueError(f'{exc}; recovery: {file_for("recovery")}; inspect the receipt, then use '
                          'recovery-context and supply-review in the stopped worktree') from exc
     if kind == 'plan':
         plan = plan_path(load('plan'))
-        store('plan-start', {'sha': reviewed, 'report': report, 'blob': git('hash-object', '--', str(plan)),
-                             'raw_sha256': hashlib.sha256(plan.read_bytes()).hexdigest(),
-                             'mode': plan.stat().st_mode, 'git_mode': plan_git_mode(plan)})
+        raw = plan.read_bytes()
+        receipt = dict(sha=reviewed, report=report, blob=git('hash-object', '--', str(plan)),
+                       text=raw.decode(), raw_sha256=hashlib.sha256(raw).hexdigest(),
+                       mode=plan.stat().st_mode, git_mode=plan_git_mode(plan))
+        if recovered and (generation := load('recovery').get('generation')):
+            receipt['recovery_generation'] = generation
+        store('plan-start', receipt)
     return recovered or report
 
 
@@ -748,6 +1047,8 @@ def git_failure(exc):
 
 def plan_route():
     require_branch()
+    if has_acceptance():
+        return apply_plan_acceptance()
     if not file_for('plan-commit').exists():
         return 'review'
     intent = load('plan-commit')
@@ -761,10 +1062,114 @@ def plan_route():
     result = committed_plan_result()
     for key in ('plan-start', 'recovery', 'replacement'):
         file_for(key).unlink(missing_ok=True)
+    if exhausted_plan_round(result):
+        return 'exhausted'  # Preserve the fifth committed receipt; never dispatch a sixth reviewer.
     if result == 'again':
         file_for('plan-commit').unlink()
         return 'review'  # Start the next findings round without committing the previous one twice.
     return 'clean'  # Idempotent if Archon loses the result again before completing the loop.
+
+
+def exhausted_plan_round(result):
+    return (result == 'again' and file_for('run').exists() and file_for('plan-round').exists() and
+            load('plan-round') == {'sha': load('plan-commit')['parent'], 'number': 5})
+
+
+def plan_loop_result():
+    # An engine max-iteration failure cannot re-enter the loop. Stop inside its last
+    # round, after Git has landed and checked the commit, so the same run can resume.
+    if has_acceptance():
+        return apply_plan_acceptance()
+    result = committed_plan_result()
+    require(not exhausted_plan_round(result), 'plan review exhausted: five committed findings rounds')
+    return result
+
+
+ACCEPTED = 'accepted_by_human'
+ACCEPT_SUBJECT = 'plan review (plan): ' + ACCEPTED
+
+
+def validate_accepted_intent(intent):
+    decision = load('acceptance')
+    ctx = decision['context']
+    require(intent.get('result') == ACCEPTED and intent.get('subject') == ACCEPT_SUBJECT and
+            intent.get('parent') == ctx['head'] and intent.get('decision') == decision,
+            'accepted decision and pending commit disagree')
+    from plan_acceptance import PENDING, run_identity, validate_git
+    validate_git(sys.modules[__name__])
+    identity = run_identity(sys.modules[__name__])
+    require(all(ctx.get(k) == v for k, v in identity.items()) and ctx['artifacts']['run'] == identity,
+            'accepted checkout changed')
+    artifacts = ctx['artifacts']
+    for key in PENDING:
+        path = file_for(key)
+        require(not path.is_symlink() and (key in artifacts) == path.exists() and
+                (key not in artifacts or path.is_file() and
+                 hashlib.sha256(path.read_bytes()).hexdigest() == ctx['artifact_sha256'][key]),
+                'stopped review evidence changed: ' + key)
+    return decision
+
+
+def validate_accepted_tree(tree, ctx):
+    plan = plan_path(ctx['plan'])
+    raw = subprocess.check_output(['git', 'cat-file', 'blob', f'{tree}:{plan}'])
+    require(hashlib.sha256(raw).hexdigest() == ctx['raw_sha256'] and raw == plan.read_bytes() and
+            plan.stat().st_mode == ctx['mode'] and
+            git('ls-tree', tree, '--', str(plan)).split('\t', 1)[0] == f"{ctx['git_mode']} blob {ctx['blob']}",
+            'accepted bytes or mode do not match the Git tree and working plan')
+
+
+def accepted_candidate(ctx, original):
+    # Build the expected tree without touching the live index. Stage only the captured
+    # plan entry; an unrelated index change during the real git add cannot enter it.
+    plan = plan_path(ctx['plan'])
+    data = plan.read_bytes()
+    blob = subprocess.check_output(['git', 'hash-object', '-w', '--path', str(plan), '--stdin'], input=data).decode().strip()
+    require(blob == ctx['blob'] and hashlib.sha256(data).hexdigest() == ctx['raw_sha256'] and
+            subprocess.check_output(['git', 'cat-file', 'blob', blob]) == data,
+            'Git filter or changed draft does not preserve the exact accepted bytes')
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, 'GIT_INDEX_FILE': str(Path(tmp) / 'index')}
+        subprocess.run(['git', 'read-tree', original], env=env, check=True)
+        subprocess.run(['git', 'update-index', '--cacheinfo', ctx['git_mode'], blob, str(plan)], env=env, check=True)
+        return subprocess.check_output(['git', 'write-tree'], env=env, text=True).strip()
+
+
+def apply_plan_acceptance(reviewed=None):
+    # All Archon re-entry points share the same serialized commit/replay gate.
+    with review_writer():
+        return _apply_plan_acceptance(reviewed)
+
+
+def _apply_plan_acceptance(reviewed):
+    require_branch()
+    decision = load('acceptance')
+    ctx = decision['context']
+    require(reviewed is None or reviewed == ctx['head'], 'decision does not match reviewed HEAD')
+    if file_for('acceptance-commit').exists():
+        intent = load('acceptance-commit')
+        validate_accepted_intent(intent)
+        if head() == intent['parent']:
+            require('prepare' in intent, 'acceptance commit may have invoked a hook; inspect git status and hook outcome. '
+                    f"Do not retry automatically. Expected tree: {intent.get('tree')}; subject: {ACCEPT_SUBJECT!r}.")
+            resume_plan_prepare(intent)
+        return committed_plan_result()
+    require(acceptance_context(ctx['failure']) == ctx, 'decision context changed before commit; preserve edits outside the checkout, inspect the recorded decision and restore the exact accepted state before resuming')
+    plan = plan_path(ctx['plan'])
+    path = plan.with_name(plan.stem + '-review.md')
+    require(path.resolve() == path.absolute() and (not path.exists() or path.is_file() and path.stat().st_nlink == 1),
+            'unsafe review journal path')
+    if path.exists():
+        prior = subprocess.check_output(['git', 'cat-file', 'blob', f"{ctx['head']}:{path}"])
+        working = path.read_bytes()
+        require(working == prior or working.replace(b'\r\n', b'\n') == prior,
+                'working journal differs from prior evidence')
+    entry = (f"\n## plan @ {ctx['head']} — {ACCEPTED}\n\n"
+             f"{versions('plan', 'plan', ctx['review']['report'] or {})}"
+             'This is an explicit risk acceptance, not a clean review. Decision and run evidence:\n\n'
+             + '    ' + json.dumps(decision, sort_keys=True, ensure_ascii=False) + '\n')
+    commit_review(path, entry.encode(), ACCEPT_SUBJECT, ctx['head'], ACCEPTED, accepted=decision)
+    return committed_plan_result()
 
 
 def validate_plan_intent(intent):
@@ -776,8 +1181,13 @@ def validate_plan_intent(intent):
 
 def committed_plan_result():
     require_branch()
-    intent = load('plan-commit')
-    validate_plan_intent(intent)
+    if has_acceptance():
+        intent = load('acceptance-commit')
+        decision = validate_accepted_intent(intent)
+        validate_accepted_tree(head(), decision['context'])
+    else:
+        intent = load('plan-commit')
+        validate_plan_intent(intent)
     if intent['result'] == 'clean':
         require_canonical_plan(head())
     require('tree' in intent and not dirty() and git('show', '--no-show-signature', '-s', '--format=%P%n%T%n%s', 'HEAD').splitlines() ==
@@ -796,40 +1206,87 @@ def resume_plan_prepare(intent):
     """Continue only our exact append and stage; never reset a user's index or draft."""
     plan = plan_path(load('plan'))
     path = plan.with_name(plan.stem + '-review.md')
-    validate_plan_intent(intent)
+    accepted = intent['result'] == ACCEPTED
+    if accepted:
+        ctx = validate_accepted_intent(intent)['context']
+        from plan_acceptance import DOWNSTREAM
+        require(not any(file_for(key).exists() for key in DOWNSTREAM),
+                'cannot apply a plan decision after downstream work')
+    else:
+        validate_plan_intent(intent)
     if intent['result'] == 'clean':
         require_canonical_plan(intent['parent'])
     prep = intent['prepare']
     error = 'pending plan journal no longer matches; inspect the checkout'
     require_branch()
+    if prep['before'] is None:
+        # Keep the exclusive link on the journal volume, even with a separate Git dir.
+        # The write-ahead nonce identifies our partial file after process death.
+        require(path.resolve() == path.absolute() and re.fullmatch('[0-9a-f]{32}', prep['journal_id']), error)
+        pending = path.with_name('.execute-plan-' + prep['journal_id'] + '.tmp')
+        if pending.exists():
+            require(not pending.is_symlink() and pending.is_file() and head() == intent['parent'], error)
+            if path.exists():
+                require(pending.samefile(path) and hashlib.sha256(pending.read_bytes()).hexdigest() == prep['after'], error)
+            else:
+                require(pending.stat().st_nlink == 1 and prep['entry'].encode().startswith(pending.read_bytes()), error)
+            pending.unlink()
     require(head() == intent['parent'] and path.resolve() == path.absolute() and
             (not path.exists() or path.is_file() and path.stat().st_nlink == 1) and dirty() <= {str(plan), str(path)}, error)
     require([hashlib.sha256(plan.read_bytes()).hexdigest(), plan.stat().st_mode] == prep['draft'], error)
     data = path.read_bytes() if path.exists() else None
     digest = hashlib.sha256(data).hexdigest() if data is not None else None
-    require(digest in (prep['before'], prep['after']), error)
+    entry = prep['entry'].encode()
+    written = 0
+    if digest not in (prep['before'], prep['after']):
+        # Resume only the exact prefix of our interrupted append, not arbitrary edits.
+        size = prep['before_size']
+        require(data is not None and hashlib.sha256(data[:size]).hexdigest() == prep['before'] and
+                entry.startswith(data[size:]), error)
+        written = len(data) - size
     if data is not None:
         require(path.stat().st_mode == prep['mode'] if prep['mode'] is not None else
                 not path.stat().st_mode & 0o111, error)
     candidate = prep['candidate']
     staged = git('write-tree')
+    if accepted:
+        require(git_paths('diff', '--no-renames', '--name-only', '-z', intent['parent'], candidate) <= {str(plan)}, error)
+        validate_accepted_tree(candidate, ctx)
+    if accepted and staged == prep['original_index'] and staged != candidate:
+        require(digest == prep['before'], error)
+        git('--literal-pathspecs', 'add', '--', str(plan))
+        staged = git('write-tree')
+        require(staged == candidate, 'accepted plan staging changed unexpected index entries')
     if staged != candidate:
         require(digest == prep['after'] and matches_plan_stage(candidate, staged, path, prep), error)
     if digest != prep['after']:
-        with path.open('xb' if data is None else 'ab') as f:
-            f.write(prep['entry'].encode())
+        if data is None:
+            with pending.open('xb') as tmp:
+                tmp.write(entry)
+            os.link(pending, path)  # Fail rather than overwrite a concurrent edit.
+            pending.unlink()
+        else:
+            with path.open('ab') as f:
+                f.write(entry[written:])
+        require(hashlib.sha256(path.read_bytes()).hexdigest() == prep['after'], error)
     if staged == candidate:
         git('--literal-pathspecs', 'add', '--', str(path))
     expected = git('write-tree')
     require(matches_plan_stage(candidate, expected, path, prep), error)
     # The last atomic write is the point of no automatic retry: a lost process may
     # already have invoked a rejecting hook even if HEAD still names the parent.
-    store('plan-commit', {k: v for k, v in intent.items() if k != 'prepare'} | {'tree': expected})
+    if accepted:
+        validate_accepted_intent(intent)
+        validate_accepted_tree(expected, ctx)
+        require(head() == intent['parent'] and git('write-tree') == expected and
+                dirty() <= {str(plan), str(path)} and hashlib.sha256(path.read_bytes()).hexdigest() == prep['after'], error)
+    store('acceptance-commit' if accepted else 'plan-commit',
+          {k: v for k, v in intent.items() if k != 'prepare'} | {'tree': expected})
     git('commit', '-q', '-s', '-m', intent['subject'])
     require(committed_plan_result() == intent['result'], 'commit hook changed reviewed contents; review again')
 
 
-def commit_review(path, entry, message, reviewed, plan_result=None, *, code_scope=None):
+def commit_review(path, entry, message, reviewed, plan_result=None, *, code_scope=None, accepted=None):
     data = path.read_bytes() if path.exists() else None
     journal = (data or b'') + entry
     blob = subprocess.check_output(['git', 'hash-object', '-w', '--path', str(path), '--stdin'], input=journal).decode().strip()
@@ -837,16 +1294,25 @@ def commit_review(path, entry, message, reviewed, plan_result=None, *, code_scop
     require(stored in (journal, journal.replace(b'\r\n', b'\n')), 'Git filter changes review journal evidence; inspect attributes')
     if plan_result:
         mode = path.stat().st_mode if data is not None else None
-        receipt = load('plan-start')
+        receipt = accepted['context'] if accepted else load('plan-start')
         # Write ahead of *both* visible journal mutations, including first creation.
         prep = {'candidate': git('write-tree'), 'entry': entry.decode(), 'mode': mode,
                 'git_mode': plan_git_mode(path) if mode is not None else '100644',
                 'blob': blob,
+                'before_size': len(data or b''),
                 'before': hashlib.sha256(data).hexdigest() if data is not None else None,
                 'after': hashlib.sha256((data or b'') + entry).hexdigest(),
                 'draft': [receipt['raw_sha256'], receipt['mode']]}
-        intent = {'parent': reviewed, 'subject': message, 'result': plan_result, 'prepare': prep}
-        store('plan-commit', intent)
+        if data is None:
+            prep['journal_id'] = os.urandom(16).hex()
+        intent = {'parent': reviewed, 'subject': message, 'result': plan_result, 'prepare': prep, 'receipt': receipt}
+        if accepted:
+            prep['original_index'] = prep['candidate']
+            prep['candidate'] = accepted_candidate(receipt, prep['original_index'])
+            require(acceptance_context(receipt['failure']) == receipt and load('acceptance') == accepted, 'decision context changed before staging')
+            intent.pop('receipt')
+            intent['decision'] = accepted
+        store('acceptance-commit' if accepted else 'plan-commit', intent)
         resume_plan_prepare(intent)
         return
     with path.open('ab') as f:
@@ -865,6 +1331,8 @@ def commit_review(path, entry, message, reviewed, plan_result=None, *, code_scop
 
 def finish(kind, reviewed, report, evidence=None):
     require_branch()
+    if kind == 'plan' and has_acceptance():
+        return apply_plan_acceptance(reviewed)
     require(kind in ('plan', 'code') and reviewed == head(), 'stale review or unauthorized commit')
     if kind == 'plan' and (pending_review('plan') or '_recovery_token' in report):
         require(pending_review('plan') and report == recovered_report(),
@@ -941,14 +1409,20 @@ def finish(kind, reviewed, report, evidence=None):
 
 
 if __name__ == '__main__':
+    from acceptance_cli import dispatch
+
+    def input_report(kind):
+        return None if kind == 'plan' and has_acceptance() else json.load(sys.stdin)
+
     commands = {'sizing-base': sizing_base, 'code-route': code_route, 'committed-code-result': committed_code_result,
-                'committed-plan-result': committed_plan_result, 'plan-route': plan_route, 'implementation-route': implementation_route, 'recovery-context': recovery_context, 'supply-review': lambda token: supply_review(token, json.load(sys.stdin)),
-                'review-receipt': lambda kind, sha: review_receipt(kind, sha, json.load(sys.stdin)), 'approve': approve, 'init': init, 'prepare': lambda rev: prepare(json.load(sys.stdin), rev), 'select': select,
+                'committed-plan-result': committed_plan_result, 'plan-loop-result': plan_loop_result, 'plan-route': plan_route, 'implementation-route': implementation_route, 'recovery-context': recovery_context, 'supply-review': lambda token: supply_review(token, json.load(sys.stdin)),
+                'review-receipt': lambda kind, sha: review_receipt(kind, sha, input_report(kind)), 'approve': approve, 'init': init, 'prepare': lambda rev: prepare(json.load(sys.stdin), rev), 'select': select,
                 'advance': advance, 'final-scope': final_scope, 'begin': begin, 'stage': stage, 'workflow-stage': workflow_stage, 'templates': templates,
                 'review-action': lambda sha: review_action(sha, json.load(sys.stdin)), 'implemented': lambda: implemented(json.load(sys.stdin)),
-                'finish': lambda kind, sha, evidence=None: finish(kind, sha, json.load(sys.stdin), evidence)}
+                'finish': lambda kind, sha, evidence=None: finish(kind, sha, input_report(kind), evidence)}
     try:
-        value = commands[sys.argv[1]](*sys.argv[2:])
+        command = sys.argv[1]
+        value = dispatch(command, *sys.argv[2:]) if command in ('acceptance-context', 'accept-plan') else commands[command](*sys.argv[2:])
         if value is not None:
             print(value if isinstance(value, str) else json.dumps(value))
     except (ValueError, OSError, subprocess.SubprocessError) as exc:

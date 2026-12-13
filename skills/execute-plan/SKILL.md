@@ -1,15 +1,15 @@
 ---
 name: execute-plan
-description: Execute a human-approved implementation plan as reviewed local Git commits - plan review until clean, implementation module by module, a code review loop per module, and a whole-plan review for multi-module plans. Use when a human approves a specific committed plan and revision for implementation, or asks to execute or run an approved plan. Never pushes, opens a PR or deploys.
+description: Execute a human-approved implementation plan as reviewed local Git commits - plan review until clean or explicit human acceptance of the current draft and its risks, implementation module by module, a code review loop per module, and a whole-plan review for multi-module plans. Use when a human approves a specific committed plan and revision for implementation, or asks to execute or run an approved plan. Never pushes, opens a PR or deploys.
 metadata:
-  version: "0.2.1"
+  version: "0.3.0"
 ---
 
 # execute-plan
 
 `execute-plan` fixes a process, not the tools used inside it. A deterministic driver and an Archon workflow run:
 
-1. **Plan review** until a round has zero findings. Each round with findings commits the corrected plan together with its review log.
+1. **Plan review** until a round has zero findings, by default. A human may instead accept the exact committed plan before the first review or the current draft and its risks at a stopped review. The journal records `accepted_by_human`, never `clean`, for that decision.
 2. **Sizing**: keep a simple plan as one module, or group a complex plan into ordered modules by relatedness, effort and acceptance check.
 3. **Per module**: implement, verify, then review only that module's cumulative change from its fixed base. Each fix is committed with its journal entry and reviewed again. A fix is never a pass.
 4. **Whole plan** (two or more modules only): after the last module is clean, review the combined change against the entire plan, and re-review after integration fixes.
@@ -34,6 +34,17 @@ python3 <this skill's directory>/scripts/execute_plan.py approve <plan-path> <ap
 - The driver creates branch `execute-plan/<id>` and a sibling worktree `<repo>-execute-plan-runs/<id>` from the approved commit and checks its full SHA and effective remote in the new worktree before starting Archon. It passes the registered ID with `--project` and executes in the new worktree with `--cwd` and `--no-worktree`. The workflow does not run in the registered checkout or see its untracked files.
 - The branch name is derived from the plan and revision, so the same approval cannot start twice.
 
+### Start without a plan review
+
+Use `--accept-plan` only when the human explicitly accepts this exact committed revision without automatic plan review (for example, “这个版本我已审阅，跳过计划审查，直接实现”). Ordinary approval, “continue”, “retry”, subagent messages and background events do not authorize this. Resolve any known product choices in the committed plan first. If the user has already given that explicit instruction for this revision, do not ask again.
+
+```sh
+python3 "$driver" approve "$plan" "$approved_sha" --accept-plan \
+  --reason "I reviewed this revision and accept the risk of proceeding without plan review."
+```
+
+For direct human execution omit both names. An agent acting on the user's instruction must append `--authorized-by "<human>" --executed-by "<agent>"` and give the actual reason. The driver checks the exact committed plan bytes and mode, records `accepted_by_human` with `review_rounds: 0` and no review receipt, and proceeds to sizing. Implementation checks, code reviews, fixes and multi-module integration review still run. This option starts a new run only. For an existing stopped run use `accept-plan` below.
+
 While it runs, do not drive the review loops by hand in parallel. Inside an `execute-plan/*` worktree never start another run: Archon owns the active one. Do not push, merge or open a PR as part of this workflow.
 
 ## Requirements
@@ -47,6 +58,33 @@ While it runs, do not drive the review loops by hand in parallel. Inside an `exe
 The run stops, and never records a pass, when: a review reports incomplete coverage or a blocker; findings and actual edits disagree; a review step wrote to the tree; the implementer reports anything but complete, left uncommitted work, or touched the plan, review logs or configuration; a configured verification command fails; a commit is rejected or a hook changes the reviewed contents; or five review rounds pass without a clean one.
 
 Report the stop to the human with the checkout path and branch that the command printed. Inspect that checkout with `git status`, including staged work and any uncommitted journal entry. Do not roll back a draft or start another approval. If a reviewer reports a transient transport failure, the review agent retries just that task twice, with 2s and 4s delays, not another findings round. This policy applies inside a functioning review agent; if Archon cannot launch that agent at all, fix the provider/environment and use `archon workflow resume <run-id>`. Never silently substitute a model.
+
+### Accept the current plan after a review stops
+
+These are three different actions: `approve` starts a new run from a committed revision; `supply-review` provides missing review evidence in an existing run; `accept-plan` records a human decision to proceed **without claiming the review passed**. Use the first two paths by default. Accepting a plan does not accept code, waive tests, or publish anything.
+
+From the **root** of the stopped run’s isolated worktree, set `driver` to the current installed `scripts/execute_plan.py` and use the full Archon run ID. The installed CLI checks the run and delegates to its pinned runtime. Do not start another run:
+
+```sh
+python3 "$driver" acceptance-context --run "$run_id"
+python3 "$driver" accept-plan --run "$run_id" --context "$token" \
+  --reason "I reviewed this draft and accept the outstanding review risks."
+archon workflow resume "$run_id"
+```
+
+The first command is read-only. Inspect the displayed revision, draft SHA-256 and diff, the version covered by each available receipt, and all outstanding findings, missing reviews and decisions. Compare `diff` (HEAD to draft) with `review.receipt_diff` (receipt to draft, when available). An empty HEAD diff does not mean that the reviewer saw this draft. A stopped review snapshot can include text later removed from the draft; the acceptance journal retains that evidence. Use the token from that output, not an old token or `recovery-context`. Before accepting, inspect a fresh context after any change or retry. The token binds the failed attempt as well as the draft. A retry invalidates it even if HEAD and the file contents are unchanged. The driver checks that Archon is still stopped at that attempt before recording the decision. If a supplied review no longer matches, re-review the current draft and supply a fresh receipt first. If implementation depends on a product choice, get the human’s choice and write it into the plan first; a reviewer timeout can be accepted, an unspecified behavior must not be guessed. For a reported product question, record its answer on a new line outside code fences: `Decision: <question> => <chosen behavior>`. Copy the question exactly, preserving spaces and tabs. For a multiline question use its JSON string, including the surrounding quotes and escaped line breaks. Then get a new context token.
+
+Before acting on behalf of a human, show them the exact plan path, HEAD, draft digest and changes, outstanding findings, blockers, missing or unknown coverage, and any difference between the reviewed and proposed versions. Include the current replacement review and any superseded reports in `artifacts.replacement.history`, distinguishing each from the original. If a replay stopped again, disclose prior findings from `artifacts.recovery.history` alongside the latest report. Historical entries are evidence only, not reusable receipts. If the draft or risk evidence changes, disclose the changes and obtain fresh authorization. Do not ask again if the human already saw and explicitly accepted this same draft and risk evidence in the current session.
+
+An agent may run `accept-plan` only when the human explicitly authorizes this exact draft and its disclosed risks to enter implementation (for example, “计划审查可以了，进入代码实现”). In that case use both `--authorized-by` for the human and `--executed-by` for the agent, and record the reason faithfully. Do not ask the user to type the command again. “Continue”, “retry”, an earlier approval of the original plan, a subagent message, or a background event is not that authorization. The names in the audit log describe the caller’s attribution; they are not authenticated identities.
+
+After a disconnect, you can also accept at the interrupted-draft checkpoint created by `resume`. With no receipt, coverage and findings are unknown. If a complete receipt survived a disconnect before commit preparation, the draft must still match its bytes and mode. The five-round limit counts verified plan revisions, not Archon loop iterations. After a fifth-round commit interruption, resume first: the driver verifies the landed commit and journal before offering acceptance at the exhaustion stop. Neither path permits accepting a failed Git operation.
+
+Once `accept-plan` records a decision, do not edit the draft or supply another plan review. If the command response was lost, run `acceptance-context` again at the same stop. It returns the recorded decision (including the original draft digest and caller names), `matches`, and `next_step` instead of issuing another token. If the checkout changed, preserve your edits outside the worktree and compare the draft and index with the recorded decision. Restore the exact accepted state before resuming; a new token cannot replace an existing decision.
+
+After resume, the workflow commits the accepted plan and decision, preserving the original review evidence. Sizing starts from that commit. Implementation verification, module review/fix loops and final integration review remain unchanged. A wrong checkout, unrelated edit, failed Git hook, or failure after plan review is not a plan risk and cannot be waived.
+
+**Older runs:** this feature is available only to runs started with a supporting pinned runtime and workflow (0.3.0 or later). Updating the installed skill does not change a run pinned to 0.2.1. Such a run must use its original recovery process; do not edit the pinned snapshot, inject a decision, or fabricate a review receipt. No migration is provided.
 
 ### Recover a blocked review receipt
 

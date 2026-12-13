@@ -20,8 +20,21 @@ def agent(node):
     text = plan.read_text()
     replacement = Path($ARTIFACTS_DIR) / 'execute-plan-replacement.json'
     if node in ('plan_review', 'code_review') and replacement.exists():
-        return json.loads(replacement.read_text())['report']
+        recovery = json.loads((replacement.parent / 'execute-plan-recovery.json').read_text())
+        if node == recovery['kind'] + '_review':
+            return json.loads(replacement.read_text())['report']
     if node == 'plan_review':
+        if 'exhaustion fixture' in text:
+            plan.write_text(text + 'incremental clarification\n')
+            return report('incremental issue')
+        if 'acceptance fixture' in text:
+            with (Path($ARTIFACTS_DIR) / 'fixture-review-calls').open('a') as calls:
+                print(node, file=calls)
+            plan.write_text(text + 'clarified despite missing cross-review\n')
+            result = report('ambiguous default')
+            result.update(coverage_complete=False, blockers=['cross-review timed out'],
+                          missing_tasks=['independent cross-review'])
+            return result
         if 'clarified' in text:
             return report()
         plan.write_text(text + 'clarified\n')
@@ -74,11 +87,19 @@ def fake_turns(nodes):
         if 'prompt' in node:
             node.pop('prompt')
             node['bash'] = shlex.join([sys.executable, '-m', 'xonsh', '--no-rc', str(script), node['id']])
+        elif node['id'] == 'plan_route':
+            node['bash'] = ('if [ -e "$ARTIFACTS_DIR/fixture-interrupt-decision" ]; then '
+                            'mv "$ARTIFACTS_DIR/fixture-interrupt-decision" "$ARTIFACTS_DIR/fixture-stopped-decision"; '
+                            'exit 90; fi\n' + node['bash'])
         elif node['id'] == 'plan_commit':
             node['bash'] = ('if grep -q "before commit" "$INPUTS_PLAN" && '
                             '[ ! -e "$ARTIFACTS_DIR/fixture-stopped" ]; then '
                             'touch "$ARTIFACTS_DIR/fixture-stopped"; exit 1; fi\n' + node['bash'])
         elif node['id'] == 'plan_result':
+            node['bash'] = ('if [ -e "$ARTIFACTS_DIR/fixture-interrupt-result" ] && '
+                            '[ "$(python3 "$INPUTS_HOME/scripts/execute_plan.py" committed-plan-result)" = accepted_by_human ]; then '
+                            'mv "$ARTIFACTS_DIR/fixture-interrupt-result" "$ARTIFACTS_DIR/fixture-stopped-result"; '
+                            'exit 91; fi\n' + node['bash'])
             node['bash'] = ('if grep -q "after clean commit" "$INPUTS_PLAN" && '
                             '[ "$(python3 "$INPUTS_HOME/scripts/execute_plan.py" committed-plan-result)" = clean ] && '
                             '[ ! -e "$ARTIFACTS_DIR/fixture-result-lost" ]; then '
@@ -133,6 +154,12 @@ def run_plan(home, content, commits, modules, final_rounds):
         driver = str(Path(gitdir) / 'execute-plan-runtime/scripts/execute_plan.py')
         token = subprocess.check_output([sys.executable, driver, 'recovery-context'], env=env, cwd=cwd, text=True).strip()
         receipt = json.loads(checkpoint.read_text())['report']
+        if 'code outage' in content:
+            refused = subprocess.run([sys.executable, driver, 'accept-plan', '--run', checkpoint.parent.name,
+                                      '--context', token, '--reason', 'must never waive code review'],
+                                     text=True, capture_output=True, env=env, cwd=cwd)
+            assert refused.returncode and 'not stopped at an eligible plan-review' in refused.stderr, refused
+            assert not (checkpoint.parent / 'execute-plan-acceptance.json').exists()
         if 'before commit' in content:
             assert receipt['findings'] == ['ambiguous'], 'the accepted receipt must survive until commit'
         if receipt is None:
@@ -175,7 +202,7 @@ def projects():
     return json.loads($(archon project list --json))['projects']
 
 
-if len(sys.argv) > 1:
+if len(sys.argv) > 1 and sys.argv[1] != '--acceptance-only':
     print(json.dumps(agent(sys.argv[1])))
 else:
     sys.path.insert(0, str(script.parent))
@@ -196,7 +223,12 @@ import execute_plan as d
 commit = d.commit_review
 def stop_after_commit(*args, **kwargs):
     commit(*args, **kwargs)
-    if 'lost bookkeeping' not in Path(d.load('plan')).read_text():
+    text = Path(d.load('plan')).read_text()
+    if args[2] == 'plan review (plan): apply findings':
+        number = d.load('plan-round')['number']
+        if ('interrupt fourth' in text and number == 4) or ('interrupt fifth' in text and number == 5):
+            sys.exit(92)
+    if 'lost bookkeeping' not in text:
         return
     subject = d.git('log', '-1', '--format=%s')
     cut = subject.split()[0] + ('-again' if subject.endswith('apply findings') else '-clean')
@@ -233,6 +265,23 @@ print(d.finish(*args[:2], report, *args[2:]) if cmd == 'finish' else d.review_ac
         caller = Path(tmp) / 'plan-edits'
         git worktree add -qb plan-edits @(caller)
         cd @(caller)
+        from acceptance_smoke import run_acceptance, run_accepted, run_startup
+        $ARCHON_HOME = str(Path(tmp) / 'startup-archon')
+        run_startup(home, plan, __xonsh__.env.detype())
+        accept_caller = Path(tmp) / 'acceptance-caller'
+        git worktree add -qb acceptance-caller @(accept_caller)
+        cd @(accept_caller)
+        $ARCHON_HOME = str(Path(tmp) / 'acceptance-archon')
+        run_acceptance(home, plan, config, __xonsh__.env.detype())
+        git restore --source=main --staged --worktree -- @(config)
+        for i, case in enumerate(('exhaustion fixture', 'lost receipt', 'exhaustion fixture; interrupt fifth',
+                                  'exhaustion fixture; interrupt fourth', 'before commit', 'acceptance fixture; replacement')):
+            $ARCHON_HOME = str(Path(tmp) / f'accepted-{i}-archon')
+            run_accepted(home, plan, __xonsh__.env.detype(), case)
+        if '--acceptance-only' in sys.argv:
+            sys.exit(0)
+        cd @(caller)
+        $ARCHON_HOME = str(Path(tmp) / 'archon')
         first = run_plan(home, '### U1. API\n### U2. Migration\n### U3. API tests (lost receipt)\n', 10, ['U1,U3', 'U2'], 2)
         second = run_plan(home, '### U1. Small standalone change (recover fixture; lost bookkeeping)\n', 5, ['U1'], 0)
         third = run_plan(home, '### U1. Stop before commit\n', 5, ['U1'], 0)
