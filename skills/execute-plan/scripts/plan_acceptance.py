@@ -67,6 +67,8 @@ def semantic_report(d, report):
               isinstance(report.get('summary'), str) and report['summary'].strip() and
               all(isinstance(report.get(key), list) and all(isinstance(s, str) and s.strip()
                   for s in report[key]) for key in arrays), 'malformed plan review; inspect the stopped node')
+    if 'external_review' in report:
+        d.validate_external_review_shape(report['external_review'])
 
 
 def validate_git(d):
@@ -185,8 +187,10 @@ def context(d, failure=None):
                           'not an interrupted plan review checkpoint')
             else:
                 semantic_report(d, report)
-                d.require(recovery.get('reason') in ('review incomplete or blocked',
+                reason = recovery.get('reason')
+                d.require((reason in ('review incomplete or blocked',
                           'review incomplete or blocked; inspect Archon output', 'outstanding plan findings; no changes applied')
+                          or (isinstance(reason, str) and reason.startswith('external review failed without usable receipt:')))
                           and isinstance(snapshot, dict) and 'decision_lines' in snapshot, 'not a semantic review stop')
                 origin = 'stopped plan review receipt'
         if 'replacement' in artifacts:

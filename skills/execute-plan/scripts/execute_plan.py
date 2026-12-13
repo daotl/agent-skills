@@ -85,7 +85,136 @@ def versions(kind, scope, report):
     lines = [f'Versions: execute-plan {version()}', 'Review skills: ' + ('; '.join(used(report)) or 'none reported')]
     if kind == 'code' and file_for('implemented').exists() and load('implemented')[0] == scope:
         lines.append('Implementation skills: ' + ('; '.join(load('implemented')[1]) or 'none reported'))
+    ext_line = format_external_review(report)
+    if ext_line:
+        lines.append(ext_line)
     return '\n'.join(lines) + '\n\n'
+
+
+EXTERNAL_REVIEW_FIELDS = {
+    'status', 'usable_receipt', 'provider', 'route', 'failure_class',
+    'failure_reason', 'acp_outcome', 'acpx_exit', 'message_chunks',
+    'permission_category', 'coverage_note',
+}
+EXTERNAL_REVIEW_STATUSES = ('completed', 'local_fallback', 'failed', 'not_run')
+EXTERNAL_REVIEW_FAILURE_CLASSES = (
+    'none', 'permission_denied', 'schema_invalid', 'interrupted',
+    'timeout', 'auth_failed', 'quota_exhausted', 'transport_unavailable', 'other',
+)
+LOCAL_FALLBACK_NOTE = '本地替代，未获独立跨模型回执'
+
+
+def canonical_report(report):
+    if not isinstance(report, dict):
+        return report
+    out = {k: v for k, v in report.items() if k != '_recovery_token'}
+    if 'external_review' in out:
+        ext = out['external_review']
+        if ext is None:
+            out.pop('external_review')
+        elif isinstance(ext, dict):
+            out['external_review'] = {k: v for k, v in ext.items() if k in ('status', 'usable_receipt') or v is not None}
+    return out
+
+
+def validate_external_review_shape(ext):
+    if ext is None:
+        return None
+    require(isinstance(ext, dict), 'external_review must be a JSON object')
+    extra = set(ext) - EXTERNAL_REVIEW_FIELDS
+    require(not extra, f'unexpected external_review fields: {", ".join(sorted(extra))}')
+    # OpenAI/Codex strict mode requires every property to be present (with null for omitted optionals).
+    # Keep status and usable_receipt strictly non-null, and normalize null optional subfields to absent.
+    ext = {k: v for k, v in ext.items() if k in ('status', 'usable_receipt') or v is not None}
+    status = ext.get('status')
+    require(isinstance(status, str) and status in EXTERNAL_REVIEW_STATUSES, 'invalid external_review status')
+    usable = ext.get('usable_receipt')
+    require(type(usable) is bool, 'external_review.usable_receipt must be a boolean')
+    for key in ('provider', 'route', 'failure_reason', 'acp_outcome', 'permission_category', 'coverage_note'):
+        if key in ext:
+            require(isinstance(ext[key], str), f'external_review.{key} must be a string')
+    if 'failure_class' in ext:
+        require(isinstance(ext['failure_class'], str) and ext['failure_class'] in EXTERNAL_REVIEW_FAILURE_CLASSES,
+                'invalid external_review failure_class')
+    if 'acpx_exit' in ext:
+        require(type(ext['acpx_exit']) is int, 'external_review.acpx_exit must be an integer')
+    if 'message_chunks' in ext:
+        require(type(ext['message_chunks']) is int and ext['message_chunks'] >= 0,
+                'external_review.message_chunks must be a non-negative integer')
+    if status == 'completed':
+        require(usable is True, 'external review without a usable receipt cannot be marked completed')
+        if 'message_chunks' in ext:
+            require(ext['message_chunks'] > 0, 'external review with zero message chunks cannot be marked completed')
+        if 'acp_outcome' in ext:
+            require(ext['acp_outcome'] == 'end_turn', 'external review cannot be marked completed without ACP end_turn')
+        if 'failure_class' in ext:
+            require(ext['failure_class'] == 'none', 'completed external review cannot carry a failure_class')
+        if 'failure_reason' in ext:
+            require(not ext['failure_reason'].strip(), 'completed external review cannot carry a failure_reason')
+        if 'permission_category' in ext and ext['permission_category'].strip():
+            require(ext.get('acpx_exit') == 5, 'completed external review cannot carry permission_category without acpx_exit=5')
+        if 'acpx_exit' in ext:
+            exit_code = ext['acpx_exit']
+            if exit_code == 5:
+                require(ext.get('acp_outcome') == 'end_turn'
+                        and type(ext.get('message_chunks')) is int and ext['message_chunks'] > 0,
+                        'completed external review with acpx_exit=5 requires acp_outcome=end_turn and positive message_chunks')
+            else:
+                require(exit_code == 0, 'completed external review cannot carry a non-zero acpx_exit')
+        if 'acp_outcome' in ext or 'acpx_exit' in ext:
+            require(ext.get('acp_outcome') == 'end_turn'
+                    and type(ext.get('message_chunks')) is int and ext['message_chunks'] > 0,
+                    'completed external review with ACP telemetry requires acp_outcome=end_turn and positive message_chunks')
+    elif status in ('local_fallback', 'failed'):
+        require(usable is False, f'external review with status {status} cannot claim usable_receipt=true')
+        if 'failure_class' in ext:
+            require(ext['failure_class'] != 'none', f'external review with status {status} cannot carry failure_class=none')
+        has_reason = isinstance(ext.get('failure_reason'), str) and bool(ext['failure_reason'].strip())
+        has_class = isinstance(ext.get('failure_class'), str) and ext['failure_class'] != 'none'
+        require(has_reason or has_class, f'external review with status {status} must record failure_reason or failure_class')
+    else:
+        require(usable is False, 'not_run external review cannot claim usable_receipt=true')
+        if 'failure_class' in ext:
+            require(ext['failure_class'] == 'none', 'not_run external review cannot carry a failure_class')
+        if 'failure_reason' in ext:
+            require(not ext['failure_reason'].strip(), 'not_run external review cannot carry a failure_reason')
+        for key in ('acp_outcome', 'acpx_exit', 'message_chunks', 'permission_category'):
+            require(key not in ext, f'not_run external review cannot carry {key}')
+    return ext
+
+
+def format_external_review(report):
+    ext = report.get('external_review') if isinstance(report, dict) else None
+    if not isinstance(ext, dict) or not isinstance(ext.get('status'), str):
+        return None
+    status = ext['status']
+    label = LOCAL_FALLBACK_NOTE if status == 'local_fallback' else status
+    details = []
+    if status == 'local_fallback':
+        details.append('status=local_fallback')
+    for key in ('provider', 'route'):
+        val = ext.get(key)
+        if isinstance(val, str) and val.strip():
+            details.append(f'{key}={" ".join(val.split())}')
+    if type(ext.get('usable_receipt')) is bool:
+        details.append('usable_receipt=' + ('true' if ext['usable_receipt'] else 'false'))
+    for key in ('failure_class', 'acp_outcome', 'acpx_exit', 'message_chunks', 'permission_category'):
+        val = ext.get(key)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        if key == 'failure_class' and val == 'none' and status == 'completed':
+            continue
+        details.append(f'{key}={" ".join(str(val).split())}')
+    reason = ext.get('failure_reason')
+    if isinstance(reason, str) and reason.strip():
+        details.append(f'reason={" ".join(reason.split())}')
+    note = ext.get('coverage_note')
+    if isinstance(note, str) and note.strip():
+        clean_note = ' '.join(note.split())
+        if clean_note != label:
+            details.append(f'note={clean_note}')
+    suffix = f' ({"; ".join(details)})' if details else ''
+    return f'External review: {label}{suffix}'
 
 
 def parse_config(raw):
@@ -935,7 +1064,10 @@ def workflow_stage(name):
     return (method + '\nFor a transient transport failure or a missing agent response, retry only that task, '
             'at most twice (wait 2s then 4s). Keep completed task receipts only for identical content, scope '
             'and model configuration; if uncertain, review again. Do not switch models. Do not retry quota '
-            'exhaustion, invalid authentication, unavailable extensions, workspace mismatch or product decisions. '
+            'exhaustion, invalid authentication, permission denial, unavailable extensions, workspace mismatch '
+            'or product decisions. Never loosen read-only permissions or treat ACP end_turn alone as review '
+            'completion; preserve external review failure reasons and coverage status in external_review (and '
+            f'mark an authorized local fallback as "{LOCAL_FALLBACK_NOTE}"). '
             'List unfinished reviewer/scope pairs with reasons in missing_tasks, human questions in decisions, '
             'and unmet environment conditions in prerequisites. Use empty arrays when none; report all '
             'simultaneous issues.')
@@ -1024,7 +1156,8 @@ def _supply_review(token, report):
     require(token == recovery_context(), 'review inputs changed; review the current draft again')
     require(isinstance(report, dict), 'replacement review must be a JSON object')
     fields = {'coverage_complete', 'findings', 'blockers', 'missing_tasks', 'decisions', 'prerequisites', 'summary', 'skills'}
-    missing, extra = fields - report.keys(), report.keys() - fields
+    optional_fields = {'external_review'}
+    missing, extra = fields - report.keys(), report.keys() - (fields | optional_fields)
     require(not missing, f'missing replacement fields: {", ".join(sorted(missing))}')
     require(not extra, f'unexpected replacement fields: {", ".join(sorted(extra))}')
     require(all(report.get(key) == [] for key in ('missing_tasks', 'decisions', 'prerequisites')),
@@ -1103,16 +1236,17 @@ def review_receipt(kind, reviewed, report):
             review_patch(load('scope')['base'], reviewed)
         items, _ = validate_report(report)
         if recovered:
-            require(report == {k: v for k, v in recovered.items() if k != '_recovery_token'},
+            require(canonical_report(report) == canonical_report(recovered),
                     'live review differs from supplied review; reconcile the receipts')
         require(not (items and unchanged), 'outstanding plan findings; no changes applied')
     except ValueError as exc:
         record = {'kind': kind, 'sha': reviewed, 'scope': load('scope') if kind == 'code' else 'plan',
-                  'report': report, 'generation': os.urandom(16).hex()}
+                  'report': report, 'reason': str(exc), 'generation': os.urandom(16).hex()}
+        if isinstance(report, dict) and isinstance(report.get('external_review'), dict):
+            record['external_review'] = report['external_review']
         if kind == 'plan':
             from plan_acceptance import receipt_snapshot
             record['snapshot'] = receipt_snapshot(sys.modules[__name__])
-            record['reason'] = str(exc)
             if recovered:
                 # The replay agent may report just the new blocker. Preserve both
                 # earlier receipts without making either available for replay.
@@ -1129,7 +1263,8 @@ def review_receipt(kind, reviewed, report):
     if kind == 'plan':
         plan = plan_path(load('plan'))
         raw = plan.read_bytes()
-        receipt = dict(sha=reviewed, report=report, blob=git('hash-object', '--', str(plan)),
+        stored_report = {k: v for k, v in recovered.items() if k != '_recovery_token'} if recovered else report
+        receipt = dict(sha=reviewed, report=stored_report, blob=git('hash-object', '--', str(plan)),
                        text=raw.decode(), raw_sha256=hashlib.sha256(raw).hexdigest(),
                        mode=plan.stat().st_mode, git_mode=plan_git_mode(plan))
         if recovered and (generation := load('recovery').get('generation')):
@@ -1139,6 +1274,11 @@ def review_receipt(kind, reviewed, report):
 
 
 def validate_report(report):
+    require(isinstance(report, dict), 'invalid review receipt')
+    ext = validate_external_review_shape(report['external_review']) if 'external_review' in report else None
+    if ext is not None and ext['status'] == 'failed':
+        detail = (ext.get('failure_reason') or '').strip() or ext.get('failure_class') or 'unknown reason'
+        raise ValueError(f'external review failed without usable receipt: {detail}')
     require(not any(report.get(k) for k in ('missing_tasks', 'decisions', 'prerequisites')),
             'review incomplete or blocked')
     require(report.get('coverage_complete') is True and report.get('blockers') == [], 'review incomplete or blocked; inspect Archon output')
@@ -1342,8 +1482,8 @@ def finish(kind, reviewed, report, evidence=None):
         saved = load('plan-start') if file_for('plan-start').exists() else None
         require(isinstance(saved, dict) and 'git_mode' in saved and 'raw_sha256' in saved,
                 'missing compatible plan receipt; for a legacy workflow restore the original skill version at INPUTS_HOME before resuming')
-        require(saved.get('sha') == reviewed and saved.get('report') ==
-                {k: v for k, v in report.items() if k != '_recovery_token'}, 'missing matching plan receipt')
+        require(saved.get('sha') == reviewed and canonical_report(saved.get('report')) == canonical_report(report),
+                'missing matching plan receipt')
         require(saved['raw_sha256'] == hashlib.sha256(plan.read_bytes()).hexdigest() and
                 saved.get('blob') == git('hash-object', '--', str(plan)) and saved.get('mode') == plan.stat().st_mode,
                 'plan draft changed after review; re-review before committing')
