@@ -64,7 +64,12 @@ def agent(node):
         git add -- @(target)
         git commit -qm implement
         return dict(status='complete', not_published=True, verification='fixture', skills=['fixture-worker 4.5.6'])
-    needs_fix = not target.exists() or target.read_text() != expected
+    six_fixes = 'six fixes' in text and scope in ('U1', 'U1,U3')
+    exhaust_final = 'exhaust final' in text and final
+    final_three_fixes = 'final three fixes' in text and final
+    done_target = target.exists() and target.read_text() == expected
+    fix_count = 0 if (not (six_fixes or final_three_fixes) or not target.exists() or done_target) else len(target.read_text().splitlines()) - (1 if six_fixes else 0)
+    needs_fix = not done_target
     if node == 'code_review':
         marker = Path($ARTIFACTS_DIR) / 'fixture-code-disconnected'
         if 'lost code receipt' in text and not marker.exists():
@@ -78,7 +83,16 @@ def agent(node):
         return result
     assert node == 'fix_code', node
     assert needs_fix, 'clean review should never invoke the fixer'
-    target.write_text(expected)
+    if exhaust_final:
+        previous = target.read_text() if target.exists() else ''
+        target.write_text(previous + 'still missing integration\n')
+    elif final_three_fixes and fix_count < 2:
+        previous = target.read_text() if target.exists() else ''
+        target.write_text(previous + f'integration fix {fix_count + 1}\n')
+    elif six_fixes and fix_count < 5:
+        target.write_text(target.read_text() + f'\nfix {fix_count + 1}')
+    else:
+        target.write_text(expected)
     return dict(complete=True, evidence='checked')
 
 
@@ -231,7 +245,7 @@ def stop_after_commit(*args, **kwargs):
     text = Path(d.load('plan')).read_text()
     if args[2] == 'plan review (plan): apply findings':
         number = d.load('plan-round')['number']
-        if ('interrupt fourth' in text and number == 4) or ('interrupt fifth' in text and number == 5):
+        if ('interrupt ninth' in text and number == 9) or ('interrupt tenth' in text and number == 10):
             sys.exit(92)
     if 'lost bookkeeping' not in text:
         return
@@ -279,8 +293,8 @@ print(d.finish(*args[:2], report, *args[2:]) if cmd == 'finish' else d.review_ac
         $ARCHON_HOME = str(Path(tmp) / 'acceptance-archon')
         run_acceptance(home, plan, config, __xonsh__.env.detype())
         git restore --source=main --staged --worktree -- @(config)
-        for i, case in enumerate(('exhaustion fixture', 'lost receipt', 'exhaustion fixture; interrupt fifth',
-                                  'exhaustion fixture; interrupt fourth', 'before commit', 'acceptance fixture; replacement')):
+        for i, case in enumerate(('exhaustion fixture', 'lost receipt', 'exhaustion fixture; interrupt tenth',
+                                  'exhaustion fixture; interrupt ninth', 'before commit', 'acceptance fixture; replacement')):
             $ARCHON_HOME = str(Path(tmp) / f'accepted-{i}-archon')
             run_accepted(home, plan, __xonsh__.env.detype(), case)
         if '--acceptance-only' in sys.argv:
@@ -292,7 +306,141 @@ print(d.finish(*args[:2], report, *args[2:]) if cmd == 'finish' else d.review_ac
         third = run_plan(home, '### U1. Stop before commit\n', 6, ['U1'], 0)
         fourth = run_plan(home, '### U1. Recover lost code receipt\n', 6, ['U1'], 0)
         fifth = run_plan(home, '### U1. Interrupt after clean commit\n', 6, ['U1'], 0)
-        assert len({first, second, third, fourth, fifth}) == 5
+        with config.open('a') as f:
+            f.write('\n[plan_review]\nmax_iterations = 3\n[code_review]\nmax_iterations = 7\n[final_review]\nmax_iterations = 6\n')
+        sixth = run_plan(home, '### U1. Six code-review fixes (six fixes)\n', 11, ['U1'], 0)
+        sys.path.insert(0, str(skill / 'scripts'))
+        import workflow_config as wc
+        pinned_wf = Path($(git -C @(sixth) rev-parse --absolute-git-dir).strip()) / 'execute-plan-runtime/assets/.archon/workflows/execute-plan.yaml'
+        pinned_text = pinned_wf.read_text()
+        assert wc.read_workflow_max_iterations(pinned_text, 'review_plan') == 3
+        assert wc.read_workflow_max_iterations(pinned_text, 'review_code') == 7
+        assert wc.read_workflow_max_iterations(pinned_text, 'final_review') == 6
+        assert $(git -C @(sixth) show @(f'HEAD:{journal}')).count('- needs fix') == 6
+        assert len({first, second, third, fourth, fifth, sixth}) == 6
+
+        # Exhausting code_review.max_iterations must stop without creating a clean receipt or advancing the module.
+        git restore --source=main --staged --worktree -- @(config)
+        with config.open('a') as f:
+            f.write('\n[code_review]\nmax_iterations = 2\n')
+        plan.write_text('### U1. Exhaust code review (six fixes)\n')
+        git add .
+        git commit -qm 'exhaust code review fixture'
+        exhaust_sha = $(git rev-parse HEAD).strip()
+        exhausted_run = subprocess.run([sys.executable, str(home / 'scripts' / 'execute_plan.py'),
+                                        'approve', str(plan), exhaust_sha], env=__xonsh__.env.detype(),
+                                       capture_output=True, text=True)
+        assert exhausted_run.returncode, exhausted_run
+        exhaust_ref, = $(git for-each-ref --contains @(exhaust_sha) '--format=%(refname:short)' 'refs/heads/execute-plan/*').splitlines()
+        exhaust_ws = Path($(git for-each-ref '--format=%(worktreepath)' @(f'refs/heads/{exhaust_ref}')).strip()).resolve()
+        exhaust_log = $(git -C @(exhaust_ws) show @(f'HEAD:{journal}'))
+        assert exhaust_log.count('- needs fix') == 2 and 'No findings.' not in exhaust_log, exhaust_log
+        exhaust_modules = $(git -C @(exhaust_ws) show @(f'HEAD:{plan.with_name("example-plan-modules.md")}') )
+        assert '- Status: Completed' not in exhaust_modules and '- Status: Pending' in exhaust_modules, exhaust_modules
+        print('PASS: code_review exhaustion at max_iterations=2 stopped without clean receipt or module advance')
+
+        # Omitting [final_review] inherits [code_review].max_iterations = 2 on multi-module plans and stops final_review on exhaustion.
+        plan.write_text('### U1. API\n### U2. Migration\n### U3. Final exhaust (exhaust final)\n')
+        git add .
+        git commit -qm 'exhaust inherited final review fixture'
+        final_exhaust_sha = $(git rev-parse HEAD).strip()
+        final_exhaust_run = subprocess.run([sys.executable, str(home / 'scripts' / 'execute_plan.py'),
+                                            'approve', str(plan), final_exhaust_sha], env=__xonsh__.env.detype(),
+                                           capture_output=True, text=True)
+        assert final_exhaust_run.returncode, final_exhaust_run
+        final_ref, = $(git for-each-ref --contains @(final_exhaust_sha) '--format=%(refname:short)' 'refs/heads/execute-plan/*').splitlines()
+        final_ws = Path($(git for-each-ref '--format=%(worktreepath)' @(f'refs/heads/{final_ref}')).strip()).resolve()
+        final_pinned = (Path($(git -C @(final_ws) rev-parse --absolute-git-dir).strip()) / 'execute-plan-runtime/assets/.archon/workflows/execute-plan.yaml').read_text()
+        assert wc.read_workflow_max_iterations(final_pinned, 'review_code') == 2
+        assert wc.read_workflow_max_iterations(final_pinned, 'final_review') == 2
+        final_log = $(git -C @(final_ws) show @(f'HEAD:{journal}'))
+        assert sum(line.startswith('## final-plan @') for line in final_log.splitlines()) == 2, final_log
+        assert final_log.count('- missing integration') == 2 and final_log.count('No findings.') == 2, final_log
+        final_modules = $(git -C @(final_ws) show @(f'HEAD:{plan.with_name("example-plan-modules.md")}') )
+        assert final_modules.count('- Status: Completed') == 2 and '- Status: Passed' not in final_modules, final_modules
+        assert '- Whole-plan acceptance: Pending' in final_modules, final_modules
+        print('PASS: final_review inherited max_iterations=2 and stopped without passing whole-plan acceptance')
+
+        # Explicit continuation after code_review exhaustion:
+        # 5-round U1 exhausts -> +1 round (re-exhausts at 6 without advancing, rejects duplicate) -> +14 rounds (round 7 clean -> closes U1 -> runs U2 -> final_review -> completes).
+        git restore --source=main --staged --worktree -- @(config)
+        with config.open('a') as f:
+            f.write('\n[code_review]\nmax_iterations = 5\n[final_review]\nmax_iterations = 2\n')
+        plan.write_text('### U1. Continue module (six fixes)\n### U2. Next module\n### U3. Final case (final three fixes)\n')
+        git add .
+        git commit -qm 'continuation multi-module fixture'
+        cont_sha = $(git rev-parse HEAD).strip()
+        cont_env = __xonsh__.env.detype()
+        cont_env['ARCHON_HOME'] = str(Path(tmp) / 'continuation-archon')
+        installed_driver = str(home / 'scripts' / 'execute_plan.py')
+        cont_p1 = subprocess.run([sys.executable, installed_driver, 'approve', str(plan), cont_sha],
+                                 env=cont_env, capture_output=True, text=True)
+        assert cont_p1.returncode, cont_p1
+        cont_ref, = $(git for-each-ref --contains @(cont_sha) '--format=%(refname:short)' 'refs/heads/execute-plan/*').splitlines()
+        cont_ws = Path($(git for-each-ref '--format=%(worktreepath)' @(f'refs/heads/{cont_ref}')).strip()).resolve()
+        parent_run_dir, = (Path(cont_env['ARCHON_HOME']).rglob('execute-plan-run.json'))
+        parent_run_id = json.loads(parent_run_dir.read_text())['run_id']
+        parent_gitdir = Path($(git -C @(cont_ws) rev-parse --absolute-git-dir).strip())
+        parent_wf_before = (parent_gitdir / 'execute-plan-runtime/assets/.archon/workflows/execute-plan.yaml').read_text()
+        parent_head = $(git -C @(cont_ws) rev-parse HEAD).strip()
+
+        # Round 6 with +1 round still finds issue #6, commits fix #6, and re-exhausts without advancing U1.
+        ctx1 = json.loads(subprocess.check_output(
+            [sys.executable, installed_driver, 'continue-review-context', '--run', parent_run_id, '--add-rounds', '1'],
+            cwd=str(cont_ws), env=cont_env, text=True))
+        assert (ctx1['scope'], ctx1['used_rounds'], ctx1['additional_rounds'], ctx1['new_total_budget'], ctx1['head']) == ('U1,U3', 5, 1, 6, parent_head), ctx1
+        cont_p2 = subprocess.run(
+            [sys.executable, installed_driver, 'continue-review', '--run', parent_run_id, '--add-rounds', '1',
+             '--context', ctx1['token'], '--reason', 'add 1 round to test re-exhaustion'],
+            cwd=str(cont_ws), env=cont_env, capture_output=True, text=True)
+        assert cont_p2.returncode, cont_p2
+        assert (parent_gitdir / 'execute-plan-runtime/assets/.archon/workflows/execute-plan.yaml').read_text() == parent_wf_before
+        dup_p = subprocess.run(
+            [sys.executable, installed_driver, 'continue-review', '--run', parent_run_id, '--add-rounds', '1',
+             '--context', ctx1['token'], '--reason', 'duplicate must fail'],
+            cwd=str(cont_ws), env=cont_env, capture_output=True, text=True)
+        assert dup_p.returncode and 'already has a continuation' in dup_p.stderr, dup_p
+        assert '- Status: Completed' not in $(git -C @(cont_ws) show @(f'HEAD:{plan.with_name("example-plan-modules.md")}') )
+
+        # Chain +14 rounds from child1 -> round 7 clean -> closes U1 -> implements & reviews U2 -> final_review exhausts at 2!
+        child1_markers = [p for p in Path(cont_env['ARCHON_HOME']).rglob('execute-plan-run.json')
+                          if json.loads(p.read_text())['run_id'] != parent_run_id]
+        assert len(child1_markers) == 1, child1_markers
+        child1_id = json.loads(child1_markers[0].read_text())['run_id']
+        assert not (child1_markers[0].parent / 'fixture-implement-calls').exists(), 'continuation must not re-run implement'
+        ctx2 = json.loads(subprocess.check_output(
+            [sys.executable, installed_driver, 'continue-review-context', '--run', child1_id, '--add-rounds', '14'],
+            cwd=str(cont_ws), env=cont_env, text=True))
+        assert (ctx2['root_run_id'], ctx2['used_rounds'], ctx2['additional_rounds'], ctx2['new_total_budget']) == (parent_run_id, 6, 14, 20), ctx2
+        cont_p3 = subprocess.run(
+            [sys.executable, installed_driver, 'continue-review', '--run', child1_id, '--add-rounds', '14',
+             '--context', ctx2['token'], '--reason', 'reach 20 total rounds for U1'],
+            cwd=str(cont_ws), env=cont_env, capture_output=True, text=True)
+        assert cont_p3.returncode, cont_p3  # Stops at final_review max_iterations=2 (final three fixes needs 3 fixes -> 4 rounds)
+        child2_markers = [p for p in Path(cont_env['ARCHON_HOME']).rglob('execute-plan-run.json')
+                          if json.loads(p.read_text())['run_id'] not in (parent_run_id, child1_id)]
+        assert len(child2_markers) == 1, child2_markers
+        child2_id = json.loads(child2_markers[0].read_text())['run_id']
+        assert (child2_markers[0].parent / 'fixture-implement-calls').read_text().splitlines() == ['U2'], 'must implement only U2, never re-implement U1'
+
+        # Continue exhausted final_review (+3 rounds) -> round 3 fixes to joined, round 4 clean -> completes!
+        ctx3 = json.loads(subprocess.check_output(
+            [sys.executable, installed_driver, 'continue-review-context', '--run', child2_id, '--add-rounds', '3'],
+            cwd=str(cont_ws), env=cont_env, text=True))
+        assert (ctx3['target_kind'], ctx3['scope'], ctx3['root_run_id'], ctx3['used_rounds'], ctx3['new_total_budget']) == ('final', 'final-plan', parent_run_id, 2, 5), ctx3
+        subprocess.run(
+            [sys.executable, installed_driver, 'continue-review', '--run', child2_id, '--add-rounds', '3',
+             '--context', ctx3['token'], '--reason', 'continue final integration review'],
+            cwd=str(cont_ws), env=cont_env, check=True)
+        cont_log = $(git -C @(cont_ws) show @(f'HEAD:{journal}'))
+        assert cont_log.count('- needs fix') == 7, cont_log  # 6 for U1 + 1 for U2
+        assert cont_log.count('- missing integration') == 3, cont_log
+        assert cont_log.count('No findings.') == 3, cont_log  # U1 + U2 + final-plan
+        cont_modules = $(git -C @(cont_ws) show @(f'HEAD:{plan.with_name("example-plan-modules.md")}') )
+        assert cont_modules.count('- Status: Completed') == 2 and '- Whole-plan acceptance: Passed' in cont_modules, cont_modules
+        print('PASS: explicit continuation across module re-exhaustion, chained rounds, U2 advance, and final_review exhaustion')
+
+        git restore --source=main --staged --worktree -- @(config)
         primary, = projects()
         assert Path(primary['default_cwd']).resolve() == repo.resolve(), primary
 

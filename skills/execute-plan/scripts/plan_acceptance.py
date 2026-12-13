@@ -112,18 +112,19 @@ def context(d, failure=None):
     d.require(changes <= {path}, 'workspace changed outside the plan')
     round_ = artifacts.get('plan-round')
     startup = 'startup' in artifacts
+    limit = None if startup else d.plan_max_iterations()
     if startup:
         d.require(set(artifacts) == {'run', 'plan', 'startup'} and not failure and not changes and
                   head == identity['rev'] and artifacts['startup'] == os.environ.get('INPUTS_STARTUP'),
                   'startup acceptance requires the untouched approved checkout before review')
         d.check_startup_plan(plan, head)
     else:
-        d.require(isinstance(round_, dict) and type(round_.get('number')) is int and 1 <= round_['number'] <= 5,
+        d.require(isinstance(round_, dict) and type(round_.get('number')) is int and 1 <= round_['number'] <= limit,
                   'no active plan review round')
     start, recovery, intent = (artifacts.get(k) for k in ('plan-start', 'recovery', 'plan-commit'))
     node = (failure or {}).get('node_id')
     if node == 'review_plan.plan_result':
-        d.require(intent is not None, 'missing fifth plan commit')
+        d.require(intent is not None, 'missing final plan commit')
     if node == 'review_plan.plan_sha':
         d.require(recovery is not None, 'missing interrupted review checkpoint')
         if failure.get('reason') == 'stale replacement review':
@@ -134,7 +135,7 @@ def context(d, failure=None):
         origin = 'not performed (explicit human acceptance before plan review)'
     elif 'plan-commit' in artifacts:
         d.require(isinstance(intent, dict) and intent.get('result') == 'again' and head != intent.get('parent') and
-                  not intent.get('prepare') and round_ == {'number': 5, 'sha': intent.get('parent')} and
+                  not intent.get('prepare') and round_ == {'number': limit, 'sha': intent.get('parent')} and
                   not any(k in artifacts for k in ('plan-start', 'recovery', 'replacement')),
                   'not an exhausted committed findings round; inspect commit outcome')
         d.validate_plan_intent(intent)

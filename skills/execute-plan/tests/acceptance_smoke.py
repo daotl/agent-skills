@@ -12,11 +12,12 @@ def command(*args, env, cwd=None, ok=True, stdin=None):
     return p.stdout.strip() if ok else (p.stdout + p.stderr).strip()
 
 
-def run_accepted(home, plan, env, case):
+def run_accepted(home, plan, env, case, plan_limit=10):
     call = partial(command, env=env)
     replacement = 'replacement' in case
     uncommitted = replacement or case in ('lost receipt', 'before commit')
-    fourth = 'interrupt fourth' in case
+    penultimate = 'interrupt ninth' in case
+    interrupt_final = 'interrupt tenth' in case
     plan.write_text(f'### U1. Small standalone change ({case})\n')
     call('git', 'add', str(plan))
     call('git', 'commit', '-qm', case)
@@ -33,20 +34,20 @@ def run_accepted(home, plan, env, case):
         return call('git', *args, cwd=workspace)
     def status():
         return json.loads(call('archon', 'workflow', 'get', run_id, '--verbose', '--json', cwd=workspace))
-    expected = 0 if uncommitted else 4 if fourth else 5
+    expected = 0 if uncommitted else plan_limit - 1 if penultimate else plan_limit
     assert int(git('rev-list', '--count', f'{base}..HEAD')) == expected
     stopped_head = git('rev-parse', 'HEAD')
     draft = git('hash-object', str(plan))
     driver = Path(git('rev-parse', '--absolute-git-dir')) / 'execute-plan-runtime/scripts/execute_plan.py'
-    if not replacement and (uncommitted or fourth or 'interrupt fifth' in case):
+    if not replacement and (uncommitted or penultimate or interrupt_final):
         node = 'plan_review' if case == 'lost receipt' else 'plan_commit'
         assert status()['terminal_record']['first_failed_node'] == 'review_plan.' + node
         call('archon', 'workflow', 'resume', run_id, cwd=workspace, ok=False)
-        if fourth:
+        if penultimate:
             assert git('rev-parse', 'HEAD^') == stopped_head
             stopped_head = git('rev-parse', 'HEAD')
             draft = git('hash-object', str(plan))
-            assert git('show', f'HEAD:{plan}').splitlines().count('incremental clarification') == 5
+            assert git('show', f'HEAD:{plan}').splitlines().count('incremental clarification') == plan_limit
         else:
             assert git('rev-parse', 'HEAD') == stopped_head and git('hash-object', str(plan)) == draft
     run = status()
@@ -73,11 +74,11 @@ def run_accepted(home, plan, env, case):
             reason = 'I accept the clarified default after inspecting the replacement review.'
     else:
         assert draft == git('rev-parse', f'{stopped_head}:{plan}')
-        assert any('plan review exhausted: five committed findings rounds' in n.get('error', '') for n in failed), failed
-        if 'interrupt fifth' in case:
+        assert any(f'plan review exhausted: {plan_limit} committed findings rounds' in n.get('error', '') for n in failed), failed
+        if interrupt_final:
             assert any(n['node_id'] == 'review_plan.plan_route' and n.get('output') == 'exhausted'
                        for r in run['loop_rounds'] for n in r['nodes'])
-        reason = 'I accept the fifth corrected draft without a clean review.'
+        reason = 'I accept the final corrected draft without a clean review.'
     try:
         ctx = json.loads(call(sys.executable, driver, 'acceptance-context', '--run', run_id, cwd=workspace))
     except AssertionError as exc:
@@ -93,7 +94,7 @@ def run_accepted(home, plan, env, case):
     assert git('rev-parse', accepted + '^') == stopped_head
     assert git('rev-parse', f'{accepted}:{plan}') == draft
     log = git('show', f'{accepted}:{plan.with_name(plan.stem + "-review.md")}')
-    assert sum(line.startswith('## ') for line in log.splitlines()) == (1 if uncommitted else 6)
+    assert sum(line.startswith('## ') for line in log.splitlines()) == (1 if uncommitted else plan_limit + 1)
     record = json.loads(log.splitlines()[-1])
     assert record['reason'] == reason and record['context'] == ctx
     assert record['authorized_by'] == record['executed_by'] == record['execution'] == 'direct-human'

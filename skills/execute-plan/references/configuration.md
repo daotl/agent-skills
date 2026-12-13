@@ -21,6 +21,17 @@ implement = "..."
 code_review = "..."
 fix = "..."
 
+# Optional review-loop iteration limits (each defaults to 10; final_review
+# inherits code_review.max_iterations when omitted).
+[plan_review]
+max_iterations = 10
+
+[code_review]
+max_iterations = 10
+
+[final_review]
+max_iterations = 10
+
 # Verification commands the driver runs itself after implementation and after every fix.
 [[verify]]
 paths = ["*.rs", "Cargo.toml", "Cargo.lock"]
@@ -41,11 +52,21 @@ A stage text says only HOW the assistant should do a step: which skill or method
 
 The review log records findings, not how the review was done. A clean result is as strong as the review step that was configured.
 
+## Review limits
+
+`[plan_review]`, `[code_review]`, and `[final_review]` each accept `max_iterations` (a positive integer `>= 1`) to override the default 10-round review cap for that loop:
+
+- `[plan_review].max_iterations` caps plan-review rounds before exhaustion (default `10`).
+- `[code_review].max_iterations` caps per-module code-review rounds (default `10`).
+- `[final_review].max_iterations` caps the whole-plan integration review loop on multi-module plans; when omitted it inherits `[code_review].max_iterations` (or `10`).
+
+Approval materializes these limits from the approved Git revision into the run's pinned workflow snapshot before Archon validates and starts the run, so changing `.execute-plan/config.toml` later does not alter an in-flight run. Exhausting `[code_review]` or `[final_review]` stops the run without a clean review and cannot be waived with `accept-plan`; to add review rounds to a stopped run from its last verified fix commit without altering its pinned snapshot, use `continue-review-context` and `continue-review` as described in `SKILL.md`. `python3 <skill directory>/scripts/execute_plan.py review-limits` validates and prints the effective resolved limits as JSON.
+
 ## Templates
 
 - `compound-engineering`: plan review with `ce-doc-review`, implementation with `ce-work` followed by `ce-simplify-code` on the module's changes before review, code review with `ce-code-review`, using the assistant's normally installed Compound Engineering skills. Nothing is installed, pinned or copied. If a skill is unavailable the step must report a blocker and the run stops.
 
-`python3 <skill directory>/scripts/execute_plan.py templates` lists the templates; `... stage <name>` prints the instruction in effect for one stage in the current repository.
+`python3 <skill directory>/scripts/execute_plan.py templates` lists the templates; `... stage <name>` prints the instruction in effect for one stage in the current repository; `... review-limits` validates and prints the effective review-loop limits.
 
 ## Verification
 

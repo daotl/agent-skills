@@ -582,7 +582,7 @@ class AcceptanceContextTest(unittest.TestCase):
         self.decide(d.acceptance_context())
 
     def test_partial_append(self):
-        for i in range(5):
+        for i in range(10):
             d.plan_route()
             sha = d.begin('plan')
             self.plan.write_text(f'draft {i}\n')
@@ -825,34 +825,34 @@ class AcceptanceContextTest(unittest.TestCase):
         self.decide(ctx)
         self.assertEqual(d.plan_route(), 'accepted_by_human')
 
-    def test_normalized_fifth_receipt(self):
+    def test_normalized_final_receipt(self):
         d.git('config', 'core.autocrlf', 'input')
-        for i in range(5):
+        for i in range(10):
             d.plan_route()
             sha = d.begin('plan')
             self.plan.write_bytes(f'edit {i}\r\n'.encode())
             report = self.report(findings=['edit'])
             d.finish('plan', sha, d.review_receipt('plan', sha, report))
-        self.plan.write_bytes(b'edit 4\n')
+        self.plan.write_bytes(b'edit 9\n')
         ctx = d.acceptance_context()
         self.assertFalse(ctx['review']['draft_matches_receipt'])
-        self.assertIn('-edit 4\r\n', ctx['review']['receipt_diff'])
+        self.assertIn('-edit 9\r\n', ctx['review']['receipt_diff'])
         self.decide(ctx)
         self.assertEqual(d.plan_route(), 'accepted_by_human')
 
     def test_exhausted_commit_has_journal_and_last_receipt(self):
-        for i in range(5):
+        for i in range(10):
             self.assertEqual(d.plan_route(), 'review')
             sha = d.begin('plan')
             self.plan.write_text(f'reviewed edit {i}\n')
             report = self.report(findings=[f'finding {i}'])
             d.finish('plan', sha, d.review_receipt('plan', sha, report))
-            if i < 4:
+            if i < 9:
                 with self.assertRaisesRegex(ValueError, 'not an exhausted'):
                     d.acceptance_context()
         ctx = d.acceptance_context()
         self.assertEqual(ctx['review']['reviewed_sha'], sha)
         self.assertEqual(ctx['head'], d.head())
-        self.assertIn('finding 4', ctx['review']['journal'])
+        self.assertIn('finding 9', ctx['review']['journal'])
         self.assertEqual(ctx['review']['report'], report)
         self.assertEqual(self.decide(ctx)['context'], ctx)

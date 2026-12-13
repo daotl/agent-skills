@@ -43,6 +43,9 @@ class AcceptanceCliTest(unittest.TestCase):
         home = gitdir / 'execute-plan-runtime'
         scripts = home / 'scripts'
         scripts.mkdir(parents=True)
+        self.workflow = home / 'assets' / '.archon' / 'workflows' / 'execute-plan.yaml'
+        self.workflow.parent.mkdir(parents=True)
+        self.workflow.write_text('name: execute-plan\nnodes:\n  - id: review_plan\n    loop_group:\n      max_iterations: 10\n')
         self.snapshot = scripts / 'snapshot.json'
         (scripts / 'acceptance_cli.py').write_text('''import json
 from pathlib import Path
@@ -186,17 +189,20 @@ def accept_plan(*args, failure, revalidate):
         first = 'review_plan.plan_result'
         self.record.update(first_failed_node=first)
         leaf = self.record['nodes'][1]
-        leaf.update(node_id=first, error='Bash node failed: plan review exhausted: five committed findings rounds')
-        final = dict(loop_group_path=[dict(groupId='review_plan', iteration=5)], nodes=[dict(node_id='review_plan.plan_commit', state='completed', output='again')])
+        leaf.update(node_id=first, error='Bash node failed: plan review exhausted: 10 committed findings rounds')
+        final = dict(loop_group_path=[dict(groupId='review_plan', iteration=10)], nodes=[dict(node_id='review_plan.plan_commit', state='completed', output='again')])
         self.run['loop_rounds'] = [final]
         self.assertEqual(cli.resolve(RUN)[1], self.artifacts)
-        final['loop_group_path'][0]['iteration'] = 4
+        final['loop_group_path'][0]['iteration'] = 9
         self.assertEqual(cli.resolve(RUN)[3]['node_id'], first)
-        later = dict(loop_group_path=[dict(groupId='review_plan', iteration=5)], nodes=[])
+        later = dict(loop_group_path=[dict(groupId='review_plan', iteration=10)], nodes=[])
         for rounds in ([final, later], [later, final], []):
             with patch.dict(self.run, loop_rounds=rounds), self.assertRaisesRegex(ValueError, 'eligible'):
                 cli.resolve(RUN)
-        for target, key, value in [(final['nodes'][0], 'output', 'clean'), (final['loop_group_path'][0], 'iteration', 0), (leaf, 'error', 'Git failed'), (self.record, 'first_failed_node', 'review_plan')]:
+        for target, key, value in [(final['nodes'][0], 'output', 'clean'), (final['loop_group_path'][0], 'iteration', 0),
+                                   (final['loop_group_path'][0], 'iteration', 11),
+                                   (leaf, 'error', 'Bash node failed: plan review exhausted: five committed findings rounds'),
+                                   (leaf, 'error', 'Git failed'), (self.record, 'first_failed_node', 'review_plan')]:
             with patch.dict(target, {key: value}), self.assertRaisesRegex(ValueError, 'eligible'):
                 cli.resolve(RUN)
 
@@ -207,6 +213,37 @@ def accept_plan(*args, failure, revalidate):
                                    (final['loop_group_path'][0], 'groupId', 'other')]:
             with patch.dict(target, {key: value}), self.assertRaisesRegex(ValueError, 'eligible'):
                 cli.resolve(RUN)
+
+    def test_exhaustion_respects_pinned_override_and_legacy_five_round_runs(self):
+        first = 'review_plan.plan_result'
+        self.record.update(first_failed_node=first)
+        leaf = self.record['nodes'][1]
+        final = dict(loop_group_path=[dict(groupId='review_plan', iteration=3)], nodes=[dict(node_id='review_plan.plan_commit', state='completed', output='again')])
+        self.run['loop_rounds'] = [final]
+
+        self.workflow.write_text('name: execute-plan\nnodes:\n  - id: review_plan\n    loop_group:\n      max_iterations: 3\n')
+        leaf.update(node_id=first, error='Bash node failed: plan review exhausted: 3 committed findings rounds')
+        self.assertEqual(cli.resolve(RUN)[3]['reason'], 'plan review exhausted: 3 committed findings rounds')
+        with patch.dict(final['loop_group_path'][0], iteration=4), self.assertRaisesRegex(ValueError, 'eligible'):
+            cli.resolve(RUN)
+
+        self.workflow.write_text('name: execute-plan\nnodes:\n  - id: review_plan\n    loop_group:\n      max_iterations: 5\n')
+        final['loop_group_path'][0]['iteration'] = 5
+        for msg in ('plan review exhausted: 5 committed findings rounds',
+                    'plan review exhausted: five committed findings rounds'):
+            leaf['error'] = 'Bash node failed: ' + msg
+            self.assertEqual(cli.resolve(RUN)[3]['reason'], msg)
+        with patch.dict(final['loop_group_path'][0], iteration=6), self.assertRaisesRegex(ValueError, 'eligible'):
+            cli.resolve(RUN)
+
+        self.workflow.unlink()
+        with self.assertRaisesRegex(ValueError, 'unsupported run'):
+            cli.resolve(RUN)
+        outside = self.root / 'outside.yaml'
+        outside.write_text('name: execute-plan\nnodes:\n  - id: review_plan\n    loop_group:\n      max_iterations: 5\n')
+        self.workflow.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, 'unsupported run'):
+            cli.resolve(RUN)
 
     def test_redirected_git_and_changed_intake_refused(self):
         with patch.dict(os.environ, GIT_INDEX_FILE=str(self.root/'alternate')), self.assertRaisesRegex(ValueError, 'overrides'):

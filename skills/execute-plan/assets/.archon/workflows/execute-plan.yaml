@@ -3,6 +3,7 @@ description: Execute one approved plan with plan, module and integration reviews
 inputs:
   plan: {required: true, description: Committed repository-relative plan path}
   startup: {required: false, description: Digest of the explicit pre-review acceptance in the private worktree Git directory}
+  continuation: {required: false, description: Continuation identifier in the private worktree Git directory}
   rev: {required: true, description: Exact approved commit}
   home: {required: true, description: Absolute path of the execute-plan skill directory that holds the driver}
 # Each prompt states the rules of its step. The preceding *_method node prints HOW to do the step:
@@ -10,10 +11,14 @@ inputs:
 nodes:
   - id: intake
     bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" init
-  - id: review_plan
+  - id: run_mode
     depends_on: [intake]
+    bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" run-mode
+  - id: review_plan
+    depends_on: [run_mode]
+    when: "$run_mode.output == 'normal'"
     loop_group:
-      max_iterations: 5
+      max_iterations: 10
       until_bash: 'result=$plan_result.output; test "$result" = clean || test "$result" = accepted_by_human'
       nodes:
         - id: plan_route
@@ -91,8 +96,81 @@ nodes:
       receipt=$size_modules.output
       rev=$sizing_base.output
       printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" prepare "$rev"
+  - id: continued_module_review
+    depends_on: [run_mode]
+    when: "$run_mode.output == 'continue_module'"
+    loop_group:
+      max_iterations: 10
+      until_bash: 'result=$code_result.output; test "$result" = clean'
+      nodes: &code_review_nodes
+        - id: code_route
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" code-route
+        - id: code_sha
+          depends_on: [code_route]
+          when: "$code_route.output == 'review'"
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" begin code
+        - id: review_method
+          depends_on: [code_sha]
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" workflow-stage code_review
+        - id: code_review
+          depends_on: [review_method]
+          prompt: |
+            Review a code change. Read execute-plan-scope.json and execute-plan-review.diff in $ARTIFACTS_DIR. This patch is the authoritative review range, from the fixed base in the scope file to $code_sha.output, excluding the workflow journals.
+            How to do it: $review_method.output
+            Rules of this step: If review_plan in the scope file is null, this is one module of a larger plan: review ONLY its cumulative changes against its assigned scope and acceptance check. Use the committed plan at the reviewed SHA for context and requirements; earlier modules and unchanged code are not review targets, and work that belongs to other modules is not a missing requirement. If review_plan is non-null (a single module, or scope final-plan), review the changes against the ENTIRE plan; for scope final-plan concentrate on cross-module contracts, missing requirements and end-to-end behavior, not only the last module or previous findings. Report only: no writes or commits. Return the full report in summary, individually identifiable actionable findings (with paths, consequences and suggested fixes), and blockers. If the review could not be done as instructed (a missing skill, reviewers that could not be dispatched, failed coverage), set coverage_complete to false and name the reason in blockers. A pending decision is a blocker, not a clean pass. In skills, list every skill or plugin you loaded to do this step, each as `<name> <version>` with the version read from its manifest or metadata (write `unknown` when it declares none); return an empty list when you used none.
+          output_format: *review
+        - id: code_receipt
+          depends_on: [code_review]
+          bash: |
+            receipt=$code_review.output
+            sha=$code_sha.output
+            printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" review-receipt code "$sha"
+        - id: code_action
+          depends_on: [code_receipt]
+          bash: |
+            receipt=$code_receipt.output
+            sha=$code_sha.output
+            printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" review-action "$sha"
+        - id: fix_method
+          depends_on: [code_action]
+          when: "$code_action.output == 'fix'"
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" workflow-stage fix
+        - id: fix_code
+          depends_on: [fix_method]
+          when: "$code_action.output == 'fix'"
+          prompt: |
+            Fix the findings of this review receipt: $code_receipt.output
+            How to do it: $fix_method.output
+            Rules of this step: If coverage is incomplete, blocked or there are zero findings, change NOTHING. Otherwise fix only the retained findings within the active scope in execute-plan-scope.json (module or final plan), add or update regression tests and run the relevant checks. Do not stage, commit or push; do not edit review logs, module status files, workflow, configuration or plan files. Return an accurate summary of the fixes and test evidence, or describe why you are blocked. Never mark partial work complete. If you loaded a skill or plugin for the fix, name it with its version in evidence.
+          output_format:
+            type: object
+            required: [complete, evidence]
+            properties:
+              complete: {type: boolean}
+              evidence: {type: string, minLength: 1}
+        - id: code_commit
+          depends_on: [fix_code]
+          bash: |
+            fixed=$fix_code.output.complete
+            test "$fixed" = true || exit 1
+            receipt=$code_receipt.output
+            evidence=$fix_code.output.evidence
+            sha=$code_sha.output
+            printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" finish code "$sha" "$evidence"
+        - id: code_result
+          depends_on: [code_route, code_action, code_commit]
+          trigger_rule: none_failed_min_one_success
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" committed-code-result
+  - id: continued_module_advance
+    depends_on: [continued_module_review]
+    bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" advance-continued
+  - id: modules_route
+    depends_on: [review_plan, sizing_base, size_modules, partition, continued_module_review, continued_module_advance, run_mode]
+    trigger_rule: none_failed_min_one_success
+    bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" modules-route
   - id: modules
-    depends_on: [partition]
+    depends_on: [modules_route]
+    when: "$modules_route.output == 'run'"
     loop_group:
       max_iterations: 32
       until_bash: 'result=$next_module.output; test "$result" = done'
@@ -132,77 +210,23 @@ nodes:
         - id: review_code
           depends_on: [verified, reuse_verified]
           trigger_rule: none_failed_min_one_success
-          loop_group: &code_review_loop
-            max_iterations: 5
+          loop_group:
+            max_iterations: 10
             until_bash: 'result=$code_result.output; test "$result" = clean'
-            nodes:
-              - id: code_route
-                bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" code-route
-              - id: code_sha
-                depends_on: [code_route]
-                when: "$code_route.output == 'review'"
-                bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" begin code
-              - id: review_method
-                depends_on: [code_sha]
-                bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" workflow-stage code_review
-              - id: code_review
-                depends_on: [review_method]
-                prompt: |
-                  Review a code change. Read execute-plan-scope.json and execute-plan-review.diff in $ARTIFACTS_DIR. This patch is the authoritative review range, from the fixed base in the scope file to $code_sha.output, excluding the workflow journals.
-                  How to do it: $review_method.output
-                  Rules of this step: If review_plan in the scope file is null, this is one module of a larger plan: review ONLY its cumulative changes against its assigned scope and acceptance check. Use the committed plan at the reviewed SHA for context and requirements; earlier modules and unchanged code are not review targets, and work that belongs to other modules is not a missing requirement. If review_plan is non-null (a single module, or scope final-plan), review the changes against the ENTIRE plan; for scope final-plan concentrate on cross-module contracts, missing requirements and end-to-end behavior, not only the last module or previous findings. Report only: no writes or commits. Return the full report in summary, individually identifiable actionable findings (with paths, consequences and suggested fixes), and blockers. If the review could not be done as instructed (a missing skill, reviewers that could not be dispatched, failed coverage), set coverage_complete to false and name the reason in blockers. A pending decision is a blocker, not a clean pass. In skills, list every skill or plugin you loaded to do this step, each as `<name> <version>` with the version read from its manifest or metadata (write `unknown` when it declares none); return an empty list when you used none.
-                output_format: *review
-              - id: code_receipt
-                depends_on: [code_review]
-                bash: |
-                  receipt=$code_review.output
-                  sha=$code_sha.output
-                  printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" review-receipt code "$sha"
-              - id: code_action
-                depends_on: [code_receipt]
-                bash: |
-                  receipt=$code_receipt.output
-                  sha=$code_sha.output
-                  printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" review-action "$sha"
-              - id: fix_method
-                depends_on: [code_action]
-                when: "$code_action.output == 'fix'"
-                bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" workflow-stage fix
-              - id: fix_code
-                depends_on: [fix_method]
-                when: "$code_action.output == 'fix'"
-                prompt: |
-                  Fix the findings of this review receipt: $code_receipt.output
-                  How to do it: $fix_method.output
-                  Rules of this step: If coverage is incomplete, blocked or there are zero findings, change NOTHING. Otherwise fix only the retained findings within the active scope in execute-plan-scope.json (module or final plan), add or update regression tests and run the relevant checks. Do not stage, commit or push; do not edit review logs, module status files, workflow, configuration or plan files. Return an accurate summary of the fixes and test evidence, or describe why you are blocked. Never mark partial work complete. If you loaded a skill or plugin for the fix, name it with its version in evidence.
-                output_format:
-                  type: object
-                  required: [complete, evidence]
-                  properties:
-                    complete: {type: boolean}
-                    evidence: {type: string, minLength: 1}
-              - id: code_commit
-                depends_on: [fix_code]
-                bash: |
-                  fixed=$fix_code.output.complete
-                  test "$fixed" = true || exit 1
-                  receipt=$code_receipt.output
-                  evidence=$fix_code.output.evidence
-                  sha=$code_sha.output
-                  printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" finish code "$sha" "$evidence"
-              - id: code_result
-                depends_on: [code_route, code_action, code_commit]
-                trigger_rule: none_failed_min_one_success
-                bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" committed-code-result
+            nodes: *code_review_nodes
         - id: next_module
           depends_on: [review_code]
           bash: |
             scope=$module.output.scope
             python3 "$INPUTS_HOME/scripts/execute_plan.py" advance "$scope"
   - id: final_scope
-    depends_on: [modules]
+    depends_on: [modules, modules_route]
+    trigger_rule: none_failed_min_one_success
     bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" final-scope
   - id: final_review
     depends_on: [final_scope]
     when: "$final_scope.output == 'required'"
-    loop_group: *code_review_loop
+    loop_group:
+      max_iterations: 10
+      until_bash: 'result=$code_result.output; test "$result" = clean'
+      nodes: *code_review_nodes

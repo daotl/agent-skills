@@ -301,7 +301,13 @@ def resume_plan_prepare(d, intent):
 
 def commit_review(d, path, entry, message, reviewed, plan_result=None, *, code_scope=None, accepted=None,
                   verification=None):
-    if code_scope is not None and code_scope[2] == 'clean':
+    legacy_no_modules = (
+        d.file_for('continuation').exists()
+        and d.load('continuation').get('has_modules_state') is False
+        and not d.file_for('modules-state').exists()
+        and not d.modules_journal().exists()
+    )
+    if code_scope is not None and code_scope[2] == 'clean' and not legacy_no_modules:
         scope, base, _ = code_scope
         require_safe_file(path, 'unsafe review journal path')
         d.require(d.file_for('modules-state').exists(), 'missing module status state')

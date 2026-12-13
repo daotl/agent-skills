@@ -1,0 +1,236 @@
+"""Review loop iteration defaults, repository overrides, and workflow YAML helpers."""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+
+DEFAULT_MAX_ITERATIONS = 10
+MAX_SAFE_ITERATIONS = (1 << 53) - 1  # Preserve exact integer round-trip in JavaScript/Archon.
+LOOP_SECTIONS = ('plan_review', 'code_review', 'final_review')
+ALLOWED_CONFIG_KEYS = frozenset({'plan_dir', 'template', 'protected', 'stages', 'verify', *LOOP_SECTIONS})
+LOOP_NODES = {
+    'plan_review': 'review_plan',
+    'code_review': 'review_code',
+    'final_review': 'final_review',
+}
+WORKFLOW_SUBPATH = Path('.archon') / 'workflows' / 'execute-plan.yaml'
+
+_NODE_ID_RE = re.compile(r'^(\s*)-\s+id:\s*[\'"]?([A-Za-z0-9_-]+)[\'"]?(?:\s+#.*)?\s*$')
+_LOOP_GROUP_RE = re.compile(r'^(\s*)loop_group:(?:\s+&([^\s#]+))?(?:\s+#.*)?\s*$')
+_LOOP_GROUP_ALIAS_RE = re.compile(r'^(\s*)loop_group:\s+\*([^\s#]+)(?:\s+#.*)?\s*$')
+_MAX_ITER_RE = re.compile(r'^(\s*max_iterations:\s*)(\d+)((?:\s+#.*)?\s*)$')
+_BLOCK_SCALAR_RE = re.compile(
+    r'^(\s*)(?:-\s+|[^#\s][^:#]*:\s+)(?:&[^\s#]+\s+)?[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?\s*$'
+)
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def valid_limit(value):
+    return type(value) is int and 1 <= value <= MAX_SAFE_ITERATIONS
+
+
+def validate_config_keys(cfg, config_path='.execute-plan/config.toml'):
+    unknown = sorted(set(cfg) - ALLOWED_CONFIG_KEYS)
+    _require(not unknown, f'unknown key(s) in {config_path}: {", ".join(unknown)}')
+
+
+def has_loop_overrides(cfg):
+    return any(section in cfg for section in LOOP_SECTIONS)
+
+
+def loop_limits(cfg, config_path='.execute-plan/config.toml'):
+    """Resolve and validate [plan_review], [code_review], and [final_review] max_iterations."""
+    validate_config_keys(cfg, config_path)
+    explicit = {}
+    for name in LOOP_SECTIONS:
+        if name not in cfg:
+            continue
+        section = cfg[name]
+        _require(isinstance(section, dict) and set(section) <= {'max_iterations'},
+                 f'[{name}] in {config_path} only accepts max_iterations')
+        if 'max_iterations' in section:
+            value = section['max_iterations']
+            _require(valid_limit(value),
+                     f'[{name}].max_iterations in {config_path} must be an integer between 1 and {MAX_SAFE_ITERATIONS}')
+            explicit[name] = value
+    code_limit = explicit.get('code_review', DEFAULT_MAX_ITERATIONS)
+    return {
+        'plan_review': explicit.get('plan_review', DEFAULT_MAX_ITERATIONS),
+        'code_review': code_limit,
+        'final_review': explicit.get('final_review', code_limit),
+    }
+
+
+def plan_exhaustion_error(limit):
+    return f'plan review exhausted: {limit} committed findings rounds'
+
+
+def plan_exhaustion_messages(limit):
+    messages = (plan_exhaustion_error(limit),)
+    if limit == 5:
+        return messages + ('plan review exhausted: five committed findings rounds',)
+    return messages
+
+
+def _scan_loop_iterations(text, target_nodes, replacements=None):
+    """Locate (and optionally replace) loop_group.max_iterations for each named workflow node."""
+    lines = text.splitlines(keepends=True)
+    found = {}
+    seen_nodes = set()
+    anchors = {}
+    block_indent = None
+    # anchor_state: (anchor_name, group_indent, field_indent) for legacy `loop_group: &name` / `*name` reads
+    anchor_state = None
+    # state: (node_id, item_indent, prop_indent, group_indent, field_indent)
+    state = None
+
+    for idx, raw in enumerate(lines):
+        line = raw.rstrip('\r\n')
+        stripped = line.lstrip(' ')
+        if not stripped:
+            continue
+        indent = len(line) - len(stripped)
+
+        if block_indent is not None:
+            if indent > block_indent:
+                continue
+            block_indent = None
+
+        if stripped.startswith('#'):
+            continue
+
+        starts_block = _BLOCK_SCALAR_RE.match(line) is not None
+
+        # Track anchored loop_group blocks across the file so read-only lookups can resolve legacy `*anchor` aliases.
+        if anchor_state is not None:
+            a_name, a_group_indent, a_field_indent = anchor_state
+            if indent <= a_group_indent:
+                anchor_state = None
+            else:
+                if a_field_indent is None:
+                    a_field_indent = indent
+                    anchor_state = (a_name, a_group_indent, a_field_indent)
+                if indent == a_field_indent:
+                    am = _MAX_ITER_RE.match(line)
+                    if am:
+                        _require(a_name not in anchors, f'duplicate max_iterations in anchor &{a_name}')
+                        anchors[a_name] = int(am[2])
+        if anchor_state is None:
+            gm = _LOOP_GROUP_RE.match(line)
+            if gm and gm[2]:
+                anchor_state = (gm[2], len(gm[1]), None)
+
+        if state is not None:
+            node_id, item_indent, prop_indent, group_indent, field_indent = state
+            if indent <= item_indent:
+                state = None
+            elif group_indent is not None and indent <= group_indent:
+                state = (node_id, item_indent, prop_indent, None, None)
+
+        if state is None:
+            match = _NODE_ID_RE.match(line)
+            if match and match[2] in target_nodes:
+                node_id = match[2]
+                _require(node_id not in seen_nodes, f'duplicate workflow node {node_id} in execute-plan.yaml')
+                seen_nodes.add(node_id)
+                state = (node_id, len(match[1]), None, None, None)
+            if starts_block:
+                block_indent = indent
+            continue
+
+        node_id, item_indent, prop_indent, group_indent, field_indent = state
+        if prop_indent is None:
+            prop_indent = indent
+            state = (node_id, item_indent, prop_indent, group_indent, field_indent)
+
+        if group_indent is None:
+            if indent == prop_indent:
+                gmatch = _LOOP_GROUP_RE.match(line)
+                if gmatch:
+                    state = (node_id, item_indent, prop_indent, len(gmatch[1]), None)
+                else:
+                    alias_match = _LOOP_GROUP_ALIAS_RE.match(line)
+                    if alias_match:
+                        _require(replacements is None,
+                                 f'cannot rewrite aliased loop_group for {node_id} in execute-plan.yaml')
+                        alias_name = alias_match[2]
+                        _require(alias_name in anchors,
+                                 f'unresolved loop_group alias *{alias_name} for {node_id} in execute-plan.yaml')
+                        _require(node_id not in found, f'duplicate max_iterations for {node_id} in execute-plan.yaml')
+                        found[node_id] = anchors[alias_name]
+            if starts_block:
+                block_indent = indent
+            continue
+
+        if field_indent is None:
+            field_indent = indent
+            state = (node_id, item_indent, prop_indent, group_indent, field_indent)
+
+        if indent == field_indent:
+            imatch = _MAX_ITER_RE.match(line)
+            if imatch:
+                _require(node_id not in found, f'duplicate max_iterations for {node_id} in execute-plan.yaml')
+                found[node_id] = int(imatch[2])
+                if replacements is not None:
+                    ending = raw[len(line):]
+                    lines[idx] = f'{imatch[1]}{replacements[node_id]}{imatch[3]}{ending}'
+
+        if starts_block:
+            block_indent = indent
+
+    for node_id in target_nodes:
+        _require(node_id in found and valid_limit(found[node_id]),
+                 f'missing valid loop_group.max_iterations for {node_id} in execute-plan.yaml')
+    return found, ''.join(lines)
+
+
+def read_workflow_max_iterations(text, node_id):
+    found, _ = _scan_loop_iterations(text, (node_id,))
+    return found[node_id]
+
+
+def read_pinned_limit(workflows_dir, node_id, missing_error=None):
+    root = Path(workflows_dir)
+    workflow = root / WORKFLOW_SUBPATH
+    error = missing_error or f'missing pinned workflow {workflow}'
+    cur = root
+    for part in WORKFLOW_SUBPATH.parts:
+        cur = cur / part
+        _require(not cur.is_symlink(), error)
+    _require(workflow.is_file(), error)
+    return read_workflow_max_iterations(workflow.read_text(encoding='utf-8'), node_id)
+
+
+def render_workflow_yaml(text, limits, *, extra_nodes=None):
+    replacements = {LOOP_NODES[key]: limits[key] for key in LOOP_SECTIONS}
+    if extra_nodes:
+        replacements.update(extra_nodes)
+    for value in replacements.values():
+        _require(valid_limit(value),
+                 f'max_iterations must be an integer between 1 and {MAX_SAFE_ITERATIONS}')
+    _, updated = _scan_loop_iterations(text, tuple(replacements), replacements)
+    return updated
+
+
+def build_pinned_runtime(home, templates, workflows, snapshot, limits, *,
+                         extra_nodes=None, rewrite=True, env=None, run_fn=subprocess.run):
+    """Assemble a private runtime snapshot, optionally rewrite loop limits, and validate with Archon."""
+    snapshot.mkdir()
+    shutil.copy2(home / 'SKILL.md', snapshot)
+    for src, name in ((home / 'scripts', 'scripts'), (templates, 'templates'), (workflows, 'assets')):
+        shutil.copytree(src, snapshot / name, ignore=shutil.ignore_patterns('__pycache__'))
+    if rewrite:
+        workflow_file = snapshot / 'assets' / WORKFLOW_SUBPATH
+        workflow_file.chmod(workflow_file.stat().st_mode | 0o200)
+        workflow_file.write_text(
+            render_workflow_yaml(workflow_file.read_text(encoding='utf-8'), limits, extra_nodes=extra_nodes),
+            encoding='utf-8',
+        )
+    run_fn(['archon', 'validate', 'workflows', 'execute-plan', '--workflow-source', str(snapshot / 'assets')],
+           check=True, env=env)
+    return snapshot

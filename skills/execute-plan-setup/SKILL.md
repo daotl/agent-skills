@@ -118,6 +118,11 @@ protected = ["CLAUDE.md"]
 [stages]
 code_review = "Load the <skill> skill and run it against the base SHA in the scope file."
 
+# Optional. Override the default 10-round limit for plan_review, code_review, or final_review
+# (positive integers >= 1; omitting [final_review] inherits [code_review].max_iterations).
+# [code_review]
+# max_iterations = 15
+
 # Optional, repeatable. Run `run` when a changed path matches `paths` and not `except`.
 # Entries run in file order, so an install entry goes before the test that needs it.
 [[verify]]
@@ -136,6 +141,7 @@ Rules:
 - Do not restate or weaken the rules of a step. The workflow always adds them: what may be edited, that reviews are read-only, that the implementer commits and the fixer does not, the review scope, and the receipt fields. A stage text cannot turn those off.
 - A replacement that cannot produce the receipt (for example a reviewer that cannot say whether its coverage was complete) is not a valid replacement; tell the user instead of configuring it.
 - `run` is an argument list executed from the repository root without a shell. Patterns are shell-style against the whole repository-relative path, and `*` also crosses directories (`ui/*` is everything under `ui/`; `go.mod` is only the root file).
+- Review limit tables (`[plan_review]`, `[code_review]`, `[final_review]`) only accept `max_iterations` as a positive integer (`>= 1`). Omitting `[final_review]` inherits `[code_review].max_iterations` (or `10`), so set `[final_review]` explicitly if you want a different integration-review cap.
 - Omit `plan_dir` when the detected default is already right. Omit any section you have nothing to put in.
 
 The full reference is `references/configuration.md` in the `execute-plan` skill.
@@ -144,9 +150,10 @@ The full reference is `references/configuration.md` in the `execute-plan` skill.
 
 ```sh
 for s in plan_review implement code_review fix; do mise exec -- python3 <driver> stage "$s"; done
+mise exec -- python3 <driver> review-limits
 ```
 
-Each command must print the instruction you expect; an error names the bad key. Show the user what you changed in `mise.toml`, the configuration file and the four printed instructions, and tell them:
+Each command must print the instruction or JSON review limits you expect; an error names the bad key. Show the user what you changed in `mise.toml`, the configuration file, the four printed instructions and the resolved review limits, and tell them:
 
 - Both files must be committed before a plan is approved. A run happens in a fresh worktree of the approved commit, so it sees only the committed `mise.toml` and `.execute-plan/config.toml` (mise treats a new worktree of a trusted repository as trusted, so no extra `mise trust` is needed there), and approval is refused while `.execute-plan/` has uncommitted changes.
 - A run cannot change `.execute-plan/`; fixes that touch it are rejected.

@@ -19,6 +19,7 @@ from journal_commit import (
 )
 import plan_modules as pm
 import review_commits as rc
+import workflow_config as wc
 
 
 CONFIG = '.execute-plan/config.toml'
@@ -87,14 +88,48 @@ def versions(kind, scope, report):
     return '\n'.join(lines) + '\n\n'
 
 
-def config():
-    path = Path(CONFIG)
-    if not path.is_file():
-        return {}
+def parse_config(raw):
     try:
-        return tomllib.loads(path.read_text())
+        cfg = tomllib.loads(raw.decode('utf-8'))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ValueError(f'invalid {CONFIG}: {exc}') from exc
+    wc.validate_config_keys(cfg, CONFIG)
+    return cfg
+
+
+def config():
+    path = Path(CONFIG)
+    parent = path.parent
+    require(not parent.is_symlink(), f'{parent} must not be a symlink')
+    if parent.exists():
+        require(parent.is_dir(), f'{parent} must be a directory')
+    require(not path.is_symlink(), f'{CONFIG} must be a regular file')
+    if not path.exists():
+        return {}
+    require(path.is_file(), f'{CONFIG} must be a regular file')
+    return parse_config(path.read_bytes())
+
+
+def committed_config(rev):
+    parent = Path(CONFIG).parent
+    parent_entry = subprocess.check_output(['git', 'ls-tree', '-z', rev, '--', str(parent)]).rstrip(b'\0')
+    if not parent_entry:
+        return {}
+    require(parent_entry.split(b' ', 1)[0] == b'040000', f'{parent} in {rev} must be a directory')
+    entry = subprocess.check_output(['git', 'ls-tree', '-z', rev, '--', CONFIG]).rstrip(b'\0')
+    if not entry:
+        return {}
+    mode = entry.split(b' ', 1)[0]
+    require(mode in (b'100644', b'100755'), f'{CONFIG} in {rev} must be a regular file')
+    return parse_config(subprocess.check_output(['git', 'cat-file', 'blob', f'{rev}:{CONFIG}']))
+
+
+def review_limits():
+    return wc.loop_limits(config(), CONFIG)
+
+
+def plan_max_iterations():
+    return wc.read_pinned_limit(WORKFLOWS, 'review_plan')
 
 
 def templates():
@@ -267,8 +302,14 @@ def approve(name, approved_rev, *options):
     if request:
         check_startup_plan(plan, rev)
     # The run reads its configuration from the approved commit, so it must match what was just validated.
-    require(not git('status', '--porcelain=v1', '--untracked-files=all', '--', '.execute-plan'),
-            'uncommitted .execute-plan configuration; commit or set aside changes before approval')
+    require(not git('status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', '--', '.execute-plan'),
+            'uncommitted .execute-plan configuration (including ignored files); commit or set aside changes before approval')
+    flagged = [os.fsdecode(e) for e in subprocess.check_output(['git', 'ls-files', '-v', '-z', '--', '.execute-plan']).split(b'\0')
+               if e and not e.startswith(b'H ')]
+    require(not flagged, 'hidden .execute-plan index flags (skip-worktree/assume-unchanged); clear them before approval')
+    cfg = committed_config(rev)
+    require(cfg == config(), f'working-tree {CONFIG} does not match {rev}; commit or fix path casing before approval')
+    limits = wc.loop_limits(cfg, CONFIG)
     env = {**os.environ, 'ARCHON_TELEMETRY_DISABLED': '1'}
     # A named, single-use branch is also the atomic duplicate-dispatch guard.
     ref = branch(plan, rev)
@@ -278,13 +319,10 @@ def approve(name, approved_rev, *options):
     workspace = anchor.parent / (anchor.name + '-execute-plan-runs') / ref.split('/')[1]
     # Validate the same private snapshot that Archon and all resumed nodes will use.
     with tempfile.TemporaryDirectory(dir=common) as tmp:
-        snapshot = Path(tmp) / 'runtime'
-        snapshot.mkdir()
-        shutil.copy2(HOME / 'SKILL.md', snapshot)
-        for src, name in ((HOME / 'scripts', 'scripts'), (TEMPLATES, 'templates'), (WORKFLOWS, 'assets')):
-            shutil.copytree(src, snapshot / name, ignore=shutil.ignore_patterns('__pycache__'))
-        subprocess.run(['archon', 'validate', 'workflows', 'execute-plan', '--workflow-source', str(snapshot / 'assets')],
-                       check=True, env=env)
+        snapshot = wc.build_pinned_runtime(
+            HOME, TEMPLATES, WORKFLOWS, Path(tmp) / 'runtime', limits,
+            rewrite=wc.has_loop_overrides(cfg), env=env, run_fn=subprocess.run,
+        )
         project, expected = archon_project(common, primary, workspace, rev, env)
         workspace.parent.mkdir(parents=True, exist_ok=True)
         git('worktree', 'add', '-b', ref, str(workspace), rev)
@@ -335,6 +373,17 @@ def request_startup(plan, rev, request, root=None):
     return hashlib.sha256(data).hexdigest()
 
 
+def claim_run_authorization(claim, error):
+    """Atomically bind a single-use private authorization to the current run identity."""
+    with tempfile.TemporaryDirectory(dir=claim.parent) as tmp:
+        pending = Path(tmp) / 'run.json'
+        pending.write_bytes(file_for('run').read_bytes())
+        try:
+            os.link(pending, claim)
+        except FileExistsError:
+            require(not claim.is_symlink() and claim.is_file() and claim.read_bytes() == pending.read_bytes(), error)
+
+
 def accept_startup(plan, rev, token):
     root = Path(git('rev-parse', '--absolute-git-dir'))
     data = (root / 'execute-plan-startup.json').read_bytes()
@@ -342,14 +391,7 @@ def accept_startup(plan, rev, token):
     require(hashlib.sha256(data).hexdigest() == token and request['plan'] == str(plan) and request['rev'] == rev,
             'startup acceptance does not match the approved plan')
     # Only retries of this intake may consume the private authorization again.
-    claim = root / 'execute-plan-startup-run.json'
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
-        pending = Path(tmp) / 'run.json'
-        pending.write_bytes(file_for('run').read_bytes())
-        try:
-            os.link(pending, claim)
-        except FileExistsError:
-            require(claim.read_bytes() == pending.read_bytes(), 'startup acceptance belongs to a different run')
+    claim_run_authorization(root / 'execute-plan-startup-run.json', 'startup acceptance belongs to a different run')
     store('startup', token)
     ctx = acceptance_context()
     accept_plan(ctx['token'], **request['decision'])
@@ -357,14 +399,52 @@ def accept_startup(plan, rev, token):
 
 def init():
     plan, rev = plan_path(os.environ['INPUTS_PLAN']), os.environ['INPUTS_REV']
+    startup = os.environ.get('INPUTS_STARTUP')
+    continuation = os.environ.get('INPUTS_CONTINUATION')
+    require(not (startup and continuation), 'startup acceptance and review continuation cannot be combined')
+    if continuation:
+        from review_continuation import seed_continuation
+        return seed_continuation(sys.modules[__name__], plan, rev, continuation)
     require(head() == rev and git('branch', '--show-current') == branch(plan, rev), 'not the approved checkout')
     require(not dirty(), 'dirty start')
     store('plan', str(plan))
     from plan_acceptance import run_identity
     store('run', run_identity(sys.modules[__name__]))
-    if os.environ.get('INPUTS_STARTUP'):
-        accept_startup(plan, rev, os.environ['INPUTS_STARTUP'])
+    if startup:
+        accept_startup(plan, rev, startup)
     return str(plan)
+
+
+def run_mode():
+    require_branch()
+    if not file_for('continuation').exists():
+        return 'normal'
+    kind = load('continuation').get('target_kind')
+    require(kind in ('module', 'final'), 'invalid continuation target kind')
+    return 'continue_module' if kind == 'module' else 'continue_final'
+
+
+def advance_continued():
+    require_branch()
+    require(file_for('continuation').exists(), 'not a review continuation run')
+    cont = load('continuation')
+    require(cont.get('target_kind') == 'module', 'continued advance requires a module continuation')
+    return advance(cont['scope'])
+
+
+def modules_route():
+    require_branch()
+    partition = load('partition')
+    completed = load('completed')
+    scopes = [','.join(group['refs']) for group in partition['modules']]
+    if file_for('continuation').exists():
+        cont = load('continuation')
+        if cont.get('target_kind') == 'module':
+            require(cont['scope'] in completed, 'continued module has not completed with a clean review')
+        else:
+            require(cont.get('target_kind') == 'final' and list(completed) == scopes,
+                    'final continuation requires all modules to be completed')
+    return 'run' if len(completed) < len(scopes) else 'skip'
 
 
 INLINE_TOKEN = re.compile(
@@ -630,6 +710,15 @@ def final_scope():
         resume_code_commit()
         committed_code_result()
         require(not dirty(), 'modules not complete at their clean review commits')
+        git('merge-base', '--is-ancestor', completed[scopes[-1]], 'HEAD')
+        return 'required'
+    if (len(scopes) > 1 and file_for('continuation').exists()
+            and load('continuation').get('target_kind') == 'final'
+            and file_for('scope').exists() and load('scope') == ctx):
+        cont = load('continuation')
+        require(not dirty() and head() == cont['head']
+                and file_for('verified').exists() and load('verified') == ['final-plan', ctx['base'], head()],
+                'final continuation checkout does not match verified HEAD')
         git('merge-base', '--is-ancestor', completed[scopes[-1]], 'HEAD')
         return 'required'
     require(not dirty() and head() == completed[scopes[-1]], 'modules not complete at their clean review commits')
@@ -899,17 +988,24 @@ def recovery_context(action=None, *, allow_code_fixes=False):
 
 
 @contextmanager
+def exclusive_file_lock(path, mode='rb', *, lock_at_eof=False):
+    """Cross-platform exclusive file lock released on context exit or process death."""
+    with path.open(mode) as stream:
+        if os.name == 'nt':
+            import msvcrt
+            stream.seek(0, os.SEEK_END if lock_at_eof else os.SEEK_SET)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
 def review_writer():
     # Serialize plan retries, decisions, replay and supply-review across processes. Closing the
     # existing intake marker releases the lock even if the process is killed.
-    with file_for('run').open('rb') as marker:
-        if os.name == 'nt':
-            import msvcrt
-            marker.seek(0, os.SEEK_END)  # Lock beyond the bytes read by context().
-            msvcrt.locking(marker.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(marker, fcntl.LOCK_EX)
+    with exclusive_file_lock(file_for('run'), 'rb', lock_at_eof=True):
         yield
 
 
@@ -1095,7 +1191,7 @@ def plan_route():
     for key in ('plan-start', 'recovery', 'replacement'):
         file_for(key).unlink(missing_ok=True)
     if exhausted_plan_round(result):
-        return 'exhausted'  # Preserve the fifth committed receipt; never dispatch a sixth reviewer.
+        return 'exhausted'  # Preserve the final committed receipt; never dispatch another reviewer.
     if result == 'again':
         file_for('plan-commit').unlink()
         return 'review'  # Start the next findings round without committing the previous one twice.
@@ -1104,7 +1200,7 @@ def plan_route():
 
 def exhausted_plan_round(result):
     return (result == 'again' and file_for('run').exists() and file_for('plan-round').exists() and
-            load('plan-round') == {'sha': load('plan-commit')['parent'], 'number': 5})
+            load('plan-round') == {'sha': load('plan-commit')['parent'], 'number': plan_max_iterations()})
 
 
 def plan_loop_result():
@@ -1113,7 +1209,7 @@ def plan_loop_result():
     if has_acceptance():
         return apply_plan_acceptance()
     result = committed_plan_result()
-    require(not exhausted_plan_round(result), 'plan review exhausted: five committed findings rounds')
+    require(not exhausted_plan_round(result), wc.plan_exhaustion_error(plan_max_iterations()))
     return result
 
 
@@ -1322,13 +1418,19 @@ if __name__ == '__main__':
 
     commands = {'sizing-base': sizing_base, 'code-route': code_route, 'committed-code-result': committed_code_result,
                 'committed-plan-result': committed_plan_result, 'plan-loop-result': plan_loop_result, 'plan-route': plan_route, 'implementation-route': implementation_route, 'recovery-context': recovery_context, 'supply-review': lambda token: supply_review(token, json.load(sys.stdin)),
-                'review-receipt': lambda kind, sha: review_receipt(kind, sha, input_report(kind)), 'approve': approve, 'init': init, 'prepare': lambda rev: prepare(json.load(sys.stdin), rev), 'select': select,
-                'advance': advance, 'final-scope': final_scope, 'begin': begin, 'stage': stage, 'workflow-stage': workflow_stage, 'templates': templates,
+                'review-receipt': lambda kind, sha: review_receipt(kind, sha, input_report(kind)), 'approve': approve, 'init': init, 'run-mode': run_mode, 'advance-continued': advance_continued, 'modules-route': modules_route, 'prepare': lambda rev: prepare(json.load(sys.stdin), rev), 'select': select,
+                'advance': advance, 'final-scope': final_scope, 'begin': begin, 'stage': stage, 'workflow-stage': workflow_stage, 'templates': templates, 'review-limits': review_limits,
                 'review-action': lambda sha: review_action(sha, json.load(sys.stdin)), 'implemented': lambda: implemented(json.load(sys.stdin)),
                 'finish': lambda kind, sha, evidence=None: finish(kind, sha, input_report(kind), evidence)}
     try:
         command = sys.argv[1]
-        value = dispatch(command, *sys.argv[2:]) if command in ('acceptance-context', 'accept-plan') else commands[command](*sys.argv[2:])
+        if command in ('acceptance-context', 'accept-plan'):
+            value = dispatch(command, *sys.argv[2:])
+        elif command in ('continue-review-context', 'continue-review'):
+            from review_continuation import dispatch as continue_dispatch
+            value = continue_dispatch(sys.modules[__name__], command, *sys.argv[2:])
+        else:
+            value = commands[command](*sys.argv[2:])
         if value is not None:
             print(value if isinstance(value, str) else json.dumps(value))
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
