@@ -2,7 +2,7 @@
 name: execute-plan
 description: Execute a human-approved implementation plan as reviewed local Git commits - plan review until clean or explicit human acceptance of the current draft and its risks, implementation module by module, a code review loop per module, and a whole-plan review for multi-module plans. Use when a human approves a specific committed plan and revision for implementation, or asks to execute or run an approved plan. Never pushes, opens a PR or deploys.
 metadata:
-  version: "0.3.0"
+  version: "0.4.0"
 ---
 
 # execute-plan
@@ -10,9 +10,9 @@ metadata:
 `execute-plan` fixes a process, not the tools used inside it. A deterministic driver and an Archon workflow run:
 
 1. **Plan review** until a round has zero findings, by default. A human may instead accept the exact committed plan before the first review or the current draft and its risks at a stopped review. The journal records `accepted_by_human`, never `clean`, for that decision.
-2. **Sizing**: keep a simple plan as one module, or group a complex plan into ordered modules by relatedness, effort and acceptance check.
-3. **Per module**: implement, verify, then review only that module's cumulative change from its fixed base. Each fix is committed with its journal entry and reviewed again. A fix is never a pass.
-4. **Whole plan** (two or more modules only): after the last module is clean, review the combined change against the entire plan, and re-review after integration fixes.
+2. **Sizing**: keep a simple plan as one module, or group a complex plan into ordered modules by relatedness, effort and acceptance check. The driver commits the partition, order, rationales, acceptance checks, plan commit SHA and Archon run ID to `<plan_dir>/<name>-plan-modules.md`, leaving `<name>-plan.md` focused on requirements and design decisions.
+3. **Per module**: implement, verify, then review only that module's cumulative change from its fixed base. Each fix is committed with its journal entry and reviewed again. A fix is never a pass. Only when a module's review converges with zero findings does the closing review commit update `<name>-plan-modules.md` to mark that module completed with its reviewed commit SHA, verification results and code-review log link.
+4. **Whole plan** (two or more modules only): after the last module is clean, review the combined change against the entire plan, and re-review after integration fixes. Whole-plan acceptance in `<name>-plan-modules.md` stays pending even after every module completes, and is recorded as passed only in the closing clean `final-plan` review commit (for a single-module plan, the single whole-plan module review closes both).
 
 The result is reviewed local commits on a single-use branch in an isolated worktree. Every review log entry records the `execute-plan` version (the `metadata.version` above) and the skills, with versions, that the assistant reports having used for the review and for the module's implementation.
 

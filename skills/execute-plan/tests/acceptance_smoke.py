@@ -194,8 +194,12 @@ def run_acceptance(home, plan, config, env):
     assert subprocess.check_output(['git', 'cat-file', 'blob', f'HEAD:{plan}'], cwd=workspace, env=env) == draft
     resume()
     assert (artifacts / 'fixture-verification-failed').is_file()
-    assert artifact('partition')['reviewed_sha'] == artifact('scope')['base'] == accepted
-    assert git('rev-parse', 'HEAD^') == accepted and git('show', f'HEAD:{log}') == audit
+    assert artifact('partition')['reviewed_sha'] == accepted
+    partition_sha = artifact('partition')['partition_sha']
+    assert artifact('scope')['base'] == partition_sha and git('rev-parse', partition_sha + '^') == accepted
+    assert git('rev-parse', 'HEAD^') == partition_sha and git('show', f'HEAD:{log}') == audit
+    modules_doc = git('show', f'HEAD:{plan.with_name(plan.stem + "-modules.md")}')
+    assert f'- Plan commit: `{accepted}`' in modules_doc and f'- Archon run: `{run_id}`' in modules_doc and '- Status: Pending' in modules_doc
     assert git('branch', '--show-current') == branch and Path(git('rev-parse', '--show-toplevel')).resolve() == workspace
     assert calls.read_text().splitlines() == ['plan_review']
     assert not (artifacts / 'execute-plan-verified.json').exists()

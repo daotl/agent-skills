@@ -97,14 +97,23 @@ class PlanPrecommitTest(unittest.TestCase):
         self.finish_plan(d.begin('plan'), self.report())
         base = d.sizing_base()
         proposal = self.proposal('U1,U2')
-        d.prepare(proposal, base)
-        d.select()
-        self.plan.write_text(self.plan.read_text() + 'HIDDEN extra instruction\n')
+        original = self.plan.read_text()
+        self.plan.write_text(original + 'HIDDEN extra instruction\n')
         self.assertFalse(d.dirty())
-        for gate in (d.plan_route, d.sizing_base, lambda: d.prepare(proposal, base), d.implementation_route):
+        for gate in (d.plan_route, d.sizing_base, lambda: d.prepare(proposal, base)):
             with self.subTest(gate=gate), self.assertRaisesRegex(ValueError, 'working plan text'):
                 gate()
         self.assertEqual(d.head(), base)
+        self.plan.write_text(original)
+        d.prepare(proposal, base)
+        partition_sha = d.head()
+        d.select()
+        self.plan.write_text(original + 'HIDDEN extra instruction\n')
+        self.assertFalse(d.dirty())
+        for gate in (lambda: d.prepare(proposal, base), d.implementation_route):
+            with self.subTest(gate=gate), self.assertRaisesRegex(ValueError, 'working plan text'):
+                gate()
+        self.assertEqual(d.head(), partition_sha)
 
     def test_filtered_plan_during_code_review_is_not_accepted(self):
         self.enable_clean_filter()

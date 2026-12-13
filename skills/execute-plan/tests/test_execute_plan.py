@@ -622,13 +622,14 @@ class ExecutePlanTest(unittest.TestCase):
 
     def test_replay_landed_code_fix_then_clean(self):
         path, reviewed = self.start_review()
+        base = d.load('partition')['partition_sha']
         d.implemented(dict(status='complete', not_published=True, verification='ok'))
         path.write_text('fixed\n')
         fixed = self.interrupt_code_commit(reviewed, self.report(findings=['fix']))
         self.assertEqual(d.load('verified')[-1], reviewed)
         self.assertEqual(d.implementation_route(), 'review')
         self.assertEqual(d.code_route(), 'review')
-        self.assertEqual(d.load('verified'), ['U1,U2', self.sha, fixed])
+        self.assertEqual(d.load('verified'), ['U1,U2', base, fixed])
         self.assertFalse(d.file_for('clean').exists())
         clean = self.interrupt_code_commit(d.begin('code'), self.report())
         self.assertEqual(d.implementation_route(), 'review')  # bypass implementation, then bypass the reviewer
@@ -636,7 +637,7 @@ class ExecutePlanTest(unittest.TestCase):
             self.assertEqual(d.code_route(), 'clean')
             self.assertEqual(d.committed_code_result(), 'clean')
         self.assertEqual(d.head(), clean)
-        self.assertEqual(d.load('clean'), ['U1,U2', self.sha, clean])
+        self.assertEqual(d.load('clean'), ['U1,U2', base, clean])
         self.assertEqual(d.advance('U1,U2'), 'done')
         self.assertEqual(d.code_journal().read_text().count('\n## '), 2)
 
@@ -660,6 +661,7 @@ class ExecutePlanTest(unittest.TestCase):
 
     def test_replay_final_code_review(self):
         d.prepare(self.proposal('U1', 'U2'), self.sha)
+        base = d.load('partition')['partition_sha']
         for unit in ('U1', 'U2'):
             d.select()
             self.assertEqual(d.implementation_route(), 'implement')
@@ -674,11 +676,11 @@ class ExecutePlanTest(unittest.TestCase):
         fixed = self.interrupt_code_commit(reviewed, self.report(findings=['integration']))
         self.assertEqual(d.final_scope(), 'required')
         self.assertEqual(d.code_route(), 'review')
-        self.assertEqual(d.load('verified'), ['final-plan', self.sha, fixed])
+        self.assertEqual(d.load('verified'), ['final-plan', base, fixed])
         clean = self.interrupt_code_commit(d.begin('code'), self.report())
         self.assertEqual(d.final_scope(), 'required')
         self.assertEqual(d.code_route(), 'clean')
-        self.assertEqual(d.load('clean'), ['final-plan', self.sha, clean])
+        self.assertEqual(d.load('clean'), ['final-plan', base, clean])
         self.assertEqual(d.code_journal().read_text().count('\n## final-plan @'), 2)
 
     def start_review(self):
@@ -796,8 +798,9 @@ class ExecutePlanTest(unittest.TestCase):
             d.review_receipt('code', sha, self.report(blockers=['review interrupted']))
         token = d.recovery_context()
         # Change only Git's rendering and provide the matching new authoritative bytes.
+        base = d.load('partition')['partition_sha']
         d.git('config', 'diff.noprefix', 'true')
-        patch_path.write_bytes(d.subprocess.check_output(['git', 'diff', '--binary', self.sha, sha, '--', '.']))
+        patch_path.write_bytes(d.subprocess.check_output(['git', 'diff', '--binary', base, sha, '--', '.']))
         self.assertNotEqual(before, patch_path.read_bytes())
         self.assertNotEqual(token, d.recovery_context())
 
@@ -869,6 +872,7 @@ class ExecutePlanTest(unittest.TestCase):
 
     def test_module_reviews_accumulated_diff(self):
         d.prepare(self.proposal('U1', 'U2'), self.sha)
+        partition_sha = d.load('partition')['partition_sha']
         ctx = d.select()
         Path('feature.md').write_text('implemented')
         d.git('add', 'feature.md')
@@ -878,7 +882,7 @@ class ExecutePlanTest(unittest.TestCase):
         Path('feature.md').write_text('fixed')
         self.assertEqual(d.finish('code', first, self.report(findings=['fix'])), 'again')
         self.assertEqual(d.finish('code', d.begin('code'), self.report()), 'clean')
-        self.assertEqual(ctx['base'], self.sha)
+        self.assertEqual(ctx['base'], partition_sha)
         self.assertEqual(d.advance('U1'), 'again')
         self.assertEqual(d.advance('U1'), 'again')
         with self.assertRaises(ValueError):
@@ -901,11 +905,12 @@ class ExecutePlanTest(unittest.TestCase):
         self.assertEqual(d.advance('U2'), 'done')
         self.assertEqual(d.advance('U1'), 'again')  # delayed replay after U2 finished
         self.assertEqual(d.final_scope(), 'required')
-        self.assertEqual(d.load('scope')['base'], self.sha)
+        self.assertEqual(d.load('scope')['base'], partition_sha)
         reviewed = d.begin('code')
         self.assertIn('feature.md', patch_path.read_text())
         self.assertIn('adapter.md', patch_path.read_text())
         self.assertNotIn('code-review.md', patch_path.read_text())
+        self.assertNotIn('plan-modules.md', patch_path.read_text())
         Path('adapter.md').write_text('works with feature')
         self.assertEqual(d.finish('code', reviewed, self.report(findings=['integration'])), 'again')
         self.assertEqual(d.finish('code', d.begin('code'), self.report()), 'clean')

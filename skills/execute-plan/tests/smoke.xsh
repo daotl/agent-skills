@@ -192,6 +192,11 @@ def run_plan(home, content, commits, modules, final_rounds):
     assert log.count('Review skills: fixture-reviewer 1.2.3') == entries
     assert 'Implementation skills: fixture-worker 4.5.6' in log
     assert show(plan.with_name('example-plan-review.md')).splitlines().count('No findings.') == 1
+    modules_doc = show(plan.with_name('example-plan-modules.md'))
+    assert '- Order: ' + ' → '.join(modules) in modules_doc, modules_doc
+    assert '- Whole-plan acceptance: Passed' in modules_doc, modules_doc
+    assert modules_doc.count('- Status: Completed') == len(modules), modules_doc
+    assert '### Whole-plan acceptance' in modules_doc and ('- Status: Passed\n' in modules_doc if final_rounds else '- Status: Passed (covered by single-module review)' in modules_doc), modules_doc
     workspace = Path($(git for-each-ref '--format=%(worktreepath)' @(f'refs/heads/{run}')).strip()).resolve()
     assert workspace.is_dir() and workspace != Path.cwd(), workspace
     print(f'PASS: {len(modules)} module(s), {final_rounds} final review rounds, {commits} commits')
@@ -282,11 +287,11 @@ print(d.finish(*args[:2], report, *args[2:]) if cmd == 'finish' else d.review_ac
             sys.exit(0)
         cd @(caller)
         $ARCHON_HOME = str(Path(tmp) / 'archon')
-        first = run_plan(home, '### U1. API\n### U2. Migration\n### U3. API tests (lost receipt)\n', 10, ['U1,U3', 'U2'], 2)
-        second = run_plan(home, '### U1. Small standalone change (recover fixture; lost bookkeeping)\n', 5, ['U1'], 0)
-        third = run_plan(home, '### U1. Stop before commit\n', 5, ['U1'], 0)
-        fourth = run_plan(home, '### U1. Recover lost code receipt\n', 5, ['U1'], 0)
-        fifth = run_plan(home, '### U1. Interrupt after clean commit\n', 5, ['U1'], 0)
+        first = run_plan(home, '### U1. API\n### U2. Migration\n### U3. API tests (lost receipt)\n', 11, ['U1,U3', 'U2'], 2)
+        second = run_plan(home, '### U1. Small standalone change (recover fixture; lost bookkeeping)\n', 6, ['U1'], 0)
+        third = run_plan(home, '### U1. Stop before commit\n', 6, ['U1'], 0)
+        fourth = run_plan(home, '### U1. Recover lost code receipt\n', 6, ['U1'], 0)
+        fifth = run_plan(home, '### U1. Interrupt after clean commit\n', 6, ['U1'], 0)
         assert len({first, second, third, fourth, fifth}) == 5
         primary, = projects()
         assert Path(primary['default_cwd']).resolve() == repo.resolve(), primary
@@ -308,5 +313,5 @@ print(d.finish(*args[:2], report, *args[2:]) if cmd == 'finish' else d.review_ac
         $ARCHON_HOME = str(Path(tmp) / 'legacy-archon')
         archon project add @(first) --json
         legacy, = projects()
-        run_plan(home, 'Deliver the API and migrate the data. (code outage)\n', 10, ['API and tests', 'Data migration'], 2)
+        run_plan(home, 'Deliver the API and migrate the data. (code outage)\n', 11, ['API and tests', 'Data migration'], 2)
         assert projects() == [legacy]

@@ -6,11 +6,19 @@ from contextlib import contextmanager
 from fnmatch import fnmatchcase
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
+
+from journal_commit import (
+    raise_if_hook_pending,
+    require_safe_file,
+)
+import plan_modules as pm
+import review_commits as rc
 
 
 CONFIG = '.execute-plan/config.toml'
@@ -542,37 +550,50 @@ def sizing_base():
     return head()
 
 
+def partition_base(partition):
+    return partition.get('partition_sha', partition['reviewed_sha'])
+
+
 def prepare(proposal, rev):
     require_branch()
-    require(rev == head() and not dirty(), 'reviewed checkout changed during sizing')
-    if has_acceptance():
-        require(committed_plan_result() == 'accepted_by_human', 'missing committed acceptance')
+    if not file_for('partition-commit').exists():
+        require(rev == head() and not dirty(), 'reviewed checkout changed during sizing')
+        if has_acceptance():
+            require(committed_plan_result() == 'accepted_by_human', 'missing committed acceptance')
     blob = require_canonical_plan(rev)
     groups = modules(Path(load('plan')), proposal, text=blob.decode())
-    store('partition', {'reviewed_sha': rev, 'modules': groups})
-    store('completed', {})
+    state, partition_sha = rc.commit_partition(sys.modules[__name__], rev, groups)
+    store('partition', {'reviewed_sha': rev, 'partition_sha': partition_sha, 'modules': groups})
+    store('modules-state', state)
+    if not file_for('completed').exists():
+        store('completed', {})
     return groups
 
 
 def select():
     require_branch()
-    require(not dirty(), 'dirty module start')
     partition = load('partition')
     completed = load('completed')
     groups = partition['modules']
     i = len(completed)
     require(i < len(groups), 'no unfinished module')
     previous = ','.join(groups[i - 1]['refs']) if i else None
-    base = completed[previous] if i else partition['reviewed_sha']
+    base = completed[previous] if i else partition_base(partition)
     group = groups[i]
     ctx = {'scope': ','.join(group['refs']), 'reason': group['reason'], 'acceptance': group['acceptance'],
            'base': base, 'plan': load('plan'), 'review_plan': load('plan') if len(groups) == 1 else None}
     if file_for('scope').exists():
         saved = load('scope')
         if saved == ctx:
+            if file_for('code-commit').exists():
+                resume_code_commit()
+            require(not dirty(), 'dirty module start')
             git('merge-base', '--is-ancestor', base, 'HEAD')
             return saved
+        require(not dirty(), 'dirty module start')
         require(previous is not None and saved['scope'] == previous, 'saved scope disagrees with active module')
+    else:
+        require(not dirty(), 'dirty module start')
     require(head() == base, 'cannot initialize module beyond its reviewed base')
     if previous is not None:
         retire_module_commit()
@@ -603,13 +624,15 @@ def final_scope():
     partition = load('partition')
     completed = load('completed')
     scopes = [','.join(group['refs']) for group in partition['modules']]
-    require(list(completed) == scopes and not dirty(), 'modules not complete at their clean review commits')
-    ctx = {'scope': 'final-plan', 'base': partition['reviewed_sha'], 'plan': load('plan'), 'review_plan': load('plan')}
-    if len(scopes) > 1 and load('scope') == ctx and file_for('code-commit').exists():
+    require(list(completed) == scopes, 'modules not complete at their clean review commits')
+    ctx = {'scope': 'final-plan', 'base': partition_base(partition), 'plan': load('plan'), 'review_plan': load('plan')}
+    if len(scopes) > 1 and file_for('scope').exists() and load('scope') == ctx and file_for('code-commit').exists():
+        resume_code_commit()
         committed_code_result()
+        require(not dirty(), 'modules not complete at their clean review commits')
         git('merge-base', '--is-ancestor', completed[scopes[-1]], 'HEAD')
         return 'required'
-    require(head() == completed[scopes[-1]], 'modules not complete at their clean review commits')
+    require(not dirty() and head() == completed[scopes[-1]], 'modules not complete at their clean review commits')
     if len(partition['modules']) == 1:
         return 'skip'
     retire_module_commit()
@@ -621,8 +644,13 @@ def code_journal():
     return plan_dir() / (Path(load('plan')).name[:-len('-plan.md')] + '-code-review.md')
 
 
+def modules_journal():
+    plan = Path(load('plan'))
+    return plan.with_name(plan.stem + '-modules.md')
+
+
 def review_pathspec():
-    return ['--', '.', f':(exclude){code_journal()}']
+    return ['--', '.', f':(exclude){code_journal()}', f':(exclude){modules_journal()}']
 
 
 def review_patch(base, reviewed, *, write=False):
@@ -710,12 +738,15 @@ def verify(paths, candidate='HEAD'):
     def check(*args):
         subprocess.run(args, check=True, stdout=sys.stderr)
 
+    ran = ['git diff --check']
     check('git', 'diff', '--check', load('scope')['base'], candidate, *review_pathspec())
     for rule in checks():
         # Shell-style patterns against the whole repository-relative path; * also crosses directories.
         if any(any(fnmatchcase(p, g) for g in rule['paths']) and not any(fnmatchcase(p, g) for g in rule.get('except', []))
                for p in paths):
             check(*rule['run'])
+            ran.append(shlex.join(rule['run']))
+    return ran
 
 
 def cumulative():
@@ -732,47 +763,32 @@ def implemented(receipt):
     git('merge-base', '--is-ancestor', load('scope')['base'], 'HEAD')
     paths = cumulative()
     require(paths and not any(map(protected, paths)), 'empty implementation or modified workflow/plan artifacts')
-    verify(paths)
+    ran = verify(paths)
     require_branch()
     require(head() == rev and not dirty(), 'verification changed the implementation')
     require_canonical_plan(rev)
-    store('implemented', [load('scope')['scope'], used(receipt)])
-    store('verified', [load('scope')['scope'], load('scope')['base'], rev])
+    scope, base = load('scope')['scope'], load('scope')['base']
+    store('implemented', [scope, used(receipt)])
+    store('verification', {'scope': scope, 'base': base, 'sha': rev,
+                           **pm.verification_record(ran, receipt['verification'])})
+    store('verified', [scope, base, rev])
     return 'verified'
 
 
+def resume_code_commit():
+    return rc.resume_code_commit(sys.modules[__name__])
+
+
 def committed_code_result():
-    require_branch()
-    ctx = load('scope')
-    intent = load('code-commit')
-    scope, base = ctx['scope'], ctx['base']
-    result = intent.get('result')
-    require((intent.get('scope'), intent.get('base')) == (scope, base) and result in ('again', 'clean'),
-            'pending code review scope, base or result disagrees')
-    subject = f'code review ({scope}): ' + ('apply findings' if result == 'again' else 'no findings')
-    rev = head()
-    require_canonical_plan(rev)
-    require(not dirty() and intent.get('subject') == subject and
-            git('show', '--no-show-signature', '-s', '--format=%P%n%T%n%s', rev).splitlines() ==
-            [intent.get('parent'), intent.get('tree'), subject],
-            'HEAD does not match the pending code commit; inspect the checkout')
-    git('merge-base', '--is-ancestor', base, intent['parent'])
-    receipt = [scope, base, rev]
-    store('verified', receipt)
-    if result == 'clean':
-        store('clean', receipt)
-    # Only consume recovery for this commit, not a later blocked review of its child.
-    if pending_review('code'):
-        recovery = load('recovery')
-        if recovery['scope'] == ctx and recovery['sha'] == intent['parent']:
-            file_for('replacement').unlink(missing_ok=True)
-            file_for('recovery').unlink()
-    return result
+    return rc.committed_code_result(sys.modules[__name__])
 
 
 def code_route():
-    if file_for('code-commit').exists() and committed_code_result() == 'clean':
-        return 'clean'
+    require_branch()
+    if file_for('code-commit').exists():
+        resume_code_commit()
+        if committed_code_result() == 'clean':
+            return 'clean'
     return 'review'
 
 
@@ -785,10 +801,11 @@ def retire_module_commit():
 
 def implementation_route():
     require_branch()
-    require(not dirty(), 'dirty module checkout; inspect before continuing')
     require_canonical_plan(load('partition')['reviewed_sha'])
     if file_for('code-commit').exists():
+        resume_code_commit()
         committed_code_result()  # Repair missing receipts before considering reimplementation.
+    require(not dirty(), 'dirty module checkout; inspect before continuing')
     ctx = load('scope')
     if file_for('verified').exists():
         verified = load('verified')
@@ -842,12 +859,20 @@ def inspected_changes():
     return {entry[3:] for entry in entries}
 
 
+def require_no_prepared_commit(kind):
+    key = f'{kind}-commit'
+    if file_for(key).exists():
+        require(load(key).get('parent') != head(),
+                f'{kind} commit already prepared; inspect its outcome before supplying a review')
+
+
 def recovery_context(action=None, *, allow_code_fixes=False):
     """Bind a replacement to the stopped run and exact draft, not merely HEAD."""
     record = load('recovery')
     kind = record['kind']
     require_branch()
     require(head() == record['sha'], 'reviewed HEAD changed; inspect the checkout')
+    require_no_prepared_commit(kind)
     plan = plan_path(load('plan'))
     changes = inspected_changes() if kind == 'plan' else dirty()
     if kind == 'code' and allow_code_fixes:
@@ -897,8 +922,9 @@ def supply_review(token, report):
 
 
 def _supply_review(token, report):
-    if pending_review('plan') and file_for('plan-commit').exists():
-        require(load('plan-commit')['parent'] != head(), 'plan commit already prepared; inspect its outcome before supplying a review')
+    for kind in ('plan', 'code'):
+        if pending_review(kind):
+            require_no_prepared_commit(kind)
     require(token == recovery_context(), 'review inputs changed; review the current draft again')
     require(isinstance(report, dict), 'replacement review must be a JSON object')
     fields = {'coverage_complete', 'findings', 'blockers', 'missing_tasks', 'decisions', 'prerequisites', 'summary', 'skills'}
@@ -1034,6 +1060,13 @@ def check_code_replacement(report, *, allow_code_fixes=False):
 
 def review_action(reviewed, report):
     require_branch()
+    if file_for('code-commit').exists():
+        intent = load('code-commit')
+        if intent.get('parent') == reviewed and intent.get('result') == 'clean':
+            findings, _ = validate_report(report)
+            require(not findings, 'pending clean code commit disagrees with current review findings')
+            resume_code_commit()
+            return committed_code_result()
     require(head() == reviewed and not dirty(), 'code review must be read-only; inspect the checkout')
     check_code_replacement(report)
     findings, _ = validate_report(report)
@@ -1053,11 +1086,10 @@ def plan_route():
         return 'review'
     intent = load('plan-commit')
     if head() == intent['parent']:
-        if not intent.get('prepare'):
+        if 'prepare' not in intent:
             validate_plan_intent(intent)
-            raise ValueError('plan commit may have invoked a hook; inspect git status and the hook outcome. '
-                             f"Do not retry automatically. Expected staged tree: {intent['tree']}; "
-                             f"commit subject: {intent['subject']!r}. Only complete that exact commit after inspection.")
+            raise_if_hook_pending(sys.modules[__name__], intent, 'plan', intent['subject'],
+                                  'pending plan result or subject disagrees; inspect the checkout')
         resume_plan_prepare(intent)
     result = committed_plan_result()
     for key in ('plan-start', 'recovery', 'replacement'):
@@ -1150,15 +1182,15 @@ def _apply_plan_acceptance(reviewed):
         intent = load('acceptance-commit')
         validate_accepted_intent(intent)
         if head() == intent['parent']:
-            require('prepare' in intent, 'acceptance commit may have invoked a hook; inspect git status and hook outcome. '
-                    f"Do not retry automatically. Expected tree: {intent.get('tree')}; subject: {ACCEPT_SUBJECT!r}.")
+            if 'prepare' not in intent:
+                raise_if_hook_pending(sys.modules[__name__], intent, 'acceptance', ACCEPT_SUBJECT,
+                                      'accepted decision and pending commit disagree')
             resume_plan_prepare(intent)
         return committed_plan_result()
     require(acceptance_context(ctx['failure']) == ctx, 'decision context changed before commit; preserve edits outside the checkout, inspect the recorded decision and restore the exact accepted state before resuming')
     plan = plan_path(ctx['plan'])
     path = plan.with_name(plan.stem + '-review.md')
-    require(path.resolve() == path.absolute() and (not path.exists() or path.is_file() and path.stat().st_nlink == 1),
-            'unsafe review journal path')
+    require_safe_file(path, 'unsafe review journal path')
     if path.exists():
         prior = subprocess.check_output(['git', 'cat-file', 'blob', f"{ctx['head']}:{path}"])
         working = path.read_bytes()
@@ -1180,153 +1212,17 @@ def validate_plan_intent(intent):
 
 
 def committed_plan_result():
-    require_branch()
-    if has_acceptance():
-        intent = load('acceptance-commit')
-        decision = validate_accepted_intent(intent)
-        validate_accepted_tree(head(), decision['context'])
-    else:
-        intent = load('plan-commit')
-        validate_plan_intent(intent)
-    if intent['result'] == 'clean':
-        require_canonical_plan(head())
-    require('tree' in intent and not dirty() and git('show', '--no-show-signature', '-s', '--format=%P%n%T%n%s', 'HEAD').splitlines() ==
-            [intent['parent'], intent['tree'], intent['subject']],
-            'HEAD does not match the pending plan commit; inspect the checkout')
-    return intent['result']
-
-
-def matches_plan_stage(candidate, tree, path, prep):
-    return (git_paths('diff', '--no-renames', '--name-only', '-z', candidate, tree) == {str(path)} and
-            git('--literal-pathspecs', 'ls-tree', tree, '--', str(path)).split('\t', 1)[0] ==
-            f"{prep['git_mode']} blob {prep['blob']}")
+    return rc.committed_plan_result(sys.modules[__name__])
 
 
 def resume_plan_prepare(intent):
-    """Continue only our exact append and stage; never reset a user's index or draft."""
-    plan = plan_path(load('plan'))
-    path = plan.with_name(plan.stem + '-review.md')
-    accepted = intent['result'] == ACCEPTED
-    if accepted:
-        ctx = validate_accepted_intent(intent)['context']
-        from plan_acceptance import DOWNSTREAM
-        require(not any(file_for(key).exists() for key in DOWNSTREAM),
-                'cannot apply a plan decision after downstream work')
-    else:
-        validate_plan_intent(intent)
-    if intent['result'] == 'clean':
-        require_canonical_plan(intent['parent'])
-    prep = intent['prepare']
-    error = 'pending plan journal no longer matches; inspect the checkout'
-    require_branch()
-    if prep['before'] is None:
-        # Keep the exclusive link on the journal volume, even with a separate Git dir.
-        # The write-ahead nonce identifies our partial file after process death.
-        require(path.resolve() == path.absolute() and re.fullmatch('[0-9a-f]{32}', prep['journal_id']), error)
-        pending = path.with_name('.execute-plan-' + prep['journal_id'] + '.tmp')
-        if pending.exists():
-            require(not pending.is_symlink() and pending.is_file() and head() == intent['parent'], error)
-            if path.exists():
-                require(pending.samefile(path) and hashlib.sha256(pending.read_bytes()).hexdigest() == prep['after'], error)
-            else:
-                require(pending.stat().st_nlink == 1 and prep['entry'].encode().startswith(pending.read_bytes()), error)
-            pending.unlink()
-    require(head() == intent['parent'] and path.resolve() == path.absolute() and
-            (not path.exists() or path.is_file() and path.stat().st_nlink == 1) and dirty() <= {str(plan), str(path)}, error)
-    require([hashlib.sha256(plan.read_bytes()).hexdigest(), plan.stat().st_mode] == prep['draft'], error)
-    data = path.read_bytes() if path.exists() else None
-    digest = hashlib.sha256(data).hexdigest() if data is not None else None
-    entry = prep['entry'].encode()
-    written = 0
-    if digest not in (prep['before'], prep['after']):
-        # Resume only the exact prefix of our interrupted append, not arbitrary edits.
-        size = prep['before_size']
-        require(data is not None and hashlib.sha256(data[:size]).hexdigest() == prep['before'] and
-                entry.startswith(data[size:]), error)
-        written = len(data) - size
-    if data is not None:
-        require(path.stat().st_mode == prep['mode'] if prep['mode'] is not None else
-                not path.stat().st_mode & 0o111, error)
-    candidate = prep['candidate']
-    staged = git('write-tree')
-    if accepted:
-        require(git_paths('diff', '--no-renames', '--name-only', '-z', intent['parent'], candidate) <= {str(plan)}, error)
-        validate_accepted_tree(candidate, ctx)
-    if accepted and staged == prep['original_index'] and staged != candidate:
-        require(digest == prep['before'], error)
-        git('--literal-pathspecs', 'add', '--', str(plan))
-        staged = git('write-tree')
-        require(staged == candidate, 'accepted plan staging changed unexpected index entries')
-    if staged != candidate:
-        require(digest == prep['after'] and matches_plan_stage(candidate, staged, path, prep), error)
-    if digest != prep['after']:
-        if data is None:
-            with pending.open('xb') as tmp:
-                tmp.write(entry)
-            os.link(pending, path)  # Fail rather than overwrite a concurrent edit.
-            pending.unlink()
-        else:
-            with path.open('ab') as f:
-                f.write(entry[written:])
-        require(hashlib.sha256(path.read_bytes()).hexdigest() == prep['after'], error)
-    if staged == candidate:
-        git('--literal-pathspecs', 'add', '--', str(path))
-    expected = git('write-tree')
-    require(matches_plan_stage(candidate, expected, path, prep), error)
-    # The last atomic write is the point of no automatic retry: a lost process may
-    # already have invoked a rejecting hook even if HEAD still names the parent.
-    if accepted:
-        validate_accepted_intent(intent)
-        validate_accepted_tree(expected, ctx)
-        require(head() == intent['parent'] and git('write-tree') == expected and
-                dirty() <= {str(plan), str(path)} and hashlib.sha256(path.read_bytes()).hexdigest() == prep['after'], error)
-    store('acceptance-commit' if accepted else 'plan-commit',
-          {k: v for k, v in intent.items() if k != 'prepare'} | {'tree': expected})
-    git('commit', '-q', '-s', '-m', intent['subject'])
-    require(committed_plan_result() == intent['result'], 'commit hook changed reviewed contents; review again')
+    return rc.resume_plan_prepare(sys.modules[__name__], intent)
 
 
-def commit_review(path, entry, message, reviewed, plan_result=None, *, code_scope=None, accepted=None):
-    data = path.read_bytes() if path.exists() else None
-    journal = (data or b'') + entry
-    blob = subprocess.check_output(['git', 'hash-object', '-w', '--path', str(path), '--stdin'], input=journal).decode().strip()
-    stored = subprocess.check_output(['git', 'cat-file', 'blob', blob])
-    require(stored in (journal, journal.replace(b'\r\n', b'\n')), 'Git filter changes review journal evidence; inspect attributes')
-    if plan_result:
-        mode = path.stat().st_mode if data is not None else None
-        receipt = accepted['context'] if accepted else load('plan-start')
-        # Write ahead of *both* visible journal mutations, including first creation.
-        prep = {'candidate': git('write-tree'), 'entry': entry.decode(), 'mode': mode,
-                'git_mode': plan_git_mode(path) if mode is not None else '100644',
-                'blob': blob,
-                'before_size': len(data or b''),
-                'before': hashlib.sha256(data).hexdigest() if data is not None else None,
-                'after': hashlib.sha256((data or b'') + entry).hexdigest(),
-                'draft': [receipt['raw_sha256'], receipt['mode']]}
-        if data is None:
-            prep['journal_id'] = os.urandom(16).hex()
-        intent = {'parent': reviewed, 'subject': message, 'result': plan_result, 'prepare': prep, 'receipt': receipt}
-        if accepted:
-            prep['original_index'] = prep['candidate']
-            prep['candidate'] = accepted_candidate(receipt, prep['original_index'])
-            require(acceptance_context(receipt['failure']) == receipt and load('acceptance') == accepted, 'decision context changed before staging')
-            intent.pop('receipt')
-            intent['decision'] = accepted
-        store('acceptance-commit' if accepted else 'plan-commit', intent)
-        resume_plan_prepare(intent)
-        return
-    with path.open('ab') as f:
-        f.write(entry)
-    git('--literal-pathspecs', 'add', '--', str(path))
-    expected = git('write-tree')
-    require(git('rev-parse', f'{expected}:{path}') == blob, 'staged review journal differs from expected evidence')
-    if code_scope is not None:
-        scope, base, result = code_scope
-        store('code-commit', {'parent': reviewed, 'tree': expected, 'subject': message,
-                              'result': result, 'scope': scope, 'base': base})
-    git('commit', '-q', '-s', '-m', message)
-    require(git('rev-parse', 'HEAD^') == reviewed and git('rev-parse', 'HEAD^{tree}') == expected and not dirty(),
-            'commit hook changed reviewed contents; review again')
+def commit_review(path, entry, message, reviewed, plan_result=None, *, code_scope=None, accepted=None,
+                  verification=None):
+    return rc.commit_review(sys.modules[__name__], path, entry, message, reviewed, plan_result,
+                            code_scope=code_scope, accepted=accepted, verification=verification)
 
 
 def finish(kind, reviewed, report, evidence=None):
@@ -1370,17 +1266,26 @@ def finish(kind, reviewed, report, evidence=None):
     if kind == 'plan':
         staged = git('ls-tree', candidate, '--', str(plan)).split('\t', 1)[0].split()
         require(staged == [saved['git_mode'], 'blob', saved['blob']], 'staged plan mode or content changed after review')
+    verification = None
     if kind == 'code':
+        base = load('scope')['base']
         if not items:
-            require(git_paths('diff', '--name-only', '-z', load('scope')['base'], reviewed, *review_pathspec()),
+            require(git_paths('diff', '--name-only', '-z', base, reviewed, *review_pathspec()),
                     'empty implementation: no net code changes remain; confirm the plan before completing')
-        # Only a clean review of the exact verified commit in the same scope reuses checks.
-        if items or not file_for('verified').exists() or load('verified') != [scope, load('scope')['base'], reviewed]:
-            verify(cumulative() | changes, candidate)
+        saved_raw = load('verification') if (not items and file_for('verification').exists()) else None
+        saved_v = None if items else pm.saved_verification(saved_raw, scope, base, reviewed)
+        # Only a clean review of the exact verified commit with matching verification metadata reuses checks.
+        reused = (not items and saved_v is not None
+                  and file_for('verified').exists() and load('verified') == [scope, base, reviewed])
+        ran = None if reused else verify(cumulative() | changes, candidate)
         require_branch()
         require(head() == reviewed and git('write-tree') == candidate and not git_paths('diff', '--name-only', '-z')
                 and not git_paths('ls-files', '--others', '--exclude-standard', '-z'),
                 'verification changed the candidate; inspect the checkout before committing')
+        if items:
+            verification = pm.verification_record(ran, evidence)
+        else:
+            verification = saved_v if reused else pm.verification_record(ran, saved_v['reported'] if saved_v else None)
     token = f'{scope} @ {reviewed}'
     history = path.read_text() if path.exists() else ''
     require('\n## ' + token + '\n' not in history, 'already recorded this review')
@@ -1393,7 +1298,8 @@ def finish(kind, reviewed, report, evidence=None):
         result = 'again' if items else 'clean'
         if kind == 'code':
             check_code_replacement(report, allow_code_fixes=bool(items))
-            commit_review(path, entry.encode(), message, reviewed, code_scope=(scope, load('scope')['base'], result))
+            commit_review(path, entry.encode(), message, reviewed, code_scope=(scope, load('scope')['base'], result),
+                          verification=verification)
         else:
             commit_review(path, entry.encode(), message, reviewed, result)
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:

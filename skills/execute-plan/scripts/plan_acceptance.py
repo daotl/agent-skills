@@ -9,7 +9,7 @@ import subprocess
 
 
 PENDING = ('run', 'plan', 'startup', 'plan-round', 'plan-attempt', 'plan-start', 'recovery', 'replacement', 'plan-commit')
-DOWNSTREAM = ('partition', 'scope', 'completed', 'implemented', 'verified', 'clean', 'code-commit')
+DOWNSTREAM = ('partition-commit', 'partition', 'modules-state', 'scope', 'completed', 'implemented', 'verified', 'verification', 'clean', 'code-commit')
 
 
 def digest(data):

@@ -60,11 +60,12 @@ Each `[[verify]]` entry runs `run` (an argument list, executed from the reposito
 
 ## Protected paths
 
-A run stops if the implementation or a fix changes a protected path. Always protected: the plan directory (plans and review logs), `.execute-plan/`, `.compound-engineering/config.yaml`, `.githooks/` and the root `AGENTS.md`. `protected` adds more, using the same patterns as `[[verify]]` (`*` also crosses directories). The built-in list cannot be shortened; a plan that must change one of those paths has to be carried out by hand.
+A run stops if the implementation or a fix changes a protected path. Always protected: the plan directory (plans, module status files and review logs), `.execute-plan/`, `.compound-engineering/config.yaml`, `.githooks/` and the root `AGENTS.md`. `protected` adds more, using the same patterns as `[[verify]]` (`*` also crosses directories). The built-in list cannot be shortened; a plan that must change one of those paths has to be carried out by hand.
 
 ## Plans
 
-- A plan is `<plan_dir>/<name>-plan.md`. Its plan-review log is `<name>-plan-review.md` and its code-review journal is `<name>-code-review.md`, in the same directory.
+- A plan is `<plan_dir>/<name>-plan.md`. Its plan-review log is `<name>-plan-review.md`, its module partition and execution status file is `<name>-plan-modules.md`, and its code-review journal is `<name>-code-review.md`, all in the same directory.
+- The driver maintains `<name>-plan-modules.md` automatically in Git (never committing raw Archon JSON): it commits the initial module order, grouping rationales, acceptance checks, plan commit SHA and Archon run ID when sizing completes; updates each module to completed (with reviewed commit SHA, verification results and code-review log link) only in that module's closing zero-finding review commit; and records whole-plan acceptance separately when the integration review passes (or when a single-module plan's whole-plan review passes). Existing entries from prior runs are preserved.
 - Each log entry has a `Versions:` line with the `execute-plan` version and a `Review skills:` line; code-review entries for a module also have `Implementation skills:`. The skill lines are what the assistant reported for that step (`none reported` when it loaded none), so they are a record for later reconciliation, not something the driver verifies. A skill used for a fix is named in that entry's `Fix and verification:` text.
 - Numbered unit headings such as `### U1. ...` must each be assigned to exactly one module. Plans without them use distinct deliverable names, or one `whole-plan` module.
 - A plan may fix the grouping with a comment: `<!-- plan-modules: U1,U3 U2 -->` (modules separated by spaces, units by commas).
