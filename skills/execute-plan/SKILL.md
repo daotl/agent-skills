@@ -59,6 +59,22 @@ The run stops, and never records a pass, when: a review reports incomplete cover
 
 Report the stop to the human with the checkout path and branch that the command printed. Inspect that checkout with `git status`, including staged work and any uncommitted journal entry. Do not roll back a draft or start another approval. If a reviewer reports a transient transport failure, the review agent retries just that task twice, with 2s and 4s delays, not another findings round. This policy applies inside a functioning review agent; if Archon cannot launch that agent at all, fix the provider/environment and use `archon workflow resume <run-id>`. Never silently substitute a model.
 
+### Diagnose and resume a blocked stage
+
+When implementation (`modules.implement` / `modules.verified`), fixing (`modules.fix_code` / `final_review.fix_code`), sizing (`size_modules`), or an executor without structured JSON stops, the driver persists the raw receipt or process diagnostics (exit code, stdout/stderr, log file) to `execute-plan-stage-blocker.json` and an immutable per-attempt evidence file in `ARTIFACTS_DIR` instead of collapsing distinct failures into one vague error. Every blocker record classifies the stop into one actionable category: `missing_input` (输入缺失), `environment_unavailable` (环境不可用), `human_decision_required` (需人工决定 — with concrete `decision_questions`), `verification_failed` (验证失败), or `unknown_state` (状态不明，需检查 — including unstructured executors that return only an exit code and logs). Each record includes `stage`, `module`, `attempt`, `reason`, live `observed_git` state (branch, `HEAD`, `base`, commits ahead, dirty/staged/unstaged/untracked/protected paths), `unblock_condition`, `resume_from`, and `retry_policy` (bounded automatic retry is marked safe only for transient `environment_unavailable` failures on a clean base checkout; never on dirty trees, unverified commits, or non-transient failures).
+
+From the **root** of the stopped run's isolated worktree (with `ARTIFACTS_DIR` and `INPUTS_REV` set, using the pinned runtime `driver`), inspect the scene first and then prepare resume from the first unverified step without discarding existing work:
+
+```sh
+python3 "$driver" stage-status
+python3 "$driver" resume-stage [--from implement|verified|review|fix] [--note "<decision or operator note>"]
+archon workflow resume "$run_id"
+```
+
+- `stage-status` is read-only: it reports completed plan review/partition/modules, live `observed_git`, `worktree_digest`, `first_unverified_step`, and any active `stage-blocker` (including `decision_questions` and `evidence_file`).
+- Unstructured executors that exit with only a return code and log file can record diagnostics directly via `python3 "$driver" record-stage-failure <stage> --exit-code <N> [--log-file <path>] [--stdout-file <path>] [--stderr-file <path>]`, which lands in `unknown_state` (`状态不明，需检查`) without dropping exit codes/logs or guessing success.
+- After supplying missing inputs, fixing the environment, or answering `decision_questions` (pass the decision via `--note`), `resume-stage` binds the inspected scene without overwriting existing edits or commits: `--from implement` lets the same executor continue on the preserved worktree/commits; `--from verified` runs real driver verification (`[[verify]]` + `git diff --check`) on clean unverified commits at `HEAD` and advances to code review only if verification passes. Already-completed plan review and module partitioning are never re-run, and a module is never marked completed until verification and zero-finding code review both pass.
+
 ### Accept the current plan after a review stops
 
 These are three different actions: `approve` starts a new run from a committed revision; `supply-review` provides missing review evidence in an existing run; `accept-plan` records a human decision to proceed **without claiming the review passed**. Use the first two paths by default. Accepting a plan does not accept code, waive tests, or publish anything.

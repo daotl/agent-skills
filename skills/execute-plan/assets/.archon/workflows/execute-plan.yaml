@@ -147,31 +147,61 @@ nodes:
             receipt=$code_receipt.output
             sha=$code_sha.output
             printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" review-action "$sha"
-        - id: fix_method
+        - id: resume_fix
+          depends_on: [code_route]
+          when: "$code_route.output == 'fix'"
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" fix-sha
+        - id: start_fix
           depends_on: [code_action]
           when: "$code_action.output == 'fix'"
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" fix-sha
+        - id: fix_sha
+          depends_on: [start_fix, resume_fix]
+          trigger_rule: none_failed_min_one_success
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" fix-sha
+        - id: fix_context
+          depends_on: [fix_sha]
+          bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" fix-receipt
+        - id: fix_method
+          depends_on: [fix_context]
           bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" workflow-stage fix
         - id: fix_code
           depends_on: [fix_method]
-          when: "$code_action.output == 'fix'"
           prompt: |
-            Fix the findings of this review receipt: $code_receipt.output
+            Fix the findings of this review receipt: $fix_context.output
             How to do it: $fix_method.output
-            Rules of this step: If coverage is incomplete, blocked or there are zero findings, change NOTHING. Otherwise fix only the retained findings within the active scope in execute-plan-scope.json (module or final plan), add or update regression tests and run the relevant checks. Do not stage, commit or push; do not edit review logs, module status files, workflow, configuration or plan files. Return an accurate summary of the fixes and test evidence, or describe why you are blocked. Never mark partial work complete. If you loaded a skill or plugin for the fix, name it with its version in evidence.
+            Rules of this step: If coverage is incomplete, blocked or there are zero findings, change NOTHING. Otherwise fix only the retained findings within the active scope in execute-plan-scope.json (module or final plan), add or update regression tests and run the relevant checks. Do not stage, commit or push; do not edit review logs, module status files, workflow, configuration or plan files. Return an accurate summary of the fixes and test evidence, or describe why you are blocked. Never mark partial work complete. When complete is true, set blocker to null. When complete is false, populate blocker with the concrete category (missing_input, environment_unavailable, human_decision_required, verification_failed, or unknown_state), specific reason, concrete decision questions if human_decision_required, unblock_condition, and retryable. If you loaded a skill or plugin for the fix, name it with its version in evidence.
           output_format:
             type: object
-            required: [complete, evidence]
+            additionalProperties: false
+            required: [complete, evidence, blocker]
             properties:
               complete: {type: boolean}
               evidence: {type: string, minLength: 1}
-        - id: code_commit
+              blocker: &stage_blocker
+                type: [object, 'null']
+                additionalProperties: false
+                required: [category, reason, questions, unblock_condition, retryable]
+                properties:
+                  category:
+                    type: string
+                    enum: [missing_input, environment_unavailable, human_decision_required, verification_failed, unknown_state]
+                  reason: {type: string, minLength: 1}
+                  questions: {type: array, items: {type: string}}
+                  unblock_condition: {type: [string, 'null']}
+                  retryable: {type: [boolean, 'null']}
+        - id: fix_verified
           depends_on: [fix_code]
           bash: |
-            fixed=$fix_code.output.complete
-            test "$fixed" = true || exit 1
-            receipt=$code_receipt.output
-            evidence=$fix_code.output.evidence
-            sha=$code_sha.output
+            fix_out=$fix_code.output
+            sha=$fix_sha.output
+            printf '%s' "$fix_out" | python3 "$INPUTS_HOME/scripts/execute_plan.py" check-fix "$sha"
+        - id: code_commit
+          depends_on: [fix_verified]
+          bash: |
+            receipt=$fix_context.output
+            evidence=$fix_verified.output
+            sha=$fix_sha.output
             printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" finish code "$sha" "$evidence"
         - id: code_result
           depends_on: [code_route, code_action, code_commit]
@@ -205,15 +235,17 @@ nodes:
           prompt: |
             Implement one module of an approved plan. Read $module.output (plan, scope, base, grouping reason and acceptance check). Scope names a deliverable, a set of U-IDs, or the whole plan.
             How to do it: $implement_method.output
-            Rules of this step: Read the complete plan from the committed blob (`git cat-file blob "<base>:<plan>"` using the base and plan from the module), not the working copy, but implement ONLY this module, as one reviewable change set with its tests. Run the relevant tests. Commit the work with ordinary Git commits and leave a clean working tree. Do not modify the plan, module status file, workflow, configuration or review logs. Do not push, open a PR, deploy or start another run. Return status complete only when the whole module is implemented and verified. Set not_published to true only if nothing was pushed, published or deployed. Put the verification commands and results, or the blockers, in verification. Never report completion for blocked or partial work. In skills, list every skill or plugin you loaded to do this step, each as `<name> <version>` with the version read from its manifest or metadata (write `unknown` when it declares none); return an empty list when you used none.
+            Rules of this step: Read the complete plan from the committed blob (`git cat-file blob "<base>:<plan>"` using the base and plan from the module), not the working copy, but implement ONLY this module, as one reviewable change set with its tests. Run the relevant tests. Commit the work with ordinary Git commits and leave a clean working tree. Do not modify the plan, module status file, workflow, configuration or review logs. Do not push, open a PR, deploy or start another run. Return status complete only when the whole module is implemented and verified (with blocker set to null). Set not_published to true only if nothing was pushed, published or deployed. Put the verification commands and results, or the blockers, in verification. Never report completion for blocked or partial work. When returning status blocked or failed, populate blocker with category (missing_input, environment_unavailable, human_decision_required, verification_failed, or unknown_state), specific reason, concrete questions whenever human_decision_required applies, unblock_condition, and retryable (true only for transient environment issues with no partial changes). In skills, list every skill or plugin you loaded to do this step, each as `<name> <version>` with the version read from its manifest or metadata (write `unknown` when it declares none); return an empty list when you used none.
           output_format:
             type: object
-            required: [status, not_published, verification, skills]
+            additionalProperties: false
+            required: [status, not_published, verification, skills, blocker]
             properties:
               status: {type: string, enum: [complete, blocked, failed]}
               not_published: {type: boolean}
               verification: {type: string, minLength: 1}
               skills: {type: array, items: {type: string}}
+              blocker: *stage_blocker
         - id: verified
           depends_on: [implement]
           bash: |

@@ -78,6 +78,7 @@ Each `[[verify]]` entry runs `run` (an argument list, executed from the reposito
 - A zero-finding review of the same verified commit in the same scope does not run them again; the final whole-plan review checks the combined scope.
 - The driver always runs `git diff --check` on the reviewed range. With no `[[verify]]` entries that is the only check it runs itself; the implementing step is still told to run the relevant tests.
 - Commands come only from this committed file. The driver never runs a command copied from a review or a receipt.
+- When a stage stops (`modules.implement`, `modules.verified`, `modules.fix_code`, `size_modules`, or an unstructured executor returning only exit code and logs), the driver records `execute-plan-stage-blocker.json` and a per-attempt raw evidence file in `ARTIFACTS_DIR` with `category` (`missing_input`, `environment_unavailable`, `human_decision_required`, `verification_failed`, `unknown_state`), `stage`, `module`, `attempt`, `reason`, `decision_questions`, `observed_git`, `unblock_condition`, `resume_from`, and `retry_policy`. Use `stage-status` to inspect the scene and `resume-stage` to continue from the first unverified step without overwriting existing edits or re-running completed plan review/partitioning.
 
 ## Protected paths
 

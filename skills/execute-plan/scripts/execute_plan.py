@@ -19,6 +19,7 @@ from journal_commit import (
 )
 import plan_modules as pm
 import review_commits as rc
+import stage_diagnostics as sd
 import workflow_config as wc
 
 
@@ -756,6 +757,7 @@ def require_canonical_plan(rev):
 
 def sizing_base():
     require(committed_plan_result() in ('clean', 'accepted_by_human'), 'plan review has not concluded')
+    sd.check_blocking_before_stage(sys.modules[__name__], {'scope': 'partition'}, stage_prefix='size_modules')
     return head()
 
 
@@ -765,6 +767,19 @@ def partition_base(partition):
 
 def prepare(proposal, rev):
     require_branch()
+    parsed, raw_text, parse_error = sd.parse_raw_receipt(proposal)
+    if parse_error is not None:
+        rec = sd.record_stage_blocker(
+            sys.modules[__name__],
+            stage='size_modules',
+            module='partition',
+            category='unknown_state',
+            reason=f'size_modules returned unstructured output: {parse_error}',
+            raw_output=raw_text,
+            base=rev,
+        )
+        raise ValueError(sd.format_blocker_error(rec, file_for('stage-blocker'), prefix='partition blocked'))
+    proposal = parsed
     if not file_for('partition-commit').exists():
         require(rev == head() and not dirty(), 'reviewed checkout changed during sizing')
         if has_acceptance():
@@ -776,6 +791,7 @@ def prepare(proposal, rev):
     store('modules-state', state)
     if not file_for('completed').exists():
         store('completed', {})
+    sd.clear_active_blocker(sys.modules[__name__], resolution='partitioned')
     return groups
 
 
@@ -796,7 +812,10 @@ def select():
         if saved == ctx:
             if file_for('code-commit').exists():
                 resume_code_commit()
-            require(not dirty(), 'dirty module start')
+            has_resume = (sd.matching_stage_resume(sys.modules[__name__], saved, 'implement') is not None
+                          or sd.matching_stage_resume(sys.modules[__name__], saved, 'fix_code') is not None)
+            if not has_resume:
+                require(not dirty(), 'dirty module start')
             git('merge-base', '--is-ancestor', base, 'HEAD')
             return saved
         require(not dirty(), 'dirty module start')
@@ -806,6 +825,8 @@ def select():
     require(head() == base, 'cannot initialize module beyond its reviewed base')
     if previous is not None:
         retire_module_commit()
+    file_for('stage-resume').unlink(missing_ok=True)
+    file_for('fix-receipt').unlink(missing_ok=True)
     store('scope', ctx)
     return ctx
 
@@ -824,8 +845,17 @@ def advance(scope):
                 'missing zero-finding review receipt for this module and base')
         completed[scope] = receipt
         store('completed', completed)
+        file_for('stage-resume').unlink(missing_ok=True)
+        file_for('fix-receipt').unlink(missing_ok=True)
     # A replay returns that module's original result even if later modules advanced.
     return 'done' if scope == ','.join(modules[-1]['refs']) else 'again'
+
+
+def _has_pending_code_commit():
+    if not file_for('code-commit').exists():
+        return False
+    intent = load('code-commit')
+    return 'prepare' in intent or head() == intent.get('parent')
 
 
 def final_scope():
@@ -835,10 +865,17 @@ def final_scope():
     scopes = [','.join(group['refs']) for group in partition['modules']]
     require(list(completed) == scopes, 'modules not complete at their clean review commits')
     ctx = {'scope': 'final-plan', 'base': partition_base(partition), 'plan': load('plan'), 'review_plan': load('plan')}
+    fix_cp = (sd.matching_stage_resume(sys.modules[__name__], ctx, 'fix_code')
+              if len(scopes) > 1 and file_for('scope').exists() and load('scope') == ctx else None)
+    if fix_cp is not None and not _has_pending_code_commit():
+        _matching_fix_receipt()
+        git('merge-base', '--is-ancestor', completed[scopes[-1]], 'HEAD')
+        return 'required'
     if len(scopes) > 1 and file_for('scope').exists() and load('scope') == ctx and file_for('code-commit').exists():
         resume_code_commit()
         committed_code_result()
         require(not dirty(), 'modules not complete at their clean review commits')
+        sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
         git('merge-base', '--is-ancestor', completed[scopes[-1]], 'HEAD')
         return 'required'
     if (len(scopes) > 1 and file_for('continuation').exists()
@@ -848,11 +885,13 @@ def final_scope():
         require(not dirty() and head() == cont['head']
                 and file_for('verified').exists() and load('verified') == ['final-plan', ctx['base'], head()],
                 'final continuation checkout does not match verified HEAD')
+        sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
         git('merge-base', '--is-ancestor', completed[scopes[-1]], 'HEAD')
         return 'required'
     require(not dirty() and head() == completed[scopes[-1]], 'modules not complete at their clean review commits')
     if len(partition['modules']) == 1:
         return 'skip'
+    sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
     retire_module_commit()
     store('scope', ctx)
     return 'required'
@@ -933,7 +972,10 @@ def _begin(kind):
         if previous['sha'] != reviewed:
             store('plan-round', {'sha': reviewed, 'number': previous['number'] + 1})
     elif not pending_review(kind):
+        file_for('fix-receipt').unlink(missing_ok=True)
         review_patch(load('scope')['base'], reviewed, write=True)
+    else:
+        file_for('fix-receipt').unlink(missing_ok=True)
     return reviewed
 
 
@@ -954,7 +996,20 @@ def verify(paths, candidate='HEAD'):
     # Fail a module if a real check fails. Commands come only from the committed configuration,
     # never from a review. Stdout is the Archon node result (clean/again); test chatter belongs on stderr.
     def check(*args):
-        subprocess.run(args, check=True, stdout=sys.stderr)
+        try:
+            result = subprocess.run(
+                args, check=True, capture_output=True, text=True, encoding='utf-8', errors='replace',
+            )
+        except subprocess.CalledProcessError as exc:
+            if isinstance(exc.stdout, str) and exc.stdout:
+                sys.stderr.write(exc.stdout)
+            if isinstance(exc.stderr, str) and exc.stderr:
+                sys.stderr.write(exc.stderr)
+            raise
+        if isinstance(result.stdout, str) and result.stdout:
+            sys.stderr.write(result.stdout)
+        if isinstance(result.stderr, str) and result.stderr:
+            sys.stderr.write(result.stderr)
 
     ran = ['git diff --check']
     check('git', 'diff', '--check', load('scope')['base'], candidate, *review_pathspec())
@@ -971,26 +1026,12 @@ def cumulative():
     return git_paths('diff', '--no-renames', '--name-only', '-z', load('scope')['base'], 'HEAD')
 
 
-def implemented(receipt):
-    require_branch()
-    rev = head()
-    if pending_review('code'):
-        recovered_report()
-    require(receipt.get('status') == 'complete' and receipt.get('not_published') is True and receipt.get('verification'), 'implementation blocked, published or missing verification')
-    require(not dirty(), 'the implementer must commit its work and return a clean tree')
-    git('merge-base', '--is-ancestor', load('scope')['base'], 'HEAD')
-    paths = cumulative()
-    require(paths and not any(map(protected, paths)), 'empty implementation or modified workflow/plan artifacts')
-    ran = verify(paths)
-    require_branch()
-    require(head() == rev and not dirty(), 'verification changed the implementation')
-    require_canonical_plan(rev)
-    scope, base = load('scope')['scope'], load('scope')['base']
-    store('implemented', [scope, used(receipt)])
-    store('verification', {'scope': scope, 'base': base, 'sha': rev,
-                           **pm.verification_record(ran, receipt['verification'])})
-    store('verified', [scope, base, rev])
-    return 'verified'
+def implemented(receipt, *, process=None):
+    return sd.run_implemented(sys.modules[__name__], receipt, process=process)
+
+
+def check_fix(reviewed, raw_fix, *, process=None):
+    return sd.run_check_fix(sys.modules[__name__], reviewed, raw_fix, process=process)
 
 
 def resume_code_commit():
@@ -1001,12 +1042,43 @@ def committed_code_result():
     return rc.committed_code_result(sys.modules[__name__])
 
 
+def _matching_fix_receipt():
+    require_branch()
+    ctx = load('scope')
+    require(file_for('fix-receipt').exists(), 'missing persisted fix receipt')
+    saved = load('fix-receipt')
+    require(isinstance(saved, dict)
+            and saved.get('scope') == ctx['scope']
+            and saved.get('base') == ctx['base']
+            and saved.get('sha') == head()
+            and isinstance(saved.get('report'), dict),
+            'persisted fix receipt does not match active scope, base, and HEAD')
+    check_code_replacement(saved['report'], allow_code_fixes=True)
+    return saved
+
+
+def fix_sha():
+    return _matching_fix_receipt()['sha']
+
+
+def fix_receipt():
+    return _matching_fix_receipt()['report']
+
+
 def code_route():
     require_branch()
+    if file_for('scope').exists():
+        ctx = load('scope')
+        fix_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'fix_code')
+        if fix_cp is not None and not _has_pending_code_commit():
+            _matching_fix_receipt()
+            return 'fix'
     if file_for('code-commit').exists():
         resume_code_commit()
         if committed_code_result() == 'clean':
             return 'clean'
+    if file_for('scope').exists():
+        sd.check_blocking_before_stage(sys.modules[__name__], load('scope'), stage_prefix='fix_code')
     return 'review'
 
 
@@ -1015,25 +1087,34 @@ def retire_module_commit():
     if file_for('code-commit').exists():
         require(committed_code_result() == 'clean', 'completed module lacks a clean code commit')
         file_for('code-commit').unlink()
+    file_for('fix-receipt').unlink(missing_ok=True)
 
 
 def implementation_route():
     require_branch()
     require_canonical_plan(load('partition')['reviewed_sha'])
-    if file_for('code-commit').exists():
+    ctx = load('scope')
+    resume_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'implement')
+    fix_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'fix_code')
+    if file_for('code-commit').exists() and (fix_cp is None or _has_pending_code_commit()):
         resume_code_commit()
         committed_code_result()  # Repair missing receipts before considering reimplementation.
-    require(not dirty(), 'dirty module checkout; inspect before continuing')
-    ctx = load('scope')
-    if file_for('verified').exists():
+    if resume_cp is None and fix_cp is None:
+        require(not dirty(), 'dirty module checkout; inspect before continuing')
+    if file_for('verified').exists() and (not dirty() or fix_cp is not None):
         verified = load('verified')
         if verified[0] == ctx['scope']:
             require(verified == [ctx['scope'], ctx['base'], head()], 'verified module base or HEAD changed')
             if pending_review('code'):
-                recovered_report()
+                recovered_report(allow_code_fixes=(fix_cp is not None))
+            if fix_cp is None:
+                sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
             return 'review'
     require(not pending_review('code'), 'no matching verified module for blocked code review')
+    if resume_cp is not None:
+        return 'implement'
     require(head() == ctx['base'], 'unverified commits already present; inspect the module before continuing')
+    sd.check_blocking_before_implement(sys.modules[__name__], ctx)
     return 'implement'
 
 
@@ -1059,6 +1140,16 @@ def workflow_stage(name):
                 'redo reviews. Return the supplied report from execute-plan-replacement.json in ARTIFACTS_DIR; '
                 'return its report field exactly. If a new blocker arises, report it instead; the gate will stop.')
     method = stage(name)
+    if name == 'implement' and file_for('scope').exists():
+        resume_cp = sd.matching_stage_resume(sys.modules[__name__], load('scope'), 'implement')
+        if resume_cp is not None:
+            return method + sd.resume_prompt_note(resume_cp)
+    if name == 'fix' and file_for('scope').exists():
+        ctx = load('scope')
+        fix_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'fix_code')
+        if fix_cp is not None:
+            return method + sd.resume_prompt_note(fix_cp)
+        sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
     if name not in ('plan_review', 'code_review'):
         return method
     return (method + '\nFor a transient transport failure or a missing agent response, retry only that task, '
@@ -1227,6 +1318,39 @@ def review_receipt(kind, reviewed, report):
     if kind == 'code':
         require_canonical_plan(reviewed)
     recovered = recovered_report() if pending_review(kind) else None
+    parsed_report, raw_text, parse_error = sd.parse_raw_receipt(report)
+    if parse_error is not None:
+        stage_name = 'review_plan.plan_receipt' if kind == 'plan' else (
+            'final_review.code_receipt' if load('scope')['scope'] == 'final-plan' else 'modules.review_code.code_receipt'
+        )
+        sd.record_stage_blocker(
+            sys.modules[__name__],
+            stage=stage_name,
+            module='plan' if kind == 'plan' else load('scope')['scope'],
+            category='unknown_state',
+            reason=f'{kind} reviewer returned no usable structured receipt: {parse_error}',
+            raw_output=raw_text,
+            base=reviewed if kind == 'plan' else load('scope')['base'],
+        )
+        record = {'kind': kind, 'sha': reviewed, 'scope': load('scope') if kind == 'code' else 'plan',
+                  'report': None, 'reason': f'unstructured {kind} review output: {parse_error}',
+                  'generation': os.urandom(16).hex()}
+        if kind == 'plan':
+            from plan_acceptance import receipt_snapshot
+            record['snapshot'] = receipt_snapshot(sys.modules[__name__])
+            if recovered:
+                previous = load('recovery')
+                history = previous.pop('history', [])
+                replacement = load('replacement')
+                replacement.setdefault('snapshot', record['snapshot'])
+                history.append({'recovery': previous, 'replacement': replacement})
+                record['history'] = history
+        store('recovery', record)
+        file_for('replacement').unlink(missing_ok=True)
+        raise ValueError(f'unstructured {kind} review output ({parse_error}); recovery: {file_for("recovery")}; '
+                         f'inspect the receipt, then use recovery-context and supply-review in the stopped worktree '
+                         f'(diagnostics: {file_for("stage-blocker")})')
+    report = parsed_report
     unchanged = False
     if kind == 'plan' and file_for('run').exists() and report.get('findings') and not dirty():
         require_canonical_plan(reviewed)
@@ -1270,6 +1394,12 @@ def review_receipt(kind, reviewed, report):
         if recovered and (generation := load('recovery').get('generation')):
             receipt['recovery_generation'] = generation
         store('plan-start', receipt)
+    expected = (
+        ('review_plan.plan_receipt', 'review_plan.plan_review')
+        if kind == 'plan'
+        else ('modules.review_code.code_receipt', 'final_review.code_receipt')
+    )
+    sd.clear_active_blocker(sys.modules[__name__], resolution='review_receipt_valid', expected_stages=expected)
     return recovered or report
 
 
@@ -1306,7 +1436,12 @@ def review_action(reviewed, report):
     require(head() == reviewed and not dirty(), 'code review must be read-only; inspect the checkout')
     check_code_replacement(report)
     findings, _ = validate_report(report)
-    return 'fix' if findings else finish('code', reviewed, report)
+    if findings:
+        ctx = load('scope')
+        store('fix-receipt', {'scope': ctx['scope'], 'base': ctx['base'], 'sha': reviewed, 'report': report})
+        return 'fix'
+    file_for('fix-receipt').unlink(missing_ok=True)
+    return finish('code', reviewed, report)
 
 
 def git_failure(exc):
@@ -1437,6 +1572,7 @@ def _apply_plan_acceptance(reviewed):
              'This is an explicit risk acceptance, not a clean review. Decision and run evidence:\n\n'
              + '    ' + json.dumps(decision, sort_keys=True, ensure_ascii=False) + '\n')
     commit_review(path, entry.encode(), ACCEPT_SUBJECT, ctx['head'], ACCEPTED, accepted=decision)
+    sd.clear_active_blocker(sys.modules[__name__], resolution='accepted_by_human', expected_stages=('review_plan.',))
     return committed_plan_result()
 
 
@@ -1493,10 +1629,20 @@ def finish(kind, reviewed, report, evidence=None):
         check_code_replacement(report, allow_code_fixes=bool(items))
     if items:
         require(working_changes() == changes, 'working-tree changes disagree with staged paths; no fix recorded')
+    stage_on_live_index = kind == 'plan' or not items
     try:
-        if items:
-            git('--literal-pathspecs', 'add', '-A', '--', *sorted(changes))
-        candidate = git('write-tree')
+        if items and not stage_on_live_index:
+            # Stage code fixes in a temporary index for verify() so a verification failure leaves
+            # the live Git index unpolluted for fix_code resume.
+            with tempfile.TemporaryDirectory() as tmp:
+                env = {**os.environ, 'GIT_INDEX_FILE': str(Path(tmp) / 'index')}
+                subprocess.run(['git', 'read-tree', 'HEAD'], env=env, check=True)
+                subprocess.run(['git', '--literal-pathspecs', 'add', '-A', '--', *sorted(changes)], env=env, check=True)
+                candidate = subprocess.check_output(['git', 'write-tree'], env=env, text=True).strip()
+        else:
+            if items:
+                git('--literal-pathspecs', 'add', '-A', '--', *sorted(changes))
+            candidate = git('write-tree')
     except subprocess.CalledProcessError as exc:
         raise git_failure(exc) from exc
     if kind == 'plan':
@@ -1513,11 +1659,38 @@ def finish(kind, reviewed, report, evidence=None):
         # Only a clean review of the exact verified commit with matching verification metadata reuses checks.
         reused = (not items and saved_v is not None
                   and file_for('verified').exists() and load('verified') == [scope, base, reviewed])
-        ran = None if reused else verify(cumulative() | changes, candidate)
+        before_digest = sd.worktree_digest(sys.modules[__name__]) if items else None
+        try:
+            ran = None if reused else verify(cumulative() | changes, candidate)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            if items:
+                verify_stage = 'final_review.fix_code' if scope == 'final-plan' else 'modules.fix_code'
+            else:
+                verify_stage = 'final_review.code_action' if scope == 'final-plan' else 'modules.review_code.code_action'
+            sd.record_verify_exception(
+                sys.modules[__name__],
+                exc,
+                stage=verify_stage,
+                module=scope,
+                base=base,
+            )
+            raise
         require_branch()
-        require(head() == reviewed and git('write-tree') == candidate and not git_paths('diff', '--name-only', '-z')
-                and not git_paths('ls-files', '--others', '--exclude-standard', '-z'),
-                'verification changed the candidate; inspect the checkout before committing')
+        if items:
+            require(head() == reviewed and sd.worktree_digest(sys.modules[__name__]) == before_digest,
+                    'verification changed the candidate; inspect the checkout before committing')
+            try:
+                git('--literal-pathspecs', 'add', '-A', '--', *sorted(changes))
+                live_tree = git('write-tree')
+            except subprocess.CalledProcessError as exc:
+                raise git_failure(exc) from exc
+            require(live_tree == candidate and not git_paths('diff', '--name-only', '-z')
+                    and not git_paths('ls-files', '--others', '--exclude-standard', '-z'),
+                    'verification changed the candidate; inspect the checkout before committing')
+        else:
+            require(head() == reviewed and git('write-tree') == candidate and not git_paths('diff', '--name-only', '-z')
+                    and not git_paths('ls-files', '--others', '--exclude-standard', '-z'),
+                    'verification changed the candidate; inspect the checkout before committing')
         if items:
             verification = pm.verification_record(ran, evidence)
         else:
@@ -1541,8 +1714,12 @@ def finish(kind, reviewed, report, evidence=None):
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         raise git_failure(exc) from exc
     if kind == 'code':
+        sd.clear_active_blocker(sys.modules[__name__], resolution='code_committed')
+        file_for('stage-resume').unlink(missing_ok=True)
+        file_for('fix-receipt').unlink(missing_ok=True)
         return committed_code_result()
     if kind == 'plan':
+        sd.clear_active_blocker(sys.modules[__name__], resolution='plan_committed')
         file_for('plan-start').unlink(missing_ok=True)
     if '_recovery_token' in report:
         file_for('recovery').unlink()
@@ -1554,14 +1731,20 @@ if __name__ == '__main__':
     from acceptance_cli import dispatch
 
     def input_report(kind):
-        return None if kind == 'plan' and has_acceptance() else json.load(sys.stdin)
+        return None if kind == 'plan' and has_acceptance() else sys.stdin.read()
 
     commands = {'sizing-base': sizing_base, 'code-route': code_route, 'committed-code-result': committed_code_result,
                 'committed-plan-result': committed_plan_result, 'plan-loop-result': plan_loop_result, 'plan-route': plan_route, 'implementation-route': implementation_route, 'recovery-context': recovery_context, 'supply-review': lambda token: supply_review(token, json.load(sys.stdin)),
-                'review-receipt': lambda kind, sha: review_receipt(kind, sha, input_report(kind)), 'approve': approve, 'init': init, 'run-mode': run_mode, 'advance-continued': advance_continued, 'modules-route': modules_route, 'prepare': lambda rev: prepare(json.load(sys.stdin), rev), 'select': select,
+                'review-receipt': lambda kind, sha: review_receipt(kind, sha, input_report(kind)), 'approve': approve, 'init': init, 'run-mode': run_mode, 'advance-continued': advance_continued, 'modules-route': modules_route, 'prepare': lambda rev: prepare(sys.stdin.read(), rev), 'select': select,
                 'advance': advance, 'final-scope': final_scope, 'begin': begin, 'stage': stage, 'workflow-stage': workflow_stage, 'templates': templates, 'review-limits': review_limits,
-                'review-action': lambda sha: review_action(sha, json.load(sys.stdin)), 'implemented': lambda: implemented(json.load(sys.stdin)),
-                'finish': lambda kind, sha, evidence=None: finish(kind, sha, input_report(kind), evidence)}
+                'review-action': lambda sha: review_action(sha, json.load(sys.stdin)), 'implemented': lambda: implemented(sys.stdin.read()),
+                'fix-sha': fix_sha,
+                'fix-receipt': fix_receipt,
+                'check-fix': lambda sha: check_fix(sha, sys.stdin.read()),
+                'stage-status': lambda: sd.stage_status(sys.modules[__name__]),
+                'resume-stage': lambda *argv: sd.resume_stage_cli(sys.modules[__name__], list(argv)),
+                'record-stage-failure': lambda *argv: sd.record_stage_failure_cli(sys.modules[__name__], list(argv)),
+                'finish': lambda kind, sha, evidence=None: finish(kind, sha, None if kind == 'plan' and has_acceptance() else json.load(sys.stdin), evidence)}
     try:
         command = sys.argv[1]
         if command in ('acceptance-context', 'accept-plan'):

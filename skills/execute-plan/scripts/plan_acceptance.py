@@ -182,9 +182,14 @@ def context(d, failure=None):
                 completed_snapshot(d, plan, start)
             report, snapshot = recovery.get('report'), recovery.get('snapshot')
             if report is None:
-                d.require(start == {'sha': head, 'report': None} and
-                          recovery == {**start, 'kind': 'plan', 'scope': 'plan', 'reason': d.INTERRUPTED_PLAN},
-                          'not an interrupted plan review checkpoint')
+                if (isinstance(recovery.get('reason'), str)
+                        and recovery['reason'].startswith('unstructured plan review output:')
+                        and isinstance(snapshot, dict) and 'decision_lines' in snapshot):
+                    origin = 'no review receipt (unstructured plan review output)'
+                else:
+                    d.require(start == {'sha': head, 'report': None} and
+                              recovery == {**start, 'kind': 'plan', 'scope': 'plan', 'reason': d.INTERRUPTED_PLAN},
+                              'not an interrupted plan review checkpoint')
             else:
                 semantic_report(d, report)
                 reason = recovery.get('reason')
