@@ -43,6 +43,8 @@ run = ["cargo", "test", "--locked"]
 
 A stage text says only HOW the assistant should do a step: which skill or method, with which arguments. The workflow always adds the rules of the step (what may be edited, that reviews are read-only, that the implementer commits and the fixer does not, the review scope, the receipt fields), so a stage text cannot switch them off.
 
+For the `implement` stage, `execute-plan` always supplies the same unified module context in `$module.output` and `$ARTIFACTS_DIR/execute-plan-scope.json` regardless of stage configuration: approved plan path and SHAs (`plan`, `approved_sha`, `reviewed_sha`), current module and its units/deliverables (`scope`, `refs`, `module_index`, `module_count`, `is_whole_plan`, `other_modules`, `reason`), base commit (`base`), acceptance check (`acceptance`), and allowed modification scope (`allowed_scope`, including `protected_paths` and `excluded_modules`). Built-in templates may also declare an adapter that converts that unified context into executor-specific input (overriding `[stages].implement` in `.execute-plan/config.toml` disables the template's `implement` adapter).
+
 | Stage | Default |
 |---|---|
 | `plan_review` | Check the plan yourself for gaps, contradictions, unverifiable steps, missing tests or acceptance checks, and conflicts with the current code. |
@@ -64,9 +66,9 @@ Approval materializes these limits from the approved Git revision into the run's
 
 ## Templates
 
-- `compound-engineering`: plan review with `ce-doc-review`, implementation with `ce-work` followed by `ce-simplify-code` on the module's changes before review, code review with `ce-code-review`, using the assistant's normally installed Compound Engineering skills. Nothing is installed, pinned or copied. If a skill is unavailable the step must report a blocker and the run stops.
+- `compound-engineering`: plan review with `ce-doc-review`, implementation with `ce-work` followed by `ce-simplify-code` on the module's changes before review, code review with `ce-code-review`, using the assistant's normally installed Compound Engineering skills. For `implement`, its `ce-work` adapter converts the unified module context into a plan document input that `ce-work` natively recognizes: the canonical plan path for a single-module plan, or a materialized module-scoped plan file (`$ARTIFACTS_DIR/execute-plan-module-plan.md`) containing shared plan context, only the active module's units/deliverable, and explicit `Scope Boundaries` for other modules and protected paths — without asking `ce-work` to bypass its own checks. Nothing is installed, pinned or copied. If a skill is unavailable the step must report a blocker and the run stops.
 
-`python3 <skill directory>/scripts/execute_plan.py templates` lists the templates; `... stage <name>` prints the instruction in effect for one stage in the current repository; `... review-limits` validates and prints the effective review-loop limits.
+`python3 <skill directory>/scripts/execute_plan.py templates` lists the templates; `... stage <name>` prints the instruction in effect for one stage in the current repository; `... review-limits` validates and prints the effective review-loop limits; inside an active run worktree, `... module-context` prints the active unified module context and `... implement-input [adapter]` returns the adapted implementation input.
 
 ## Verification
 

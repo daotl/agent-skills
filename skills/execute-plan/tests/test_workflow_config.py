@@ -257,6 +257,31 @@ class WorkflowConfigUnitTest(unittest.TestCase):
             self.assertFalse(wc.is_protected_path('src/app.py', empty_prefix))
             self.assertTrue(wc.is_protected_path('.GitHooks/pre-commit', empty_prefix))
 
+    def test_protected_path_specs_matches_is_protected_path_enforcement(self):
+        globs = ('CLAUDE.md', 'deploy/*', 'secrets/**')
+        specs = wc.protected_path_specs('docs/plans/', globs)
+        self.assertEqual(specs, [
+            'docs/plans/',
+            '.execute-plan/',
+            '.githooks/',
+            'AGENTS.md',
+            '.compound-engineering/config.yaml',
+            'CLAUDE.md',
+            'deploy/*',
+            'secrets/**',
+        ])
+        for spec in specs:
+            sample = spec.replace('**', 'a/b.txt').replace('*', 'item.yaml')
+            if sample.endswith('/'):
+                sample = sample + 'child.txt'
+            with self.subTest(spec=spec, sample=sample):
+                self.assertTrue(wc.is_protected_path(sample, 'docs/plans/', globs))
+
+        # Omitting ce_config removes it from both advertised specs and enforcement.
+        specs_no_ce = wc.protected_path_specs('', (), ce_config='')
+        self.assertEqual(specs_no_ce, ['.execute-plan/', '.githooks/', 'AGENTS.md'])
+        self.assertFalse(wc.is_protected_path('.compound-engineering/config.yaml', '', (), ce_config=''))
+
 
 class WorkflowOverrideIntegrationTest(unittest.TestCase):
     def setUp(self):

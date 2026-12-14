@@ -57,6 +57,19 @@ def agent(node):
     target = Path('integrated.md' if final else scope + '.md')
     expected = 'joined' if final else 'fixed'
     if node == 'implement':
+        for key in ('plan', 'approved_sha', 'reviewed_sha', 'scope', 'refs', 'base', 'reason', 'acceptance',
+                    'module_index', 'module_count', 'is_whole_plan', 'other_modules', 'allowed_scope'):
+            assert key in ctx, (key, ctx)
+        assert ctx['allowed_scope']['protected_paths'], ctx
+        module_plan = Path($ARTIFACTS_DIR) / 'execute-plan-module-plan.md'
+        if ctx['is_whole_plan']:
+            assert not module_plan.exists(), f'single-module plan should not materialize {module_plan}'
+        else:
+            assert module_plan.is_file(), f'missing materialized module plan {module_plan}'
+            mp_text = module_plan.read_text()
+            assert f'- **Active module**: `{scope}`' in mp_text, mp_text
+            for other in ctx['other_modules']:
+                assert f'`{other["scope"]}`' in mp_text, (other, mp_text)
         calls = Path($ARTIFACTS_DIR) / 'fixture-implement-calls'
         with calls.open('a') as log:
             print(scope, file=log)

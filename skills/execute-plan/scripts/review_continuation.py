@@ -18,6 +18,7 @@ from acceptance_cli import (
     resolve_failed_run,
     validate_run_uuid,
 )
+import implement_context as ic
 from journal_commit import verify_committed_intent
 import linked_run as lr
 from plan_acceptance import run_identity, validate_git
@@ -227,15 +228,19 @@ def inspect_run(d, run_id, add_rounds):
         require(idx < len(groups), 'no unfinished module to continue')
         previous = scopes[idx - 1] if idx else None
         expected_base = resolved[previous] if idx else d.partition_base(partition)
-        group = groups[idx]
-        expected_scope = {
-            'scope': scopes[idx],
-            'reason': group['reason'],
-            'acceptance': group['acceptance'],
-            'base': expected_base,
-            'plan': str(plan),
-            'review_plan': str(plan) if len(groups) == 1 else None,
-        }
+        expected_scope = ic.build_module_context(
+            d,
+            partition,
+            idx,
+            expected_base,
+            completed=completed,
+            skipped=skipped,
+            approved_sha=rev,
+            plan_str=str(plan),
+        )
+        legacy_scope = ic.legacy_module_scope(partition, idx, expected_base, plan_str=str(plan))
+        require(scope_ctx in (expected_scope, legacy_scope),
+                'parent scope artifact disagrees with expected review scope')
         remaining_modules = scopes[idx + 1:]
     else:
         require(len(groups) > 1 and resolved_keys == scopes,
@@ -247,9 +252,8 @@ def inspect_run(d, run_id, add_rounds):
             'review_plan': str(plan),
         }
         d.git('merge-base', '--is-ancestor', resolved[scopes[-1]], head)
+        require(scope_ctx == expected_scope, 'parent scope artifact disagrees with expected review scope')
         remaining_modules = []
-
-    require(scope_ctx == expected_scope, 'parent scope artifact disagrees with expected review scope')
     scope_name = scope_ctx['scope']
     base_sha = scope_ctx['base']
 

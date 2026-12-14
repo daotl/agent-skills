@@ -13,6 +13,7 @@ from fixture_env import isolate_fixture_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d
+import implement_context as ic
 import review_continuation as rc_cont
 import workflow_config as wc
 
@@ -543,6 +544,62 @@ class ReviewContinuationTest(unittest.TestCase):
             self.assertEqual(d.review_action(sha, rep), 'clean')
             self.assertEqual(d.advance_continued(), 'again')
             self.assertFalse(d.modules_journal().exists())
+
+    def test_legacy_six_key_scope_artifact_continuation_and_next_module_upgrade(self):
+        head = self._setup_module_exhausted(rounds=5)
+        partition = json.loads((self.parent_artifacts / 'execute-plan-partition.json').read_text(encoding='utf-8'))
+        expected_base = d.partition_base(partition)
+        legacy_scope = ic.legacy_module_scope(partition, 0, expected_base, plan_str=str(self.plan))
+        self.assertEqual(set(legacy_scope), {'scope', 'reason', 'acceptance', 'base', 'plan', 'review_plan'})
+
+        scope_path = self.parent_artifacts / 'execute-plan-scope.json'
+        scope_path.write_text(json.dumps(legacy_scope), encoding='utf-8')
+        run_doc = self._archon_run(ROOT_RUN, first_node='modules.review_code', prior_limit=5,
+                                   artifacts=self.parent_artifacts, home=self.parent_home)
+
+        # Tampered 6-key legacy scope is still rejected.
+        bad_legacy = {**legacy_scope, 'reason': 'tampered reason'}
+        scope_path.write_text(json.dumps(bad_legacy), encoding='utf-8')
+        try:
+            with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: run_doc})):
+                with self.assertRaisesRegex(ValueError, 'disagrees with expected review scope'):
+                    rc_cont.dispatch(d, 'continue-review-context', '--run', ROOT_RUN, '--add-rounds', '5')
+        finally:
+            scope_path.write_text(json.dumps(legacy_scope), encoding='utf-8')
+
+        with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: run_doc})), \
+                patch.object(subprocess, 'run', side_effect=self._ok_subprocess()):
+            ctx = rc_cont.dispatch(d, 'continue-review-context', '--run', ROOT_RUN, '--add-rounds', '5')
+            self.assertEqual((ctx['target_kind'], ctx['scope'], ctx['head']), ('module', 'U1', head))
+            self.assertEqual((ctx['completed_modules'], ctx['remaining_modules']), ([], ['U2']))
+            rc_cont.dispatch(d, 'continue-review', '--run', ROOT_RUN, '--add-rounds', '5',
+                             '--context', ctx['token'], '--reason', 'continue legacy 6-key scope run')
+
+        cont_id = self._claimed_cont_id(ROOT_RUN)
+        child_runtime = self.gitdir / rc_cont.CONT_DIR_NAME / cont_id / 'runtime'
+        child_artifacts = self.archon_root / 'artifacts' / 'runs' / CHILD_RUN
+        child_artifacts.mkdir(parents=True)
+        child_env = dict(os.environ, ARTIFACTS_DIR=str(child_artifacts),
+                         INPUTS_REV=self.approved_rev, INPUTS_PLAN=str(self.plan),
+                         INPUTS_HOME=str(child_runtime), INPUTS_CONTINUATION=cont_id)
+
+        with patch.object(d, 'HOME', child_runtime), patch.dict(os.environ, child_env):
+            d.init()
+            self.assertEqual(d.run_mode(), 'continue_module')
+            sha = d.begin('code')
+            self.assertEqual(sha, head)
+            rep = d.review_receipt('code', sha, self._report())
+            self.assertEqual(d.review_action(sha, rep), 'clean')
+            self.assertEqual(d.advance_continued(), 'again')
+            self.assertEqual(d.modules_route(), 'run')
+
+            next_ctx = d.select()
+            self.assertEqual(next_ctx['scope'], 'U2')
+            self.assertEqual(next_ctx['approved_sha'], self.approved_rev)
+            self.assertEqual((next_ctx['module_index'], next_ctx['module_count']), (2, 2))
+            self.assertEqual(next_ctx['other_modules'][0]['scope'], 'U1')
+            self.assertEqual(next_ctx['other_modules'][0]['status'], 'completed')
+            self.assertEqual(d.module_context(), next_ctx)
 
     def test_pre_launch_dispatch_failure_rolls_back_claim(self):
         self._setup_module_exhausted(rounds=5)

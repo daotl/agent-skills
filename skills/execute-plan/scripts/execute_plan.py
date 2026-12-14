@@ -17,7 +17,9 @@ from journal_commit import (
     raise_if_hook_pending,
     require_safe_file,
 )
+import implement_context as ic
 import linked_run as lr
+import plan_markdown as pmd
 import plan_modules as pm
 import review_commits as rc
 import stage_diagnostics as sd
@@ -267,15 +269,39 @@ def templates():
     return sorted(p.stem for p in TEMPLATES.glob('*.toml'))
 
 
+def _template_config(cfg):
+    template = cfg.get('template')
+    if template is None:
+        return {}
+    require(isinstance(template, str) and template in templates(), f'unknown template in {CONFIG}: {template}')
+    return tomllib.loads((TEMPLATES / f'{template}.toml').read_text())
+
+
+def stage_adapter(name):
+    # Return the template's adapter for a stage unless .execute-plan/config.toml overrides that stage.
+    require(name in STAGES, f'unknown stage {name}')
+    cfg = config()
+    stages_override = cfg.get('stages', {})
+    require(isinstance(stages_override, dict), f'stages must map {", ".join(STAGES)} to non-empty text; check {CONFIG}')
+    if name in stages_override:
+        return None
+    adapters = _template_config(cfg).get('adapters', {})
+    require(isinstance(adapters, dict) and all(
+        k in STAGES and isinstance(v, str) and v.strip() for k, v in adapters.items()
+    ), 'template adapters must map valid stage names to non-empty adapter names')
+    adapter = adapters.get(name)
+    if adapter is not None and name == 'implement':
+        require(adapter in ic.IMPLEMENT_ADAPTERS, f'unknown implement adapter in template: {adapter}')
+    return adapter
+
+
 def stage(name):
     # The workflow owns each step's rules; this text only says how the assistant should do the step.
     require(name in STAGES, f'unknown stage {name}')
     cfg = config()
     layers = []
-    template = cfg.get('template')
-    if template is not None:
-        require(isinstance(template, str) and template in templates(), f'unknown template in {CONFIG}: {template}')
-        layers.append(tomllib.loads((TEMPLATES / f'{template}.toml').read_text()).get('stages', {}))
+    if cfg.get('template') is not None:
+        layers.append(_template_config(cfg).get('stages', {}))
     layers.append(cfg.get('stages', {}))
     texts = dict(STAGES)
     for layer in layers:
@@ -424,6 +450,7 @@ def approve(name, approved_rev, *options):
     plan = plan_path(name)
     for step in STAGES:
         stage(step)
+        stage_adapter(step)
     checks()
     extra_protected()
     require(not git('diff', 'HEAD', '--', str(plan)), 'commit the reviewed plan first')
@@ -612,141 +639,12 @@ def modules_route():
     return 'run' if len(resolved) < len(scopes) else 'skip'
 
 
-INLINE_TOKEN = re.compile(
-    r'\\[\\<`]|`+|(?:\]\([ \t]*|^ {0,3}\[[^\]]+\]:[ \t]*)<[^<>\n]*>|<!--|'
-    r'''<(pre|code|textarea|script|style)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>''', re.I)
-
-
-def code_span_end(lines, number, tick):
-    """Match one whole backtick run, stopping at the next Markdown block."""
-    closing = re.compile(r'(?<!`)' + tick[0] + r'(?!`)')
-    for i in range(number, len(lines)):
-        if i != number and (not lines[i].strip() or re.match(r'^ {0,3}(?:#{1,6} |```|~~~|>|<!--)', lines[i])):
-            break
-        end = closing.search(lines[i], tick.end() if i == number else 0)
-        if end:
-            return i, end.end()
-    return number, tick.end()
-
-
-def outside_fences(text, overrides=None):
-    """Yield plan prose and collect explicit partition directives outside examples."""
-    fence = raw_block = None
-    list_indents = [0]
-    comment = []
-    lines = text.splitlines()
-    inline_end = quote_end = -1
-    for number, line in enumerate(lines):
-        if number < inline_end or number < quote_end:
-            continue
-        offset = inline_offset if number == inline_end else 0
-        if not (offset or raw_block or comment):
-            expanded = line.expandtabs(4)
-            indent = len(expanded) - len(expanded.lstrip(' '))
-            if fence is not None:
-                if not expanded.strip() or indent >= container:
-                    if fence.fullmatch(expanded[container:]):
-                        fence = None
-                    continue
-                fence = None  # Leaving a list also closes its fence.
-            if not expanded.strip():
-                continue
-            while indent < list_indents[-1]:
-                list_indents.pop()
-            container = list_indents[-1]
-            while marker := re.match(r' {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?! )', expanded[container:]):
-                container += marker.end()
-                list_indents.append(container)
-            content = expanded[container:]
-            if empty := re.fullmatch(r' {0,3}(?:[-+*]|[0-9]{1,9}[.)]) *', content):
-                list_indents.append(container + len(empty[0].rstrip()) + 1)
-                continue
-            if content.startswith('    '):
-                continue
-            if re.match(r'^ {0,3}>', content):
-                # A callout can carry an explicit partition. Parse it separately
-                # so quoted fences cannot consume later headings or decisions.
-                if overrides is not None:
-                    quoted = []
-                    quote_end = number
-                    while quote_end < len(lines):
-                        part = re.match(r'^(?: {0,3}> ?)+(.*)$', lines[quote_end].expandtabs(4)[container:])
-                        if not part:
-                            break
-                        quoted.append(part[1])
-                        quote_end += 1
-                    list(outside_fences('\n'.join(quoted), overrides))
-                continue
-            match = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', content)
-            if match and (match[1][0] != '`' or '`' not in match[2]):
-                fence = re.compile(r' {0,3}' + match[1] + match[1][0] + r'* *')
-                continue
-
-        # Consume tokens left to right. A closer cannot open a second span, and
-        # a comment or HTML tag inside an example never changes parser state.
-        visible = [] if not offset and not raw_block and not comment else [' ' * 4]
-        while offset < len(line):
-            if raw_block:
-                end = raw_block.search(line, offset)
-                if not end:
-                    break
-                raw_block = None
-                offset = end.end()
-                continue
-            if comment:
-                body, end, _ = line[offset:].partition('-->')
-                comment.append(body)
-                if not end:
-                    break
-                directive = re.fullmatch(r'\s*plan-modules:\s*(.*?)\s*', '\n'.join(comment), re.S)
-                if overrides is not None and directive:
-                    overrides.append(directive[1])
-                comment.clear()
-                offset += len(body) + len(end)
-                continue
-            token = INLINE_TOKEN.search(line, offset)
-            if not token:
-                visible.append(line[offset:])
-                break
-            visible.append(line[offset:token.start()])
-            offset = token.end()
-            if token[0] == '<!--':
-                comment.append('')
-            elif token[1] and not token[0].endswith('/>'):
-                close = re.compile(r'</' + token[1] + r'\s*>', re.I)
-                end_tag = close.search(line, offset)
-                if end_tag:
-                    offset = end_tag.end()
-                    visible.append(line[token.start():offset])
-                else:
-                    # Raw HTML blocks may contain Markdown. Inline <code> is also
-                    # a CLI placeholder: never pair it with a later fenced sample.
-                    block = not line[:token.start()].strip() and token[1].lower() != 'code'
-                    for i in range(number + 1, len(lines)):
-                        following = lines[i]
-                        if not block and (not following.strip() or re.match(r'^\s*(?:#{1,6} |```|~~~|>|<!--)', following)):
-                            break
-                        if close.search(following):
-                            raw_block = close
-                            break
-                    if raw_block is None:
-                        visible.append(token[0])
-            elif token[0].startswith('`'):
-                inline_end, inline_offset = code_span_end(lines, number, token)
-                if inline_end > number:
-                    break
-                offset = inline_offset
-                visible.append(line[token.start():offset])
-            else:
-                visible.append(token[0])
-        yield ''.join(visible)
+outside_fences = pmd.outside_fences
 
 
 def plan_units(text):
     overrides = []
-    prose = '\n'.join(outside_fences(text, overrides))
-    ids = re.findall(r'^#{2,6}\s+(?:\*\*)?(?:Unit\s+)?(U\d+)\b', prose, re.M | re.I)
-    ids = [i.upper() for i in ids]
+    ids = pmd.extract_unit_ids(text, overrides)
     require(len(ids) == len(set(ids)), 'duplicate unit heading')
     if overrides:
         declared = overrides[0].split()
@@ -840,9 +738,14 @@ def select():
     require(i < len(groups), 'no unfinished module')
     previous = scopes[i - 1] if i else None
     base = resolved[previous] if i else partition_base(partition)
-    group = groups[i]
-    ctx = {'scope': scopes[i], 'reason': group['reason'], 'acceptance': group['acceptance'],
-           'base': base, 'plan': load('plan'), 'review_plan': load('plan') if len(groups) == 1 else None}
+    ctx = ic.build_module_context(
+        sys.modules[__name__],
+        partition,
+        i,
+        base,
+        completed=load('completed'),
+        skipped=skipped_modules(),
+    )
     if file_for('scope').exists():
         saved = load('scope')
         if saved == ctx:
@@ -863,6 +766,7 @@ def select():
         retire_module_commit()
     file_for('stage-resume').unlink(missing_ok=True)
     file_for('fix-receipt').unlink(missing_ok=True)
+    ic.cleanup_module_plan(sys.modules[__name__])
     store('scope', ctx)
     return ctx
 
@@ -887,6 +791,7 @@ def advance(scope):
         store('completed', completed)
         file_for('stage-resume').unlink(missing_ok=True)
         file_for('fix-receipt').unlink(missing_ok=True)
+        ic.cleanup_module_plan(sys.modules[__name__])
     # A replay returns that module's original result even if later modules advanced.
     return 'done' if scope == scopes[-1] else 'again'
 
@@ -934,6 +839,7 @@ def final_scope():
         return 'skip'
     sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
     retire_module_commit()
+    ic.cleanup_module_plan(sys.modules[__name__])
     store('scope', ctx)
     return 'required'
 
@@ -1170,6 +1076,20 @@ def recovered_report(*, allow_code_fixes=False):
     return {**replacement['report'], '_recovery_token': replacement['token']}
 
 
+def module_context():
+    require_branch()
+    require(file_for('scope').exists(), 'no active implementation module context')
+    return ic.validate_active_module_context(load('scope'))
+
+
+def implement_input(adapter=None):
+    ctx = module_context()
+    chosen = stage_adapter('implement') if adapter is None else adapter
+    if chosen is None:
+        return {'adapter': None, 'context': ctx}
+    return ic.adapt_implement(sys.modules[__name__], chosen, ctx)
+
+
 def workflow_stage(name):
     if name in ('plan_review', 'code_review') and pending_review(name.split('_')[0]):
         recovered_report()
@@ -1178,7 +1098,13 @@ def workflow_stage(name):
                 'return its report field exactly. If a new blocker arises, report it instead; the gate will stop.')
     method = stage(name)
     if name == 'implement' and file_for('scope').exists():
-        resume_cp = sd.matching_stage_resume(sys.modules[__name__], load('scope'), 'implement')
+        ctx = load('scope')
+        if isinstance(ctx, dict) and ctx.get('scope') != 'final-plan':
+            adapter = stage_adapter('implement')
+            if adapter is not None:
+                adapted = ic.adapt_implement(sys.modules[__name__], adapter, ctx)
+                method = method + adapted['prompt_note']
+        resume_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'implement')
         if resume_cp is not None:
             return method + sd.resume_prompt_note(resume_cp)
     if name == 'fix' and file_for('scope').exists():
@@ -1773,7 +1699,7 @@ if __name__ == '__main__':
     commands = {'sizing-base': sizing_base, 'code-route': code_route, 'committed-code-result': committed_code_result,
                 'committed-plan-result': committed_plan_result, 'plan-loop-result': plan_loop_result, 'plan-route': plan_route, 'implementation-route': implementation_route, 'recovery-context': recovery_context, 'supply-review': lambda token: supply_review(token, json.load(sys.stdin)),
                 'review-receipt': lambda kind, sha: review_receipt(kind, sha, input_report(kind)), 'approve': approve, 'init': init, 'run-mode': run_mode, 'advance-continued': advance_continued, 'modules-route': modules_route, 'prepare': lambda rev: prepare(sys.stdin.read(), rev), 'select': select,
-                'advance': advance, 'final-scope': final_scope, 'begin': begin, 'stage': stage, 'workflow-stage': workflow_stage, 'templates': templates, 'review-limits': review_limits,
+                'advance': advance, 'final-scope': final_scope, 'begin': begin, 'stage': stage, 'workflow-stage': workflow_stage, 'module-context': module_context, 'implement-input': implement_input, 'templates': templates, 'review-limits': review_limits,
                 'review-action': lambda sha: review_action(sha, json.load(sys.stdin)), 'implemented': lambda: implemented(sys.stdin.read()),
                 'fix-sha': fix_sha,
                 'fix-receipt': fix_receipt,

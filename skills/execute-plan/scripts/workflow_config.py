@@ -76,6 +76,30 @@ def _static_ancestor_dirs(path_or_pattern):
         yield '/'.join(cur)
 
 
+def _base_protected_entries(plan_dir_prefix, ce_config=DEFAULT_CE_CONFIG):
+    """Return canonical (prefixes, exact_files) for built-in protected workflow and plan paths."""
+    prefixes = []
+    if plan_dir_prefix:
+        stripped_plan = plan_dir_prefix.strip().rstrip('/')
+        if stripped_plan and stripped_plan != '.':
+            prefixes.append(stripped_plan + '/')
+    prefixes.extend(['.execute-plan/', '.githooks/'])
+    exact_files = ['AGENTS.md']
+    if ce_config:
+        exact_files.append(ce_config)
+    return prefixes, exact_files
+
+
+def protected_path_specs(plan_dir_prefix, extra_globs=(), *, ce_config=DEFAULT_CE_CONFIG):
+    """Return the deterministic list of protected path prefixes/patterns enforced for a run."""
+    prefixes, exact_files = _base_protected_entries(plan_dir_prefix, ce_config)
+    specs = [*prefixes, *exact_files]
+    for glob in extra_globs:
+        if glob not in specs:
+            specs.append(glob)
+    return specs
+
+
 def is_protected_path(path_str, plan_dir_prefix, extra_globs=(), *, ce_config=DEFAULT_CE_CONFIG):
     """Return True when a repository-relative path is a protected workflow, plan, or configured artifact.
 
@@ -90,20 +114,16 @@ def is_protected_path(path_str, plan_dir_prefix, extra_globs=(), *, ce_config=DE
     path_trimmed = path_lower.rstrip('/')
     if not path_trimmed:
         return False
-    prefixes = ['.githooks/', '.execute-plan/']
-    if plan_dir_prefix:
-        stripped_plan = plan_dir_prefix.strip().rstrip('/')
-        if stripped_plan and stripped_plan != '.':
-            prefixes.insert(0, stripped_plan.lower() + '/')
-    prefix_tuple = tuple(prefixes)
+    base_prefixes, base_exact = _base_protected_entries(plan_dir_prefix, ce_config)
+    prefix_tuple = tuple(prefix.lower() for prefix in base_prefixes)
 
-    exact = {'agents.md'}
+    exact = set()
     for prefix in prefix_tuple:
         exact.update(_static_ancestor_dirs(prefix))
-    if ce_config:
-        ce_lower = ce_config.lower()
-        exact.add(ce_lower)
-        exact.update(_static_ancestor_dirs(ce_lower))
+    for entry in base_exact:
+        entry_lower = entry.lower()
+        exact.add(entry_lower)
+        exact.update(_static_ancestor_dirs(entry_lower))
     lower_globs = []
     for glob in extra_globs:
         g_lower = glob.lower()
