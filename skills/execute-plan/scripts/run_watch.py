@@ -1,0 +1,813 @@
+"""Read-only run watcher and stop-triage helper for detached execute-plan runs."""
+import argparse
+import errno
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+
+from acceptance_cli import GIT_OVERRIDES, absolute, require, validate_run_uuid
+
+
+_MODULE_RESUME_STAGES = frozenset({
+    'implement', 'verified', 'fix_code', 'fix_verified', 'code_commit', 'code_action', 'code_receipt',
+})
+_FIX_RESUME_STAGES = frozenset({
+    'fix_code', 'fix_verified', 'code_commit', 'code_action', 'code_receipt',
+})
+
+_STAGE_COMPATIBILITY = {
+    'implement': frozenset({'implement', 'verified'}),
+    'verified': frozenset({'implement', 'verified'}),
+    'implementation_route': _MODULE_RESUME_STAGES,
+    'reuse_verified': _MODULE_RESUME_STAGES,
+    'fix_code': frozenset({'fix_code', 'fix_verified'}),
+    'fix_verified': frozenset({'fix_code', 'fix_verified'}),
+    'code_route': _FIX_RESUME_STAGES,
+    'fix_method': _FIX_RESUME_STAGES,
+    'code_commit': frozenset({'code_commit', 'verified', 'fix_code', 'fix_verified'}),
+    'code_action': frozenset({'code_action', 'code_commit', 'verified', 'fix_code', 'fix_verified'}),
+    'final_scope': _FIX_RESUME_STAGES | frozenset({'final_review'}),
+    'size_modules': frozenset({'size_modules', 'partition'}),
+    'partition': frozenset({'size_modules', 'partition'}),
+    'sizing_base': frozenset({'size_modules', 'partition'}),
+}
+
+_DRIVER_BLOCKER_GATED_LEAVES = frozenset({
+    'verified', 'fix_verified', 'implementation_route', 'reuse_verified',
+    'code_route', 'fix_method', 'final_scope', 'sizing_base', 'partition',
+    'plan_receipt', 'code_receipt',
+})
+_AGENT_BLOCKER_LEAVES = frozenset({'implement', 'fix_code', 'size_modules'})
+
+_PLAN_RECOVERY_LEAVES = frozenset({'plan_receipt', 'plan_sha', 'plan_method', 'plan_commit'})
+_CODE_RECOVERY_LEAVES = frozenset({
+    'code_receipt', 'code_sha', 'review_method', 'implementation_route',
+    'reuse_verified', 'verified', 'code_action', 'code_commit', 'code_route',
+    'fix_sha', 'fix_context', 'resume_fix', 'start_fix', 'fix_method', 'final_scope',
+})
+
+_ACTIVE_STATUSES = frozenset({'running', 'pending', 'queued'})
+_ERROR_MAX_CHARS = 1200
+_SUMMARY_STR_MAX_CHARS = 600
+_SUMMARY_LIST_MAX_ITEMS = 50
+_DECISION_MAX_CHARS = 4000
+_DECISION_MAX_ITEMS = 50
+_MAX_ARTIFACT_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap per artifact
+_MAX_TIMEOUT_SECONDS = 2_000_000  # Avoid 32-bit JS timer overflow in Archon
+_WAIT_GRACE_SECONDS = 30
+
+
+def _archon_env():
+    env = dict(os.environ)
+    env.setdefault('ARCHON_TELEMETRY_DISABLED', '1')
+    return env
+
+
+def _archon_json(*args):
+    try:
+        proc = subprocess.run(
+            ['archon', *args, '--json'],
+            capture_output=True, text=True, timeout=30, env=_archon_env(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError('Archon lookup timed out; check the run status before retrying') from exc
+    require(proc.returncode == 0, proc.stderr.strip() or proc.stdout.strip() or 'Archon lookup failed')
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'Archon returned invalid JSON: {exc}') from exc
+    require(isinstance(data, dict), 'Archon returned unexpected non-object JSON')
+    return data
+
+
+def _as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value):
+    return value if isinstance(value, list) else []
+
+
+def _leaf_node(node_id):
+    if not isinstance(node_id, str) or not node_id.strip():
+        return None
+    return node_id.rsplit('.', 1)[-1]
+
+
+def _stage_namespace(node_id):
+    if not isinstance(node_id, str) or not node_id.strip():
+        return None
+    if '.' not in node_id:
+        return 'final_review' if node_id == 'final_scope' else None
+    ns = node_id.split('.', 1)[0]
+    if ns == 'continued_module_review':
+        return 'modules'
+    return ns
+
+
+def _nonempty_strings(items, *, max_items=None, max_chars=None):
+    """Return exact strings from a list whose stripped text is non-empty.
+
+    Preserves internal/surrounding whitespace verbatim so Decision lines can copy
+    each reported question exactly.
+    """
+    if not isinstance(items, list):
+        return []
+    out = []
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            if max_chars is not None and len(item) > max_chars:
+                out.append(item[:max_chars - 1] + '…')
+            else:
+                out.append(item)
+            if max_items is not None and len(out) >= max_items:
+                break
+    return out
+
+
+def _trim_text(text, limit=_ERROR_MAX_CHARS):
+    if not isinstance(text, str):
+        return ''
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit - 1] + '…'
+
+
+def _bound_value(value, *, depth=0):
+    if depth >= 4:
+        return _trim_text(str(value), _SUMMARY_STR_MAX_CHARS)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return _trim_text(value, _SUMMARY_STR_MAX_CHARS)
+    if isinstance(value, list):
+        return [_bound_value(v, depth=depth + 1) for v in value[:_SUMMARY_LIST_MAX_ITEMS]]
+    if isinstance(value, dict):
+        out = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= _SUMMARY_LIST_MAX_ITEMS:
+                break
+            out[_trim_text(str(k), 120)] = _bound_value(v, depth=depth + 1)
+        return out
+    return _trim_text(str(value), _SUMMARY_STR_MAX_CHARS)
+
+
+def _read_branch(working_path):
+    """Return (branch_or_None, worktree_missing_bool) without acquiring optional Git locks."""
+    if not isinstance(working_path, str) or not working_path.strip():
+        return None, True
+    path = Path(working_path)
+    if not path.is_absolute():
+        return None, True
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return None, True
+        resolved = path.resolve()
+        top = subprocess.run(
+            ['git', '--no-optional-locks', '-C', str(resolved), 'rev-parse', '--path-format=absolute', '--show-toplevel'],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
+        )
+        if top.returncode != 0 or Path(top.stdout.rstrip('\n')).resolve() != resolved:
+            return None, True
+        res = subprocess.run(
+            ['git', '--no-optional-locks', '-C', str(resolved), 'rev-parse', '--abbrev-ref', 'HEAD'],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, True
+    if res.returncode != 0:
+        return None, True
+    branch = res.stdout.strip()
+    return (branch or None), False
+
+
+def _open_artifacts_dir_fd(run_id, run, record):
+    """Resolve and pin `<output_root>/artifacts/runs/<run_id>` via step-by-step O_NOFOLLOW open.
+
+    Returns (artifacts_dir_Path_or_None, dir_fd_or_None). Caller owns closing dir_fd.
+    """
+    output_root = run.get('output_root')
+    if not isinstance(output_root, str) or not Path(output_root).is_absolute():
+        return None, None
+    root = absolute(output_root)
+    expected = root / 'artifacts' / 'runs' / run_id
+    if isinstance(record, dict):
+        rec_artifacts = record.get('artifacts')
+        if rec_artifacts is not None:
+            require(isinstance(rec_artifacts, dict), 'invalid Archon terminal_record.artifacts')
+            rec_root = rec_artifacts.get('root')
+            if rec_root is not None:
+                require(absolute(rec_root) == expected, 'run artifact root mismatch')
+
+    dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    cur_fd = None
+    try:
+        cur_fd = os.open(str(root), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        for part in ('artifacts', 'runs', run_id):
+            try:
+                nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return None, None
+            except OSError as exc:
+                err_no = getattr(exc, 'errno', None)
+                if err_no == errno.ELOOP:
+                    raise ValueError('run artifact root must not traverse symlinks') from exc
+                if err_no == errno.ENOTDIR:
+                    try:
+                        if stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode):
+                            raise ValueError('run artifact root must not traverse symlinks') from exc
+                    except OSError:
+                        pass
+                    raise ValueError('run artifact root component is not a directory') from exc
+                raise ValueError(f'unable to open run artifact root: {exc}') from exc
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        pinned_fd = cur_fd
+        cur_fd = None
+        return expected, pinned_fd
+    except FileNotFoundError:
+        return None, None
+    finally:
+        if cur_fd is not None:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
+def _read_artifact_json(dir_fd, filename, errors):
+    """Read a regular JSON object artifact safely from a pinned dir_fd using O_NOFOLLOW + O_NONBLOCK."""
+    if dir_fd is None:
+        return None
+    file_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    fd = None
+    try:
+        try:
+            fd = os.open(filename, file_flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            errors.append(f'{filename}: non-regular artifact refused')
+            return None
+        if st.st_size > _MAX_ARTIFACT_BYTES:
+            errors.append(f'{filename}: artifact exceeds {_MAX_ARTIFACT_BYTES} byte limit')
+            return None
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_ARTIFACT_BYTES:
+                errors.append(f'{filename}: artifact exceeds {_MAX_ARTIFACT_BYTES} byte limit')
+                return None
+            chunks.append(chunk)
+        raw = b''.join(chunks).decode('utf-8')
+        data = json.loads(raw)
+    except OSError as exc:
+        if getattr(exc, 'errno', None) == errno.ELOOP:
+            errors.append(f'{filename}: symlinked artifact refused')
+        else:
+            errors.append(f'{filename}: unreadable artifact ({exc})')
+        return None
+    except (ValueError, RecursionError) as exc:
+        errors.append(f'{filename}: unreadable JSON ({exc})')
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if not isinstance(data, dict):
+        errors.append(f'{filename}: expected JSON object')
+        return None
+    return data
+
+
+def _extract_failure(record):
+    if not isinstance(record, dict):
+        return None, '', None
+    nodes = [n for n in _as_list(record.get('nodes')) if isinstance(n, dict)]
+    failed = [n for n in nodes if n.get('state') == 'failed']
+    stuck_node = record.get('first_failed_node')
+    if not isinstance(stuck_node, str) or not stuck_node.strip():
+        leaf_failed = [n for n in failed if n.get('failure_kind') != 'child_failed']
+        chosen = leaf_failed[0] if leaf_failed else (failed[0] if failed else None)
+        stuck_node = chosen.get('node_id') if isinstance(chosen, dict) and isinstance(chosen.get('node_id'), str) else None
+    node_error = ''
+    failure_kind = None
+    if stuck_node:
+        for node in failed:
+            if node.get('node_id') == stuck_node:
+                if isinstance(node.get('error'), str):
+                    node_error = node['error']
+                if isinstance(node.get('failure_kind'), str):
+                    failure_kind = node['failure_kind']
+                break
+    if not node_error and failed:
+        for node in failed:
+            if node.get('failure_kind') != 'child_failed' and isinstance(node.get('error'), str) and node['error'].strip():
+                node_error = node['error']
+                if failure_kind is None and isinstance(node.get('failure_kind'), str):
+                    failure_kind = node['failure_kind']
+                break
+    if not node_error:
+        top_err = record.get('error')
+        if isinstance(top_err, str) and top_err.strip():
+            node_error = top_err
+    return stuck_node, node_error, failure_kind
+
+
+def _has_recovery_error_marker(node_error):
+    return (
+        ('; recovery: ' in node_error and 'execute-plan-recovery.json' in node_error)
+        or 'blocked review: inspect recovery artifact' in node_error
+        or 'review inputs changed; repeat recovery review' in node_error
+    )
+
+
+def _recovery_applies(stuck_node, node_error, recovery):
+    if not isinstance(recovery, dict):
+        return False
+    kind = recovery.get('kind')
+    leaf = _leaf_node(stuck_node)
+    stuck_ns = _stage_namespace(stuck_node)
+    if kind == 'plan':
+        if leaf not in _PLAN_RECOVERY_LEAVES:
+            return False
+        if stuck_ns is not None and stuck_ns != 'review_plan':
+            return False
+    elif kind == 'code':
+        if leaf not in _CODE_RECOVERY_LEAVES:
+            return False
+        if stuck_ns == 'review_plan':
+            return False
+    else:
+        return False
+    return _has_recovery_error_marker(node_error)
+
+
+def _stage_blocker_applies(stuck_node, node_error, active, current_scope=None):
+    if not isinstance(active, dict):
+        return False
+    stage = active.get('stage')
+    if not isinstance(stage, str) or not stage.strip():
+        return False
+    leaf = _leaf_node(stuck_node)
+    if leaf is None:
+        return False
+    stage_ns = _stage_namespace(stage)
+    stuck_ns = _stage_namespace(stuck_node)
+    if stage_ns is not None and stuck_ns is not None and stage_ns != stuck_ns:
+        return False
+    stage_leaf = _leaf_node(stage)
+    allowed = _STAGE_COMPATIBILITY.get(leaf)
+    if allowed is not None:
+        if stage_leaf not in allowed:
+            return False
+    elif stage_leaf != leaf:
+        return False
+
+    # Isolate module/final blockers across module boundaries so an older module's blocker
+    # cannot leak into a later module's failure (and final_scope runs before scope.json updates).
+    blocker_module = active.get('module')
+    if isinstance(blocker_module, str) and blocker_module.strip():
+        if stuck_ns == 'final_review':
+            if blocker_module != 'final-plan':
+                return False
+        elif stuck_ns == 'modules':
+            if blocker_module in ('partition', 'plan', 'final-plan'):
+                return False
+            if isinstance(current_scope, str) and current_scope.strip() and blocker_module != current_scope:
+                return False
+
+    # Driver-gated bash nodes always embed diagnostics=<path> or execute-plan-stage-blocker.json
+    # when stopping due to a stage blocker; requiring that marker prevents an unrelated Git/branch
+    # crash from resurfacing an older human_decision_required blocker.
+    has_marker = 'execute-plan-stage-blocker.json' in node_error or 'diagnostics=' in node_error
+    if leaf in _DRIVER_BLOCKER_GATED_LEAVES:
+        return has_marker
+    if leaf in ('code_commit', 'code_action'):
+        # finish() records verification_failed / environment_unavailable without adding diagnostics=
+        # to the re-raised CalledProcessError/OSError; never promote stale human_decision_required here.
+        if has_marker:
+            return True
+        return active.get('category') in ('verification_failed', 'environment_unavailable')
+    if leaf in _AGENT_BLOCKER_LEAVES:
+        return True
+    return False
+
+
+def _recovery_summary(recovery):
+    report = recovery.get('report')
+    out = {
+        'kind': _bound_value(recovery.get('kind')),
+        'scope': _bound_value(recovery.get('scope')),
+        'reason': _bound_value(recovery.get('reason')),
+        'has_report': isinstance(report, dict),
+        'missing_tasks': [],
+        'prerequisites': [],
+        'blockers': [],
+        'findings': [],
+        'findings_count': 0,
+    }
+    if isinstance(report, dict):
+        out['missing_tasks'] = _nonempty_strings(report.get('missing_tasks'), max_items=_SUMMARY_LIST_MAX_ITEMS, max_chars=_SUMMARY_STR_MAX_CHARS)
+        out['prerequisites'] = _nonempty_strings(report.get('prerequisites'), max_items=_SUMMARY_LIST_MAX_ITEMS, max_chars=_SUMMARY_STR_MAX_CHARS)
+        out['blockers'] = _nonempty_strings(report.get('blockers'), max_items=_SUMMARY_LIST_MAX_ITEMS, max_chars=_SUMMARY_STR_MAX_CHARS)
+        findings = _as_list(report.get('findings'))
+        out['findings'] = _bound_value(findings)
+        out['findings_count'] = len(findings)
+        if 'coverage_complete' in report and isinstance(report.get('coverage_complete'), bool):
+            out['coverage_complete'] = report['coverage_complete']
+        if isinstance(report.get('external_review'), dict):
+            out['external_review'] = _bound_value(report['external_review'])
+    return out
+
+
+def _stage_blocker_summary(active):
+    return {
+        'stage': _bound_value(active.get('stage')),
+        'module': _bound_value(active.get('module')),
+        'attempt': active.get('attempt') if type(active.get('attempt')) is int else None,
+        'category': _bound_value(active.get('category')),
+        'category_label': _bound_value(active.get('category_label')),
+        'reason': _bound_value(active.get('reason')),
+        'unblock_condition': _bound_value(active.get('unblock_condition')),
+        'resume_from': _bound_value(active.get('resume_from')),
+        'retry_policy': _bound_value(active.get('retry_policy')),
+        'observed_git': _bound_value(active.get('observed_git')),
+        'evidence_file': _bound_value(active.get('evidence_file')),
+    }
+
+
+def _attention_recovery_options(run_id, status, attention):
+    kind = attention.get('kind') if isinstance(attention, dict) else None
+    if kind == 'usage_limit':
+        return [
+            f'Run `{run_id}` hit a provider usage limit while `{status}`. Check `resumeAt` in `archon workflow attention {run_id}` and wait/resume once quota resets (re-attaching a listener if detached).',
+        ]
+    return [
+        f'Run `{run_id}` needs attention (`{kind or "unknown"}`) while `{status}`. Inspect `archon workflow attention {run_id}` / `archon workflow logs {run_id}` and resolve (for example `archon workflow answer {run_id}`, `archon workflow respond {run_id}`, or `archon workflow end-turn {run_id}`) before re-attaching a listener.',
+    ]
+
+
+def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
+                              recovery_active, stage_blocker_active, has_decisions):
+    leaf = _leaf_node(stuck_node)
+    if recovery_active is not None:
+        kind = recovery_active.get('kind')
+        if kind == 'plan':
+            if has_decisions:
+                return [
+                    'Ask the human the exact pending questions in decisions, record each answer in the plan draft as `Decision: <question> => <chosen behavior>`, then run recovery-context + supply-review (or acceptance-context + accept-plan with explicit human authorization).',
+                    f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+                ]
+            return [
+                'Inspect execute-plan-recovery.json, resolve prerequisites/missing review coverage, run recovery-context + supply-review (or acceptance-context + accept-plan if the human explicitly accepts the draft and risks).',
+                f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+            ]
+        if has_decisions:
+            return [
+                'Ask the human the exact pending questions in decisions, apply any required changes, then run recovery-context + supply-review.',
+                f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+            ]
+        return [
+            'Inspect execute-plan-recovery.json, resolve prerequisites/missing review coverage, run recovery-context + supply-review.',
+            f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+        ]
+
+    if stage_blocker_active is not None:
+        if has_decisions:
+            return [
+                'Inspect the worktree with `stage-status`, ask the human the exact questions in decisions, then run `resume-stage --note "<decision>"`.',
+                f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+            ]
+        return [
+            'Inspect the stopped worktree with `stage-status`, satisfy the recorded unblock_condition without discarding work, then run `resume-stage`.',
+            f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+        ]
+
+    if stuck_node == 'review_plan.plan_result' and 'plan review exhausted:' in node_error:
+        return [
+            f'Run `acceptance-context --run {run_id}` and show the draft/risks to the human; if explicitly authorized, run `accept-plan --run {run_id} --context <token> ...`.',
+            f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+        ]
+
+    is_review_exhaustion = (
+        leaf in ('review_code', 'final_review', 'continued_module_review')
+        and (failure_kind == 'max_iterations' or 'exceeded max iterations' in node_error.lower())
+    )
+    if is_review_exhaustion:
+        return [
+            f'Code/final review exhausted its round budget; run `continue-review-context --run {run_id} --add-rounds <N>` and, once explicitly authorized, `continue-review` (then attach a listener to the new child run-id).',
+            f'Or inspect `git status` and the review journal before deciding next steps.',
+        ]
+
+    return [
+        f'Inspect `git status` and the failed node error at `{stuck_node or "unknown"}`; fix the technical/environment/hook issue without rolling back the draft.',
+        f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+    ]
+
+
+def inspect_run(run_id, *, wait_event=None, archon_fn=None):
+    """Inspect an execute-plan Archon run and triage it for initiating-session notification."""
+    validate_run_uuid(run_id)
+    require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
+    call_archon = _archon_json if archon_fn is None else archon_fn
+
+    run = call_archon('workflow', 'get', run_id, '--verbose')
+    require(isinstance(run, dict) and run.get('id') == run_id and run.get('workflow_name') == 'execute-plan',
+            'not the exact execute-plan run')
+
+    status = run.get('status')
+    working_path = run.get('working_path') if isinstance(run.get('working_path'), str) else None
+    record = run.get('terminal_record')
+    if record is not None:
+        require(isinstance(record, dict), 'invalid Archon terminal_record')
+        require(record.get('run_id') == run_id and record.get('status') == status,
+                'terminal record disagrees with run identity or status')
+    metadata = _as_dict(run.get('metadata'))
+    inputs = _as_dict(metadata.get('inputs'))
+    artifacts_dir, dir_fd = _open_artifacts_dir_fd(run_id, run, record)
+    artifact_errors = []
+    try:
+        recovery = _read_artifact_json(dir_fd, 'execute-plan-recovery.json', artifact_errors)
+        replacement = _read_artifact_json(dir_fd, 'execute-plan-replacement.json', artifact_errors)
+        stage_blocker_doc = _read_artifact_json(dir_fd, 'execute-plan-stage-blocker.json', artifact_errors)
+        scope_doc = _read_artifact_json(dir_fd, 'execute-plan-scope.json', artifact_errors)
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+    current_scope = scope_doc.get('scope') if isinstance(scope_doc, dict) and isinstance(scope_doc.get('scope'), str) else None
+    stage_blocker_active = (
+        stage_blocker_doc
+        if isinstance(stage_blocker_doc, dict) and stage_blocker_doc.get('status') == 'blocked'
+        else None
+    )
+
+    branch, worktree_missing = _read_branch(working_path)
+    base_result = {
+        'run_id': run_id,
+        'workflow_name': run.get('workflow_name'),
+        'status': status,
+        'working_path': working_path,
+        'branch': branch,
+        'plan': inputs.get('plan') if isinstance(inputs.get('plan'), str) else None,
+        'rev': inputs.get('rev') if isinstance(inputs.get('rev'), str) else None,
+        'completed_at': run.get('completed_at') if isinstance(run.get('completed_at'), str) else None,
+        'artifacts_dir': str(artifacts_dir) if artifacts_dir is not None else None,
+        'stuck_node': None,
+        'notification_kind': 'running',
+        'decision_source': None,
+        'decisions': [],
+        'technical_details': {},
+        'recovery_options': [],
+        'requires_reattach': True,
+    }
+    if wait_event is not None:
+        base_result['wait'] = _bound_value(wait_event)
+    if worktree_missing:
+        base_result['technical_details']['worktree_missing'] = True
+    if artifact_errors:
+        base_result['technical_details']['artifact_errors'] = artifact_errors
+
+    if status == 'completed':
+        base_result['notification_kind'] = 'completed'
+        base_result['requires_reattach'] = False
+        return base_result
+
+    if status in _ACTIVE_STATUSES:
+        wait_res = wait_event.get('result') if isinstance(wait_event, dict) else None
+        attention = wait_event.get('attention') if isinstance(wait_event, dict) else None
+        if wait_res == 'owner_lost':
+            base_result['notification_kind'] = 'technical_failure'
+            base_result['technical_details']['wait_result'] = 'owner_lost'
+            base_result['recovery_options'] = [
+                f'Worker process owning `{run_id}` disappeared while status remained `{status}`. Inspect the worktree and logs, then run `archon workflow abandon {run_id}` or `archon workflow resume {run_id}` (and re-attach a listener if detached).',
+            ]
+            return base_result
+        if wait_res == 'aborted':
+            base_result['notification_kind'] = 'technical_failure'
+            base_result['technical_details']['wait_result'] = 'aborted'
+            base_result['recovery_options'] = [
+                f'Wait was aborted while `{run_id}` is `{status}`; inspect `archon workflow get {run_id} --verbose --json` and re-attach `watch-run --run {run_id}` if the run is still active.',
+            ]
+            return base_result
+        if wait_res == 'attention' and isinstance(attention, dict) and attention.get('kind') not in (None, 'terminal'):
+            base_result['notification_kind'] = 'attention'
+            base_result['technical_details']['attention'] = _bound_value(attention)
+            base_result['recovery_options'] = _attention_recovery_options(run_id, status, attention)
+            return base_result
+        if wait_res == 'deadline':
+            base_result['notification_kind'] = 'timeout'
+            base_result['recovery_options'] = [
+                f'Wait timed out while the run is still `{status}`; re-attach `archon workflow wait {run_id} --json` (or `watch-run --run {run_id}`).',
+            ]
+            return base_result
+        base_result['notification_kind'] = 'running'
+        base_result['recovery_options'] = [
+            f'Run is still `{status}`; wait with `archon workflow wait {run_id} --json` (or `watch-run --run {run_id}`).',
+        ]
+        return base_result
+
+    if status == 'paused':
+        attention = wait_event.get('attention') if isinstance(wait_event, dict) else None
+        if isinstance(attention, dict) and attention.get('kind') not in (None, 'terminal'):
+            base_result['notification_kind'] = 'attention'
+            base_result['technical_details']['attention'] = _bound_value(attention)
+            base_result['recovery_options'] = _attention_recovery_options(run_id, status, attention)
+        else:
+            base_result['notification_kind'] = 'paused'
+            pause_meta = metadata.get('operator_pause')
+            if isinstance(pause_meta, dict):
+                base_result['technical_details']['operator_pause'] = _bound_value(pause_meta)
+            base_result['recovery_options'] = [
+                f'Resume the paused run with `archon workflow resume {run_id}` (and re-attach a completion listener if detached), or inspect `jump-context --run {run_id} --to <target>` if jumping stages with explicit human authorization.',
+            ]
+        return base_result
+
+    if status == 'cancelled':
+        base_result['notification_kind'] = 'cancelled'
+        base_result['requires_reattach'] = False
+        location = f'`{working_path}`' if working_path else 'the isolated run checkout'
+        base_result['recovery_options'] = [
+            f'Run was cancelled; inspect `git status` in {location} before resuming `{run_id}` or starting a linked jump.',
+        ]
+        return base_result
+
+    if status != 'failed':
+        base_result['notification_kind'] = 'technical_failure'
+        base_result['technical_details']['unexpected_status'] = _bound_value(status)
+        base_result['recovery_options'] = [
+            f'Inspect `archon workflow get {run_id} --verbose --json` before taking further action.',
+        ]
+        return base_result
+
+    stuck_node, node_error, failure_kind = _extract_failure(record)
+    base_result['stuck_node'] = stuck_node
+    if node_error:
+        base_result['technical_details']['error'] = _trim_text(node_error)
+    if failure_kind:
+        base_result['technical_details']['failure_kind'] = _trim_text(failure_kind, 120)
+
+    active_recovery = recovery if _recovery_applies(stuck_node, node_error, recovery) else None
+    active_blocker = stage_blocker_active if _stage_blocker_applies(stuck_node, node_error, stage_blocker_active, current_scope=current_scope) else None
+
+    decisions = []
+    decision_source = None
+
+    if active_recovery is not None:
+        base_result['technical_details']['recovery'] = _recovery_summary(active_recovery)
+        stale_replacement = 'review inputs changed; repeat recovery review' in node_error
+        if stale_replacement:
+            if isinstance(replacement, dict):
+                rep_report = replacement.get('report')
+                decisions = _nonempty_strings(
+                    rep_report.get('decisions') if isinstance(rep_report, dict) else None,
+                    max_items=_DECISION_MAX_ITEMS,
+                    max_chars=_DECISION_MAX_CHARS,
+                )
+                if decisions:
+                    decision_source = 'replacement_report'
+        else:
+            report = active_recovery.get('report')
+            decisions = _nonempty_strings(
+                report.get('decisions') if isinstance(report, dict) else None,
+                max_items=_DECISION_MAX_ITEMS,
+                max_chars=_DECISION_MAX_CHARS,
+            )
+            if decisions:
+                decision_source = 'recovery_report'
+
+    if active_blocker is not None:
+        base_result['technical_details']['stage_blocker'] = _stage_blocker_summary(active_blocker)
+        if not decisions and active_blocker.get('category') == 'human_decision_required':
+            blocker_questions = _nonempty_strings(
+                active_blocker.get('decision_questions'),
+                max_items=_DECISION_MAX_ITEMS,
+                max_chars=_DECISION_MAX_CHARS,
+            )
+            if not blocker_questions:
+                reason = active_blocker.get('reason')
+                if isinstance(reason, str) and reason.strip():
+                    blocker_questions = [_trim_text(reason, _DECISION_MAX_CHARS)]
+            if blocker_questions:
+                decisions = blocker_questions
+                decision_source = 'stage_blocker'
+
+    if decisions:
+        base_result['notification_kind'] = 'human_decision_required'
+        base_result['decision_source'] = decision_source
+        base_result['decisions'] = decisions
+    else:
+        base_result['notification_kind'] = 'technical_failure'
+        base_result['decisions'] = []
+
+    base_result['recovery_options'] = _failure_recovery_options(
+        run_id,
+        stuck_node,
+        node_error,
+        failure_kind,
+        recovery_active=active_recovery,
+        stage_blocker_active=active_blocker,
+        has_decisions=bool(decisions),
+    )
+    return base_result
+
+
+def _extract_wait_error(proc, wait_payload, stdout):
+    if isinstance(wait_payload, dict) and wait_payload.get('ok') is False:
+        err = wait_payload.get('error')
+        if isinstance(err, str) and err.strip():
+            return err.strip()
+    stderr_lines = []
+    for line in (proc.stderr or '').splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict) and obj.get('action') == 'wait' and obj.get('result') == 'waiting':
+                continue
+        except json.JSONDecodeError:
+            pass
+        stderr_lines.append(stripped)
+    if stderr_lines:
+        return '\n'.join(stderr_lines)
+    if stdout:
+        return stdout
+    return f'archon workflow wait failed (exit {proc.returncode})'
+
+
+def watch_run(run_id, *, timeout=None, run_fn=None, archon_fn=None):
+    """Block on `archon workflow wait <run-id> --json` and return a triaged notification payload."""
+    validate_run_uuid(run_id)
+    require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
+    if timeout is not None:
+        require(type(timeout) is int and 1 <= timeout <= _MAX_TIMEOUT_SECONDS,
+                f'--timeout must be an integer between 1 and {_MAX_TIMEOUT_SECONDS} (seconds)')
+
+    cmd = ['archon', 'workflow', 'wait', run_id, '--json']
+    if timeout is not None:
+        cmd.extend(['--timeout', str(timeout)])
+    caller = subprocess.run if run_fn is None else run_fn
+    call_kwargs = {'capture_output': True, 'text': True}
+    if run_fn is None:
+        call_kwargs['env'] = _archon_env()
+    if timeout is not None:
+        call_kwargs['timeout'] = timeout + _WAIT_GRACE_SECONDS
+    try:
+        proc = caller(cmd, **call_kwargs)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f'archon workflow wait hung past deadline ({timeout}s + {_WAIT_GRACE_SECONDS}s grace)') from exc
+
+    wait_payload = None
+    stdout = (proc.stdout or '').strip()
+    if stdout:
+        try:
+            parsed = json.loads(stdout)
+            if isinstance(parsed, dict):
+                wait_payload = parsed
+        except json.JSONDecodeError:
+            wait_payload = None
+
+    if (
+        proc.returncode == 3
+        and isinstance(wait_payload, dict)
+        and wait_payload.get('ok') is True
+        and wait_payload.get('runId') == run_id
+        and wait_payload.get('result') == 'deadline'
+    ):
+        return inspect_run(run_id, wait_event=wait_payload, archon_fn=archon_fn)
+
+    require(proc.returncode == 0, _extract_wait_error(proc, wait_payload, stdout))
+    require(isinstance(wait_payload, dict) and wait_payload.get('ok') is True and wait_payload.get('runId') == run_id,
+            'archon workflow wait returned an invalid or mismatched JSON payload')
+    return inspect_run(run_id, wait_event=wait_payload, archon_fn=archon_fn)
+
+
+def dispatch(command, *argv):
+    parser = argparse.ArgumentParser(prog=f'execute_plan.py {command}', allow_abbrev=False)
+    parser.add_argument('--run', required=True, help='full Archon workflow run UUID')
+    if command == 'watch-run':
+        parser.add_argument('--timeout', type=int, default=None, help='optional wait deadline in seconds')
+    args = parser.parse_args(list(argv))
+    try:
+        if command == 'inspect-run':
+            return inspect_run(args.run)
+        if command == 'watch-run':
+            return watch_run(args.run, timeout=args.timeout)
+        raise ValueError(f'unknown run watch command {command}')
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError(f'incomplete or malformed Archon run metadata: {exc}') from exc

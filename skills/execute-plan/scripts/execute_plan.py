@@ -1792,6 +1792,9 @@ if __name__ == '__main__':
         elif command in ('jump-context', 'jump'):
             from stage_jump import dispatch as jump_dispatch
             value = jump_dispatch(sys.modules[__name__], command, *sys.argv[2:])
+        elif command in ('inspect-run', 'watch-run'):
+            from run_watch import dispatch as watch_dispatch
+            value = watch_dispatch(command, *sys.argv[2:])
         else:
             value = commands[command](*sys.argv[2:])
         if value is not None:
