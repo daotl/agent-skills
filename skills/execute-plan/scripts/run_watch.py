@@ -452,6 +452,7 @@ def _attention_recovery_options(run_id, status, attention):
     if kind == 'usage_limit':
         return [
             f'Run `{run_id}` hit a provider usage limit while `{status}`. Check `resumeAt` in `archon workflow attention {run_id}` and wait/resume once quota resets (re-attaching a listener if detached).',
+            f'Or, with explicit human authorization, preview and execute a provider/model switch for remaining work using `switch-context --run {run_id} --provider <provider> --model <model> --effort <effort> --scope remaining` followed by `switch-provider --run {run_id} --context <token> ...` (then attach `watch-run` to the new child run-id).',
         ]
     return [
         f'Run `{run_id}` needs attention (`{kind or "unknown"}`) while `{status}`. Inspect `archon workflow attention {run_id}` / `archon workflow logs {run_id}` and resolve (for example `archon workflow answer {run_id}`, `archon workflow respond {run_id}`, or `archon workflow end-turn {run_id}`) before re-attaching a listener.',
@@ -510,6 +511,16 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
             f'Or inspect `git status` and the review journal before deciding next steps.',
         ]
 
+    is_quota = any(
+        term in (node_error or '').lower()
+        for term in ('quota', 'usage_limit', 'usage limit', 'subscription limit', 'insufficient_quota', '额度耗尽', '配额')
+    )
+    if is_quota:
+        return [
+            f'Provider quota appears exhausted at `{stuck_node or "unknown"}`. Do not blindly retry the exhausted subscription or switch models without authorization.',
+            f'With explicit human authorization, run `switch-context --run {run_id} --provider <provider> --model <model> --effort <effort> --scope remaining` and `switch-provider --run {run_id} --context <token> ...` (then attach `watch-run` to the new child run-id).',
+        ]
+
     return [
         f'Inspect `git status` and the failed node error at `{stuck_node or "unknown"}`; fix the technical/environment/hook issue without rolling back the draft.',
         f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
@@ -542,6 +553,7 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None):
         replacement = _read_artifact_json(dir_fd, 'execute-plan-replacement.json', artifact_errors)
         stage_blocker_doc = _read_artifact_json(dir_fd, 'execute-plan-stage-blocker.json', artifact_errors)
         scope_doc = _read_artifact_json(dir_fd, 'execute-plan-scope.json', artifact_errors)
+        switch_doc = _read_artifact_json(dir_fd, 'execute-plan-switch.json', artifact_errors)
     finally:
         if dir_fd is not None:
             try:
@@ -581,6 +593,15 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None):
         base_result['technical_details']['worktree_missing'] = True
     if artifact_errors:
         base_result['technical_details']['artifact_errors'] = artifact_errors
+    if isinstance(switch_doc, dict) and switch_doc.get('switch_id'):
+        base_result['technical_details']['provider_switch'] = _bound_value({
+            'switch_id': switch_doc.get('switch_id'),
+            'parent_run_id': switch_doc.get('parent_run_id'),
+            'old_route': switch_doc.get('old_route'),
+            'resolved_route': switch_doc.get('resolved_route'),
+            'resume_mode': switch_doc.get('resume_mode'),
+            'first_unfinished_stage': switch_doc.get('first_unfinished_stage'),
+        })
 
     if status == 'completed':
         base_result['notification_kind'] = 'completed'

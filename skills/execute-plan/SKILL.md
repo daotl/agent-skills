@@ -2,7 +2,7 @@
 name: execute-plan
 description: Execute a human-approved implementation plan as reviewed local Git commits - plan review until clean or explicit human acceptance of the current draft and its risks, implementation module by module, a code review loop per module, and a whole-plan review for multi-module plans. Use when a human approves a specific committed plan and revision for implementation, or asks to execute or run an approved plan. Never pushes, opens a PR or deploys.
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
 ---
 
 # execute-plan
@@ -49,12 +49,12 @@ While it runs, do not drive the review loops by hand in parallel. Inside an `exe
 
 ### Waiting and background notifications
 
-Default to waiting in the foreground until the run finishes or stops (`approve`, `continue-review`, and `jump` do not pass `--detach` by default).
+Default to waiting in the foreground until the run finishes or stops (`approve`, `continue-review`, `jump`, and `switch-provider` do not pass `--detach` by default).
 
 - If launch or resume runs in the background (for example, using `--detach` with Archon or launching in a host background task), the initiating agent **must record the `run-id`** and, **before ending the current turn**, register a listener that wakes the initiating session when the run stops or completes — for example, wiring `archon workflow wait <run-id> --json` or `python3 <installed skill dir>/scripts/execute_plan.py watch-run --run <run-id>` (callable from any directory, including the initiating checkout, without setting `ARTIFACTS_DIR`, and safe to use even on runs pinned to `<0.6.0`) into the host's completion event. Merely starting an unattached wait command, streaming/displaying logs, or printing `run-id` does **not** count as notification.
 - If the host cannot deliver background completion events back to the initiating session, stay in foreground wait and do **not** promise proactive background notification.
 - If a bounded wait returns `notification_kind: "timeout"` (`requires_reattach: true`), re-attach the listener immediately rather than assuming the run finished. If it returns `notification_kind: "attention"` / `"paused"` or `wait_result: "owner_lost"`, inspect the attention wait or dead worker and report concrete next steps instead of blind spin-loop re-attaching.
-- Whenever a stopped run is resumed (`archon workflow resume <run-id>`) or replaced by a linked child run (`continue-review`, `jump`) in the background, re-attach the wakeup listener to that `run-id` (or the new child `run-id`) before ending the turn so the next block or completion still notifies the initiating session.
+- Whenever a stopped run is resumed (`archon workflow resume <run-id>`) or replaced by a linked child run (`continue-review`, `jump`, `switch-provider`) in the background, re-attach the wakeup listener to that `run-id` (or the new child `run-id`) before ending the turn so the next block or completion still notifies the initiating session.
 
 ## Requirements
 
@@ -70,7 +70,7 @@ Report the stop to the human with the checkout path, branch, and `run-id` that t
 
 - If `execute-plan-recovery.json` has a non-empty `report.decisions` (or `execute-plan-stage-blocker.json` has `category == "human_decision_required"` with `decision_questions`), directly present those exact pending questions to the human (alongside any co-occurring blockers or findings) so they can answer without inspecting artifacts themselves.
 - If it is a technical failure (for example, `report.decisions` is empty with only `missing_tasks`, `prerequisites`, `blockers`, `external_review` failure, or a null `report`; or a non-decision stage blocker such as `missing_input`, `environment_unavailable`, `verification_failed`, or `unknown_state`; or a Git/hook/runtime failure), report the stuck node, concrete failure details, and available recovery options — never misreport a pure technical failure as requiring a human product decision.
-- After resolving the block and resuming the run (`archon workflow resume <run-id>`) or launching a linked child run (`continue-review` / `jump`), wait in the foreground or immediately re-attach the session-wakeup listener before ending the turn.
+- After resolving the block and resuming the run (`archon workflow resume <run-id>`) or launching a linked child run (`continue-review` / `jump` / `switch-provider`), wait in the foreground or immediately re-attach the session-wakeup listener before ending the turn.
 
 Inspect that checkout with `git status`, including staged work and any uncommitted journal entry. Do not roll back a draft or start another approval. If a reviewer reports a transient transport failure, the review agent retries just that task twice, with 2s and 4s delays, not another findings round. This policy applies inside a functioning review agent; if Archon cannot launch that agent at all, fix the provider/environment and use `archon workflow resume <run-id>` (re-attaching the listener if detached). Never silently substitute a model.
 
@@ -148,6 +148,34 @@ python3 "$driver" jump --run "$run_id" --to U5:implement \
 - For direct human execution, `--authorized-by "<human>"` may be passed alone (or both actor flags omitted for anonymous `direct-human`). An agent acting on a human's explicit instruction must inspect `jump-context` first, show the human the target stage, skipped modules, preserved commits, and `skipped_by_human` semantics, and pass `--context "$token"`, distinct `--authorized-by "<human>"` and `--executed-by "<agent>"`, and the human's actual `--reason`. Generic “continue”, “retry”, earlier plan approval, or subagent messages do not authorize a jump.
 - `jump` writes a single-use parent-run claim and private jump runtime under `<git-dir>/execute-plan-jumps/<jump-id>/` (preserving the parent run, its pinned snapshot, and all prior commits untouched; if the parent run is `paused`, it abandons the paused slot before launching the linked jump run).
 - In `intake`, the linked run makes a deterministic Git audit commit (`execute-plan: jump to <target> (skipped_by_human)`) that records `skipped_by_human` in `<name>-code-review.md` and `<name>-plan-modules.md` — never marking skipped modules `Completed` and never fabricating verification or review receipts. The jump commit becomes the clean `base` for the target module (`U5`), so `U5` and all subsequent modules run normal implementation, verification, code review, fixes, and whole-plan integration review.
+
+### Switch execution provider/model and resume safely
+
+When a stopped or paused run cannot continue on its current provider (for example, OpenAI subscription quota exhaustion mid-review) and the human explicitly authorizes switching to another Archon-supported provider, model, and reasoning effort for the unfinished work, keep the three settings strictly separate:
+
+| Setting | Example | Owner |
+| --- | --- | --- |
+| Stage method | `ce-work`, `ce-code-review` | `execute-plan` config & method adapter |
+| Execution route | Archon `pi` + `openai/gpt-6.3-astra` (medium) -> native `agy` adapter + `gemini-4-neon-high` (high) | Archon provider integration, selected by `execute-plan` for this run only |
+| Independent review peer | Antigravity selected by CE | CE review policy |
+
+From the **root** of the stopped run's isolated worktree, using the current installed `scripts/execute_plan.py`:
+
+```sh
+python3 "$driver" switch-context --run "$run_id" \
+  --provider agy --model gemini-4-neon-high --effort high --scope remaining
+
+python3 "$driver" switch-provider --run "$run_id" --context "$token" \
+  --authorized-by "<human>" --executed-by "<agent>" \
+  --reason "OpenAI subscription quota exhausted; use native Gemini 4 Neon High for remaining work."
+```
+
+- `switch-context` is strictly read-only. It diagnoses the stop (distinguishing `quota_exhausted` — showing a reset time only when the provider supplied one — from `transient_disconnect`, `invalid_response`, `adapter_unavailable`, and `human_decision_required`), reports `old`, `requested`, `resolved`, and `observed` route values separately, and runs capability preflight across all remaining stages (`--scope remaining`, which covers all unfinished model-backed stages including subsequent modules, fixes, re-reviews, and final integration review without altering repo config, global Archon defaults, or other projects).
+- Preflight strictly distinguishes standalone CLI reachability (`cli_reachable`, e.g., a working `agy` binary on `PATH`) from Archon workflow adapter availability (`workflow_adapter_available`). A working standalone CLI does not register an Archon workflow provider. A missing adapter, missing model, unsupported effort, or adapter lacking structured output / required stage tool permissions fails preflight cleanly with actionable instructions, leaves the parent resumable, issues no token, and **never** silently substitutes `xhigh`, another provider, or the original model. Pass `--probe` only when explicitly authorizing a minimal synthetic billable probe request.
+- `switch-provider` binds the single-use `--context` token to the exact stopped attempt, checkout identity, `HEAD`, index, worktree digest, authoritative journal-free patch digest, scope, remaining review rounds, and selected route. Any change invalidates the token. A shared exclusive claim + launch lock guarantees at most one child run even under concurrent requests; if a process crashes immediately after claiming, retrying with the same `--context` token either locates the already-launched child or recovers and completes the exact pending transition without discarding edits.
+- Dirty or uncertain implementation checkouts must go through `stage-status` / `resume-stage` first. At a blocked code review, the authoritative journal-free patch (`execute-plan-review.diff`) and compatible completed partial role results are preserved under their original model provenance (with `execute-plan-switch-evidence.json` naming reusable vs rerun roles) without counting an interrupted attempt as a new findings round. At a stopped fix, accepted findings (`fix-receipt`) and non-protected edits are preserved and run through the normal verification and commit gates. Human plan acceptance (`accepted_by_human`), `skipped_by_human` records, prior commits, module order, and round limits are preserved without skipping any module or issuing a second plan approval.
+- If the new primary execution route coincides with the configured independent review peer (for example, `agy` / `gemini-4-neon-high` coinciding with an `antigravity` peer), `switch-context` flags peer independence reassessment and `execute-plan` rejects any `external_review.status == "completed"` receipt claiming same-model/same-provider independence (requiring either a genuinely independent alternative peer, an authorized `local_fallback` recorded as `本地替代，未获独立跨模型回执`, or blocking when independent coverage is mandatory).
+- After dispatch, `switch-provider` verifies the child run's routing and first provider event, recording the audit trail and proof in `<git-dir>/execute-plan-switches/<switch-id>/`. If execution still routes to the old or wrong provider, it cancels the child run and stops with a routing error rather than consuming more quota. When running detached, re-attach the watcher with `watch-run --run <child-run-id>`.
 
 ### Recover a blocked review receipt
 

@@ -704,7 +704,7 @@ class RunWatchUnitTests(unittest.TestCase):
 
     def test_skill_doc_contains_version_and_background_notification_contract(self):
         text = (SKILL / 'SKILL.md').read_text(encoding='utf-8')
-        self.assertRegex(text, r'version:\s*"0\.6\.0"')
+        self.assertRegex(text, r'version:\s*"0\.7\.0"')
         self.assertIn('### Waiting and background notifications', text)
         self.assertIn('archon workflow wait <run-id> --json', text)
         self.assertIn('does **not** count as notification', text)

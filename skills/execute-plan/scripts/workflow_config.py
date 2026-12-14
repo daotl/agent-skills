@@ -17,7 +17,11 @@ LOOP_NODES = {
     'code_review': 'review_code',
     'final_review': 'final_review',
 }
+VALID_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')
 WORKFLOW_SUBPATH = Path('.archon') / 'workflows' / 'execute-plan.yaml'
+
+_TOP_ROUTE_KEY_RE = re.compile(r'^(provider|model|effort):\s*(.*?)\s*$')
+_SAFE_ROUTE_SCALAR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,199}$')
 
 _NODE_ID_RE = re.compile(r'^(\s*)-\s+id:\s*[\'"]?([A-Za-z0-9_-]+)[\'"]?(?:\s+#.*)?\s*$')
 _LOOP_GROUP_RE = re.compile(r'^(\s*)loop_group:(?:\s+&([^\s#]+))?(?:\s+#.*)?\s*$')
@@ -35,6 +39,72 @@ def _require(condition, message):
 
 def valid_limit(value):
     return type(value) is int and 1 <= value <= MAX_SAFE_ITERATIONS
+
+
+def valid_effort(value):
+    return isinstance(value, str) and value in VALID_EFFORTS
+
+
+def _yaml_safe_scalar(value, label):
+    _require(isinstance(value, str) and bool(value.strip()), f'invalid {label}: must be a non-empty string')
+    clean = value.strip()
+    _require(bool(_SAFE_ROUTE_SCALAR_RE.fullmatch(clean)),
+             f'invalid {label} {value!r}: contains unsupported characters')
+    return clean
+
+
+def read_workflow_route(text):
+    """Read top-level provider, model, and effort declarations from execute-plan.yaml (if any)."""
+    route = {'provider': None, 'model': None, 'effort': None}
+    for raw in text.splitlines():
+        if raw.startswith(('inputs:', 'nodes:')):
+            break
+        m = _TOP_ROUTE_KEY_RE.match(raw)
+        if m:
+            val = m[2].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            route[m[1]] = val or None
+    return route
+
+
+def read_pinned_route(workflows_dir):
+    root = Path(workflows_dir)
+    workflow = root / WORKFLOW_SUBPATH
+    cur = root
+    for part in WORKFLOW_SUBPATH.parts:
+        cur = cur / part
+        _require(not cur.is_symlink(), f'missing pinned workflow {workflow}')
+    _require(workflow.is_file(), f'missing pinned workflow {workflow}')
+    return read_workflow_route(workflow.read_text(encoding='utf-8'))
+
+
+def render_workflow_route(text, route):
+    """Inject or replace top-level provider, model, and optional effort in a pinned workflow YAML snapshot."""
+    _require(isinstance(route, dict), 'workflow route override must be a mapping')
+    provider = _yaml_safe_scalar(route.get('provider'), 'provider')
+    model = _yaml_safe_scalar(route.get('model'), 'model')
+    effort = route.get('effort')
+    if effort is not None:
+        _require(valid_effort(effort),
+                 f'unsupported effort {effort!r}; expected one of: {", ".join(VALID_EFFORTS)}')
+
+    lines = text.splitlines(keepends=True)
+    header_end = None
+    out = []
+    for idx, raw in enumerate(lines):
+        if header_end is None and raw.startswith(('inputs:', 'nodes:')):
+            header_end = len(out)
+        if header_end is None and _TOP_ROUTE_KEY_RE.match(raw.rstrip('\r\n')):
+            continue
+        out.append(raw)
+    _require(header_end is not None, 'execute-plan.yaml is missing top-level inputs/nodes section')
+
+    route_lines = [f'provider: {provider}\n', f'model: {model}\n']
+    if effort is not None:
+        route_lines.append(f'effort: {effort}\n')
+    out[header_end:header_end] = route_lines
+    return ''.join(out)
 
 
 def validate_config_keys(cfg, config_path=DEFAULT_CONFIG_PATH):
@@ -304,7 +374,7 @@ def read_pinned_limit(workflows_dir, node_id, missing_error=None):
     return read_workflow_max_iterations(workflow.read_text(encoding='utf-8'), node_id)
 
 
-def render_workflow_yaml(text, limits, *, extra_nodes=None):
+def render_workflow_yaml(text, limits, *, extra_nodes=None, route=None):
     replacements = {LOOP_NODES[key]: limits[key] for key in LOOP_SECTIONS}
     if extra_nodes:
         replacements.update(extra_nodes)
@@ -312,21 +382,28 @@ def render_workflow_yaml(text, limits, *, extra_nodes=None):
         _require(valid_limit(value),
                  f'max_iterations must be an integer between 1 and {MAX_SAFE_ITERATIONS}')
     _, updated = _scan_loop_iterations(text, tuple(replacements), replacements)
+    if route is not None:
+        updated = render_workflow_route(updated, route)
     return updated
 
 
 def build_pinned_runtime(home, templates, workflows, snapshot, limits, *,
-                         extra_nodes=None, rewrite=True, env=None, run_fn=subprocess.run):
-    """Assemble a private runtime snapshot, optionally rewrite loop limits, and validate with Archon."""
+                         extra_nodes=None, route=None, rewrite=True, env=None, run_fn=subprocess.run):
+    """Assemble a private runtime snapshot, optionally rewrite loop limits/route, and validate with Archon."""
     snapshot.mkdir()
     shutil.copy2(home / 'SKILL.md', snapshot)
     for src, name in ((home / 'scripts', 'scripts'), (templates, 'templates'), (workflows, 'assets')):
         shutil.copytree(src, snapshot / name, ignore=shutil.ignore_patterns('__pycache__'))
-    if rewrite:
+    if rewrite or route is not None:
         workflow_file = snapshot / 'assets' / WORKFLOW_SUBPATH
         workflow_file.chmod(workflow_file.stat().st_mode | 0o200)
         workflow_file.write_text(
-            render_workflow_yaml(workflow_file.read_text(encoding='utf-8'), limits, extra_nodes=extra_nodes),
+            render_workflow_yaml(
+                workflow_file.read_text(encoding='utf-8'),
+                limits,
+                extra_nodes=extra_nodes,
+                route=route,
+            ),
             encoding='utf-8',
         )
     run_fn(['archon', 'validate', 'workflows', 'execute-plan', '--workflow-source', str(snapshot / 'assets')],

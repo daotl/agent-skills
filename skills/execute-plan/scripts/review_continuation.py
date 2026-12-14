@@ -118,10 +118,22 @@ def _exhausted_code_failure(run, record, parent_home, completed_count, stored_pa
     require(isinstance(loop_rounds, list), eligible)
     if first == 'modules.review_code':
         if stored_parent is not None:
-            require(stored_parent.get('target_kind') == 'module', eligible)
             if stored_parent.get('_kind') == 'jump':
+                require(stored_parent.get('target_kind') == 'module', eligible)
                 max_outer = completed_count - stored_parent['prior_resolved_count'] + 1
+            elif stored_parent.get('_kind') == 'switch':
+                mode = stored_parent.get('resume_mode')
+                if mode == 'switch_module_review':
+                    parent_resolved = len(stored_parent.get('completed') or {}) + len(stored_parent.get('skipped') or {})
+                    max_outer = completed_count - parent_resolved
+                elif mode == 'switch_module_implement':
+                    max_outer = completed_count - stored_parent['prior_resolved_count'] + 1
+                elif mode in ('normal', 'switch_sizing'):
+                    max_outer = completed_count + 1
+                else:
+                    raise ValueError(eligible)
             else:
+                require(stored_parent.get('target_kind') == 'module', eligible)
                 parent_resolved = len(stored_parent['completed']) + len(stored_parent.get('skipped') or {})
                 max_outer = completed_count - parent_resolved
             require(max_outer >= 1, eligible)
@@ -316,6 +328,12 @@ def inspect_run(d, run_id, add_rounds):
             or (failure['node_id'] == 'final_review' and stored_parent['target_kind'] == 'final')
         )
         used_rounds = (stored_parent['used_rounds'] + prior_limit) if same_continued_scope else prior_limit
+    elif stored_parent is not None and stored_parent.get('_kind') == 'switch':
+        same_switched_scope = (
+            (failure['node_id'] == 'continued_module_review' and stored_parent.get('resume_mode') == 'switch_module_review')
+            or (failure['node_id'] == 'final_review' and stored_parent.get('resume_mode') == 'switch_final')
+        )
+        used_rounds = (stored_parent.get('used_rounds', 0) + prior_limit) if same_switched_scope else prior_limit
     else:
         used_rounds = prior_limit
 

@@ -89,6 +89,26 @@ def versions(kind, scope, report):
     lines = [f'Versions: execute-plan {version()}', 'Review skills: ' + ('; '.join(used(report)) or 'none reported')]
     if kind == 'code' and file_for('implemented').exists() and load('implemented')[0] == scope:
         lines.append('Implementation skills: ' + ('; '.join(load('implemented')[1]) or 'none reported'))
+    if os.environ.get('ARTIFACTS_DIR') and file_for('switch').exists():
+        sw = load('switch')
+        res = sw.get('resolved_route') or {}
+        old = sw.get('old_route') or {}
+        auth = sw.get('authorization') or {}
+        route_str = f"{res.get('provider') or 'unknown'}/{res.get('model') or 'unknown'}"
+        details = []
+        if res.get('effort'):
+            details.append(f"effort={res['effort']}")
+        if sw.get('switch_id'):
+            details.append(f"switch_id={sw['switch_id']}")
+        if auth.get('authorized_by'):
+            details.append(f"authorized_by={pm.collapse(auth['authorized_by'])}")
+        if old.get('provider') or old.get('model'):
+            details.append(f"prior={old.get('provider') or 'unknown'}/{old.get('model') or 'unknown'}")
+        suffix = f" ({'; '.join(details)})" if details else ''
+        lines.append(f'Execution route: {route_str}{suffix}')
+    role_line = format_role_routes(report)
+    if role_line:
+        lines.append(role_line)
     ext_line = format_external_review(report)
     if ext_line:
         lines.append(ext_line)
@@ -118,7 +138,53 @@ def canonical_report(report):
             out.pop('external_review')
         elif isinstance(ext, dict):
             out['external_review'] = {k: v for k, v in ext.items() if k in ('status', 'usable_receipt') or v is not None}
+    if 'role_routes' in out and out['role_routes'] is None:
+        out.pop('role_routes')
     return out
+
+
+def validate_role_routes(role_routes):
+    if role_routes is None:
+        return None
+    require(isinstance(role_routes, list), 'role_routes must be a list of role provenance objects')
+    normalized = []
+    for entry in role_routes:
+        require(isinstance(entry, dict), 'each role_routes entry must be a JSON object')
+        extra = set(entry) - {'role', 'provider', 'model', 'effort', 'reused'}
+        require(not extra, f'unexpected role_routes fields: {", ".join(sorted(extra))}')
+        role = entry.get('role')
+        require(isinstance(role, str) and bool(role.strip()), 'role_routes entry requires non-empty role')
+        for k in ('provider', 'model', 'effort'):
+            val = entry.get(k)
+            if val is not None:
+                require(isinstance(val, str) and bool(val.strip()), f'role_routes.{k} must be a non-empty string')
+        if 'reused' in entry and entry['reused'] is not None:
+            require(type(entry['reused']) is bool, 'role_routes.reused must be a boolean')
+        normalized.append({
+            'role': pm.collapse(role),
+            'provider': pm.collapse(entry['provider']) if entry.get('provider') else None,
+            'model': pm.collapse(entry['model']) if entry.get('model') else None,
+            'effort': pm.collapse(entry['effort']) if entry.get('effort') else None,
+            'reused': entry.get('reused'),
+        })
+    return normalized
+
+
+def format_role_routes(report):
+    entries = report.get('role_routes') if isinstance(report, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return None
+    parts = []
+    for e in entries:
+        if not isinstance(e, dict) or not e.get('role'):
+            continue
+        route = f"{e.get('provider') or 'unknown'}/{e.get('model') or 'unknown'}"
+        if e.get('effort'):
+            route += f"@{e['effort']}"
+        if e.get('reused') is True:
+            route += ' [reused]'
+        parts.append(f"{pm.collapse(e['role'])}={route}")
+    return f"Role routes: {'; '.join(parts)}" if parts else None
 
 
 def validate_external_review_shape(ext):
@@ -560,14 +626,18 @@ def init():
     startup = os.environ.get('INPUTS_STARTUP')
     continuation = os.environ.get('INPUTS_CONTINUATION')
     jump = os.environ.get('INPUTS_JUMP')
-    require(sum(bool(x) for x in (startup, continuation, jump)) <= 1,
-            'startup acceptance, review continuation, and stage jump cannot be combined')
+    switch = os.environ.get('INPUTS_SWITCH')
+    require(sum(bool(x) for x in (startup, continuation, jump, switch)) <= 1,
+            'startup acceptance, review continuation, stage jump, and provider switch cannot be combined')
     if continuation:
         from review_continuation import seed_continuation
         return seed_continuation(sys.modules[__name__], plan, rev, continuation)
     if jump:
         from stage_jump import seed_jump
         return seed_jump(sys.modules[__name__], plan, rev, jump)
+    if switch:
+        from provider_switch import seed_switch
+        return seed_switch(sys.modules[__name__], plan, rev, switch)
     require(head() == rev and git('branch', '--show-current') == branch(plan, rev), 'not the approved checkout')
     require(not dirty(), 'dirty start')
     store('plan', str(plan))
@@ -593,8 +663,14 @@ def resolved_modules(scopes=None):
 
 def run_mode():
     require_branch()
+    active_linked = [k for k in ('jump', 'continuation', 'switch') if file_for(k).exists()]
+    require(len(active_linked) <= 1, 'continuation, jump, and switch cannot be active together')
+    if file_for('switch').exists():
+        mode = load('switch').get('resume_mode')
+        require(mode in ('normal', 'switch_sizing', 'switch_module_implement', 'switch_module_review', 'switch_final'),
+                'invalid switch resume mode')
+        return mode
     if file_for('jump').exists():
-        require(not file_for('continuation').exists(), 'continuation and jump cannot both be active')
         kind = load('jump').get('target_kind')
         require(kind in ('module', 'final'), 'invalid jump target kind')
         return 'jump_module' if kind == 'module' else 'jump_final'
@@ -607,6 +683,11 @@ def run_mode():
 
 def advance_continued():
     require_branch()
+    if file_for('switch').exists():
+        sw = load('switch')
+        require(sw.get('resume_mode') == 'switch_module_review' and isinstance(sw.get('active_scope'), str),
+                'continued advance requires a module review switch')
+        return advance(sw['active_scope'])
     require(file_for('continuation').exists(), 'not a review continuation run')
     cont = load('continuation')
     require(cont.get('target_kind') == 'module', 'continued advance requires a module continuation')
@@ -618,6 +699,16 @@ def modules_route():
     partition = load('partition')
     scopes = [','.join(group['refs']) for group in partition['modules']]
     resolved = resolved_modules(scopes)
+    if file_for('switch').exists():
+        sw = load('switch')
+        mode = sw.get('resume_mode')
+        if mode == 'switch_module_review':
+            require(sw['active_scope'] in load('completed'),
+                    'switched module has not completed with a clean review')
+        elif mode == 'switch_final':
+            require(list(resolved) == scopes, 'final switch requires all modules to be resolved')
+            return 'skip'
+        return 'run' if len(resolved) < len(scopes) else 'skip'
     if file_for('jump').exists():
         jump = load('jump')
         if jump.get('target_kind') == 'module':
@@ -689,6 +780,12 @@ def require_canonical_plan(rev):
 
 
 def sizing_base():
+    if file_for('switch').exists() and load('switch').get('resume_mode') == 'switch_sizing':
+        sw = load('switch')
+        require(head() == sw.get('reviewed_sha_for_sizing'),
+                'switch sizing HEAD no longer matches reviewed plan commit')
+        sd.check_blocking_before_stage(sys.modules[__name__], {'scope': 'partition'}, stage_prefix='size_modules')
+        return head()
     require(committed_plan_result() in ('clean', 'accepted_by_human'), 'plan review has not concluded')
     sd.check_blocking_before_stage(sys.modules[__name__], {'scope': 'partition'}, stage_prefix='size_modules')
     return head()
@@ -831,6 +928,20 @@ def final_scope():
         require(not dirty() and head() == cont['head']
                 and file_for('verified').exists() and load('verified') == ['final-plan', ctx['base'], head()],
                 'final continuation checkout does not match verified HEAD')
+        sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
+        git('merge-base', '--is-ancestor', last_boundary, 'HEAD')
+        return 'required'
+    if (len(scopes) > 1 and file_for('switch').exists()
+            and load('switch').get('resume_mode') == 'switch_final'
+            and file_for('scope').exists() and load('scope') == ctx):
+        sw = load('switch')
+        if (sw.get('first_unfinished_stage', '').endswith('.fix_code')
+                and file_for('fix-receipt').exists() and not _has_pending_code_commit()):
+            _matching_fix_receipt()
+            git('merge-base', '--is-ancestor', last_boundary, 'HEAD')
+            return 'required'
+        require(not dirty() and head() == sw['head'],
+                'final switch checkout does not match authorized HEAD')
         sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
         git('merge-base', '--is-ancestor', last_boundary, 'HEAD')
         return 'required'
@@ -1016,6 +1127,12 @@ def code_route():
         if fix_cp is not None and not _has_pending_code_commit():
             _matching_fix_receipt()
             return 'fix'
+        if (file_for('switch').exists()
+                and load('switch').get('first_unfinished_stage', '').endswith('.fix_code')
+                and file_for('fix-receipt').exists()
+                and not _has_pending_code_commit()):
+            _matching_fix_receipt()
+            return 'fix'
     if file_for('code-commit').exists():
         resume_code_commit()
         if committed_code_result() == 'clean':
@@ -1097,6 +1214,8 @@ def workflow_stage(name):
                 'redo reviews. Return the supplied report from execute-plan-replacement.json in ARTIFACTS_DIR; '
                 'return its report field exactly. If a new blocker arises, report it instead; the gate will stop.')
     method = stage(name)
+    from provider_switch import stage_switch_note
+    sw_note = stage_switch_note(sys.modules[__name__], name)
     if name == 'implement' and file_for('scope').exists():
         ctx = load('scope')
         if isinstance(ctx, dict) and ctx.get('scope') != 'final-plan':
@@ -1106,15 +1225,17 @@ def workflow_stage(name):
                 method = method + adapted['prompt_note']
         resume_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'implement')
         if resume_cp is not None:
-            return method + sd.resume_prompt_note(resume_cp)
+            return method + sd.resume_prompt_note(resume_cp) + sw_note
+        return method + sw_note
     if name == 'fix' and file_for('scope').exists():
         ctx = load('scope')
         fix_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'fix_code')
         if fix_cp is not None:
-            return method + sd.resume_prompt_note(fix_cp)
+            return method + sd.resume_prompt_note(fix_cp) + sw_note
         sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
+        return method + sw_note
     if name not in ('plan_review', 'code_review'):
-        return method
+        return method + sw_note
     return (method + '\nFor a transient transport failure or a missing agent response, retry only that task, '
             'at most twice (wait 2s then 4s). Keep completed task receipts only for identical content, scope '
             'and model configuration; if uncertain, review again. Do not switch models. Do not retry quota '
@@ -1124,7 +1245,7 @@ def workflow_stage(name):
             f'mark an authorized local fallback as "{LOCAL_FALLBACK_NOTE}"). '
             'List unfinished reviewer/scope pairs with reasons in missing_tasks, human questions in decisions, '
             'and unmet environment conditions in prerequisites. Use empty arrays when none; report all '
-            'simultaneous issues.')
+            'simultaneous issues.' + sw_note)
 
 
 def inspected_changes():
@@ -1170,6 +1291,8 @@ def recovery_context(action=None, *, allow_code_fixes=False):
             review_patch(scope['base'], record['sha'], write=True)
             return None
         context.append(review_patch(scope['base'], record['sha']))
+    if file_for('switch').exists():
+        context.append({'execution_route': load('switch').get('resolved_route')})
     return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
 
 
@@ -1210,7 +1333,7 @@ def _supply_review(token, report):
     require(token == recovery_context(), 'review inputs changed; review the current draft again')
     require(isinstance(report, dict), 'replacement review must be a JSON object')
     fields = {'coverage_complete', 'findings', 'blockers', 'missing_tasks', 'decisions', 'prerequisites', 'summary', 'skills'}
-    optional_fields = {'external_review'}
+    optional_fields = {'external_review', 'role_routes'}
     missing, extra = fields - report.keys(), report.keys() - (fields | optional_fields)
     require(not missing, f'missing replacement fields: {", ".join(sorted(missing))}')
     require(not extra, f'unexpected replacement fields: {", ".join(sorted(extra))}')
@@ -1369,9 +1492,24 @@ def review_receipt(kind, reviewed, report):
 def validate_report(report):
     require(isinstance(report, dict), 'invalid review receipt')
     ext = validate_external_review_shape(report['external_review']) if 'external_review' in report else None
+    if 'role_routes' in report:
+        validate_role_routes(report['role_routes'])
     if ext is not None and ext['status'] == 'failed':
         detail = (ext.get('failure_reason') or '').strip() or ext.get('failure_class') or 'unknown reason'
         raise ValueError(f'external review failed without usable receipt: {detail}')
+    if ext is not None and os.environ.get('ARTIFACTS_DIR') and file_for('switch').exists():
+        sw = load('switch')
+        active_route = sw.get('resolved_route')
+        if ext['status'] == 'completed' and isinstance(active_route, dict):
+            from provider_switch import routes_coincide
+            peer_desc = {'provider': ext.get('provider') or ext.get('route'), 'route': ext.get('route')}
+            require(not routes_coincide(active_route, peer_desc),
+                    'external review cannot be marked completed when peer coincides with active execution route; '
+                    'use a genuinely independent peer or record local_fallback/failed')
+        elif ext['status'] == 'local_fallback':
+            peer_elig = sw.get('peer_eligibility') if isinstance(sw.get('peer_eligibility'), dict) else {}
+            require(not peer_elig.get('require_independent_peer'),
+                    'independent cross-model coverage is mandatory; local_fallback cannot satisfy strict peer policy')
     require(not any(report.get(k) for k in ('missing_tasks', 'decisions', 'prerequisites')),
             'review incomplete or blocked')
     require(report.get('coverage_complete') is True and report.get('blockers') == [], 'review incomplete or blocked; inspect Archon output')
@@ -1718,6 +1856,9 @@ if __name__ == '__main__':
         elif command in ('jump-context', 'jump'):
             from stage_jump import dispatch as jump_dispatch
             value = jump_dispatch(sys.modules[__name__], command, *sys.argv[2:])
+        elif command in ('switch-context', 'switch-provider'):
+            from provider_switch import dispatch as switch_dispatch
+            value = switch_dispatch(sys.modules[__name__], command, *sys.argv[2:])
         elif command in ('inspect-run', 'watch-run'):
             from run_watch import dispatch as watch_dispatch
             value = watch_dispatch(command, *sys.argv[2:])

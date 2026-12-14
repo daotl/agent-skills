@@ -5,6 +5,7 @@ inputs:
   startup: {required: false, description: Digest of the explicit pre-review acceptance in the private worktree Git directory}
   continuation: {required: false, description: Continuation identifier in the private worktree Git directory}
   jump: {required: false, description: Human-authorized stage jump identifier in the private worktree Git directory}
+  switch: {required: false, description: Human-authorized provider switch identifier in the private worktree Git directory}
   rev: {required: true, description: Exact approved commit}
   home: {required: true, description: Absolute path of the execute-plan skill directory that holds the driver}
 # Each prompt states the rules of its step. The preceding *_method node prints HOW to do the step:
@@ -84,7 +85,9 @@ nodes:
           trigger_rule: none_failed_min_one_success
           bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" plan-loop-result
   - id: sizing_base
-    depends_on: [review_plan]
+    depends_on: [review_plan, run_mode]
+    trigger_rule: none_failed_min_one_success
+    when: "$run_mode.output == 'normal' || $run_mode.output == 'switch_sizing'"
     bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" sizing-base
   - id: size_modules
     depends_on: [sizing_base]
@@ -115,7 +118,7 @@ nodes:
       printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" prepare "$rev"
   - id: continued_module_review
     depends_on: [run_mode]
-    when: "$run_mode.output == 'continue_module'"
+    when: "$run_mode.output == 'continue_module' || $run_mode.output == 'switch_module_review'"
     loop_group:
       max_iterations: 10
       until_bash: 'result=$code_result.output; test "$result" = clean'

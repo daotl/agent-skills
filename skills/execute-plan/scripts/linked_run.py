@@ -20,6 +20,7 @@ _UNSET = object()
 
 CONT_DIR_NAME = 'execute-plan-continuations'
 JUMP_DIR_NAME = 'execute-plan-jumps'
+SWITCH_DIR_NAME = 'execute-plan-switches'
 CHILD_RUN_LOCK_NAME = 'execute-plan-child-runs.lock'
 CHILD_ID_RE = re.compile(r'^[0-9a-f]{16,64}$')
 IMMUTABLE_CONT_KEYS = (
@@ -31,6 +32,11 @@ IMMUTABLE_JUMP_KEYS = (
     'jump_id', 'parent_run_id', 'root_run_id', 'target', 'target_kind',
     'target_scope', 'target_stage', 'skipped_modules', 'from_head',
     'original_limits', 'has_modules_state', 'prior_resolved_count',
+)
+IMMUTABLE_SWITCH_KEYS = (
+    'switch_id', 'parent_run_id', 'root_run_id', 'scope', 'resume_mode',
+    'first_unfinished_stage', 'head', 'original_limits', 'has_modules_state',
+    'requested_route', 'resolved_route',
 )
 ABANDON_TIMEOUT_SECONDS = 30
 
@@ -77,15 +83,18 @@ def parent_claim_path(gitdir, dir_name, parent_run_id):
     return by_parent / f'{parent_run_id}.json'
 
 
-def require_unclaimed(gitdir, parent_run_id):
+def require_unclaimed(gitdir, parent_run_id, *, ignore_switch_id=None):
     for dir_name, kind_label, id_key, child_noun in (
         (JUMP_DIR_NAME, 'stage jump', 'jump_id', 'child run'),
         (CONT_DIR_NAME, 'continuation', 'continuation_id', 'continuation run'),
+        (SWITCH_DIR_NAME, 'provider switch', 'switch_id', 'switched run'),
     ):
         claim = parent_claim_path(gitdir, dir_name, parent_run_id)
         if claim.exists() or claim.is_symlink():
             existing = read_json_file(claim, required=True, label=f'{kind_label} claim')
             cid = existing.get(id_key, 'unknown') if isinstance(existing, dict) else 'unknown'
+            if dir_name == SWITCH_DIR_NAME and ignore_switch_id is not None and cid == ignore_switch_id:
+                continue
             raise ValueError(
                 f'run {parent_run_id} already has a {kind_label} ({cid}); inspect that {child_noun} instead'
             )
@@ -105,8 +114,9 @@ def publish_claim(claim_path, claim_bytes, *, already_claimed_message):
 def resolve_parent_runtime(gitdir, inputs, source):
     cont_id = inputs.get('continuation')
     jump_id = inputs.get('jump')
-    require(not (cont_id is not None and jump_id is not None),
-            'parent run cannot combine continuation and jump inputs')
+    switch_id = inputs.get('switch')
+    require(sum(x is not None for x in (cont_id, jump_id, switch_id)) <= 1,
+            'parent run cannot combine continuation, jump, and switch inputs')
     if cont_id is not None:
         require(isinstance(cont_id, str) and bool(CHILD_ID_RE.fullmatch(cont_id)),
                 'invalid parent continuation identifier')
@@ -119,6 +129,12 @@ def resolve_parent_runtime(gitdir, inputs, source):
         rel = Path(JUMP_DIR_NAME) / jump_id / 'runtime'
         expected_home = no_symlink_components(gitdir, rel)
         parent_kind, parent_child_id = 'jump', jump_id
+    elif switch_id is not None:
+        require(isinstance(switch_id, str) and bool(CHILD_ID_RE.fullmatch(switch_id)),
+                'invalid parent switch identifier')
+        rel = Path(SWITCH_DIR_NAME) / switch_id / 'runtime'
+        expected_home = no_symlink_components(gitdir, rel)
+        parent_kind, parent_child_id = 'switch', switch_id
     else:
         expected_home = no_symlink_components(gitdir, Path('execute-plan-runtime'))
         parent_kind, parent_child_id = 'original', None
@@ -137,12 +153,13 @@ def validate_limits_dict(limits, *, label='parent run metadata'):
 
 
 def validate_parent_chain(gitdir, parent_home, artifacts, parent_kind, parent_child_id, run_id):
-    """Cross-verify parent continuation/jump artifact against its private stored record."""
+    """Cross-verify parent continuation/jump/switch artifact against its private stored record."""
     parent_cont = read_artifact(artifacts, 'continuation', required=False)
     parent_jump = read_artifact(artifacts, 'jump', required=False)
+    parent_switch = read_artifact(artifacts, 'switch', required=False)
     if parent_kind == 'original':
-        require(parent_cont is None and parent_jump is None,
-                'unexpected continuation or jump artifact on non-linked run')
+        require(parent_cont is None and parent_jump is None and parent_switch is None,
+                'unexpected continuation, jump, or switch artifact on non-linked run')
         original_limits = {
             'plan_review': wc.read_pinned_limit(parent_home / 'assets', 'review_plan'),
             'code_review': wc.read_pinned_limit(parent_home / 'assets', 'review_code'),
@@ -151,15 +168,22 @@ def validate_parent_chain(gitdir, parent_home, artifacts, parent_kind, parent_ch
         return run_id, original_limits, None
 
     if parent_kind == 'continuation':
-        artifact, other_artifact, other_kind = parent_cont, parent_jump, 'jump'
+        artifact = parent_cont
+        other_artifacts = [('jump', parent_jump), ('switch', parent_switch)]
         dir_name, id_key, immutable_keys = CONT_DIR_NAME, 'continuation_id', IMMUTABLE_CONT_KEYS
     elif parent_kind == 'jump':
-        artifact, other_artifact, other_kind = parent_jump, parent_cont, 'continuation'
+        artifact = parent_jump
+        other_artifacts = [('continuation', parent_cont), ('switch', parent_switch)]
         dir_name, id_key, immutable_keys = JUMP_DIR_NAME, 'jump_id', IMMUTABLE_JUMP_KEYS
+    elif parent_kind == 'switch':
+        artifact = parent_switch
+        other_artifacts = [('continuation', parent_cont), ('jump', parent_jump)]
+        dir_name, id_key, immutable_keys = SWITCH_DIR_NAME, 'switch_id', IMMUTABLE_SWITCH_KEYS
     else:
         raise ValueError(f'unknown parent kind: {parent_kind}')
 
-    require(other_artifact is None, f'unexpected {other_kind} artifact on {parent_kind} run')
+    for other_kind, other_artifact in other_artifacts:
+        require(other_artifact is None, f'unexpected {other_kind} artifact on {parent_kind} run')
     require(isinstance(artifact, dict) and artifact.get(id_key) == parent_child_id,
             f'parent {parent_kind} artifact mismatch')
     stored = read_json_file(
@@ -352,10 +376,15 @@ def trusted_code_log_blob(d, artifacts, plan, active_scope, current_base, head, 
     baseline_treeish = current_base
     if (active_scope
             and isinstance(stored_parent, dict)
-            and stored_parent.get('_kind') == 'continuation'
-            and stored_parent.get('target_kind') == 'module'
-            and stored_parent.get('scope') == active_scope
-            and stored_parent.get('base') == current_base):
+            and (
+                (stored_parent.get('_kind') == 'continuation'
+                 and stored_parent.get('target_kind') == 'module'
+                 and stored_parent.get('scope') == active_scope
+                 and stored_parent.get('base') == current_base)
+                or (stored_parent.get('_kind') == 'switch'
+                    and stored_parent.get('active_scope') == active_scope
+                    and stored_parent.get('base') == current_base)
+            )):
         cont_head = stored_parent.get('head')
         if (isinstance(cont_head, str) and REV_RE.fullmatch(cont_head)
                 and subprocess.run(['git', 'merge-base', '--is-ancestor', current_base, cont_head],
