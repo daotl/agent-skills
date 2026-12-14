@@ -29,6 +29,7 @@ import workflow_config as wc
 
 
 CONT_DIR_NAME = 'execute-plan-continuations'
+JUMP_DIR_NAME = 'execute-plan-jumps'
 _CONT_ID_RE = re.compile(r'^[0-9a-f]{16,64}$')
 _POS_INT_RE = re.compile(r'^[1-9][0-9]*$')
 _OUTER_ITER_RE = re.compile(r'at iteration ([1-9][0-9]*)\b')
@@ -36,6 +37,11 @@ _IMMUTABLE_PARENT_KEYS = (
     'continuation_id', 'parent_run_id', 'root_run_id', 'target_kind', 'scope',
     'base', 'head', 'prior_limit', 'used_rounds', 'additional_rounds',
     'new_total_budget', 'original_limits', 'has_modules_state',
+)
+_IMMUTABLE_JUMP_KEYS = (
+    'jump_id', 'parent_run_id', 'root_run_id', 'target', 'target_kind',
+    'target_scope', 'target_stage', 'skipped_modules', 'from_head',
+    'original_limits', 'has_modules_state', 'prior_resolved_count',
 )
 
 
@@ -126,24 +132,42 @@ def _require_unclaimed(gitdir, parent_run_id):
         raise ValueError(
             f'run {parent_run_id} already has a continuation ({cid}); inspect that continuation run instead'
         )
+    jump_claim = _no_symlink_components(gitdir, Path(JUMP_DIR_NAME) / 'by-parent') / f'{parent_run_id}.json'
+    if jump_claim.exists() or jump_claim.is_symlink():
+        existing = _read_json_file(jump_claim, required=True, label='stage jump claim')
+        jid = existing.get('jump_id', 'unknown') if isinstance(existing, dict) else 'unknown'
+        raise ValueError(
+            f'run {parent_run_id} already has a stage jump ({jid}); inspect that child run instead'
+        )
 
 
 def _resolve_parent_runtime(gitdir, inputs, source):
-    if 'continuation' in inputs and inputs['continuation'] is not None:
+    has_cont = 'continuation' in inputs and inputs['continuation'] is not None
+    has_jump = 'jump' in inputs and inputs['jump'] is not None
+    require(not (has_cont and has_jump), 'parent run cannot combine continuation and jump inputs')
+    if has_cont:
         cont_id = inputs['continuation']
         require(isinstance(cont_id, str) and bool(_CONT_ID_RE.fullmatch(cont_id)),
                 'invalid parent continuation identifier')
         rel = Path(CONT_DIR_NAME) / cont_id / 'runtime'
         expected_home = _no_symlink_components(gitdir, rel)
+        parent_link = ('continuation', cont_id)
+    elif has_jump:
+        jump_id = inputs['jump']
+        require(isinstance(jump_id, str) and bool(_CONT_ID_RE.fullmatch(jump_id)),
+                'invalid parent jump identifier')
+        rel = Path(JUMP_DIR_NAME) / jump_id / 'runtime'
+        expected_home = _no_symlink_components(gitdir, rel)
+        parent_link = ('jump', jump_id)
     else:
-        cont_id = None
         expected_home = _no_symlink_components(gitdir, Path('execute-plan-runtime'))
+        parent_link = (None, None)
     home = absolute(inputs['home'])
     origin = absolute(source['origin'])
     require(home == expected_home and origin == expected_home / 'assets',
             'run was not dispatched from a pinned runtime in this worktree')
     require((home / 'scripts' / 'execute_plan.py').is_file(), 'pinned parent runtime is incomplete')
-    return home, cont_id
+    return home, parent_link
 
 
 def _validate_limits_dict(limits):
@@ -152,11 +176,14 @@ def _validate_limits_dict(limits):
             'invalid original review limits in continuation metadata')
 
 
-def _validate_parent_chain(gitdir, parent_home, artifacts, parent_cont_id, run_id):
-    """Cross-verify parent continuation artifact against the private stored record."""
+def _validate_parent_chain(gitdir, parent_home, artifacts, parent_link, run_id):
+    """Cross-verify parent continuation/jump artifact against its private stored record."""
+    link_kind, link_id = parent_link
     parent_cont = _read_artifact(artifacts, 'continuation', required=False)
-    if parent_cont_id is None:
-        require(parent_cont is None, 'unexpected continuation artifact on non-continuation run')
+    parent_jump = _read_artifact(artifacts, 'jump', required=False)
+    if link_kind is None:
+        require(parent_cont is None and parent_jump is None,
+                'unexpected continuation or jump artifact on non-continuation run')
         original_limits = {
             'plan_review': wc.read_pinned_limit(parent_home / 'assets', 'review_plan'),
             'code_review': wc.read_pinned_limit(parent_home / 'assets', 'review_code'),
@@ -164,10 +191,26 @@ def _validate_parent_chain(gitdir, parent_home, artifacts, parent_cont_id, run_i
         }
         return run_id, original_limits, None
 
-    require(isinstance(parent_cont, dict) and parent_cont.get('continuation_id') == parent_cont_id,
+    if link_kind == 'jump':
+        require(parent_cont is None, 'unexpected continuation artifact on jump run')
+        require(isinstance(parent_jump, dict) and parent_jump.get('jump_id') == link_id,
+                'parent jump artifact mismatch')
+        stored_jump = _read_json_file(
+            _no_symlink_components(gitdir, Path(JUMP_DIR_NAME) / link_id / 'record.json'),
+            required=True, label='parent jump record',
+        )
+        require(isinstance(stored_jump, dict), 'invalid stored parent jump record')
+        for key in _IMMUTABLE_JUMP_KEYS:
+            require(key in stored_jump and parent_jump.get(key) == stored_jump[key],
+                    f'parent jump {key} disagrees with stored jump record')
+        _validate_limits_dict(stored_jump['original_limits'])
+        return stored_jump['root_run_id'], dict(stored_jump['original_limits']), {'_kind': 'jump', **stored_jump}
+
+    require(parent_jump is None, 'unexpected jump artifact on continuation run')
+    require(isinstance(parent_cont, dict) and parent_cont.get('continuation_id') == link_id,
             'parent continuation artifact mismatch')
     stored_parent = _read_json_file(
-        _no_symlink_components(gitdir, Path(CONT_DIR_NAME) / parent_cont_id / 'record.json'),
+        _no_symlink_components(gitdir, Path(CONT_DIR_NAME) / link_id / 'record.json'),
         required=True, label='parent continuation record',
     )
     require(isinstance(stored_parent, dict), 'invalid stored parent continuation record')
@@ -180,7 +223,7 @@ def _validate_parent_chain(gitdir, parent_home, artifacts, parent_cont_id, run_i
             and stored_parent['new_total_budget'] == stored_parent['used_rounds'] + stored_parent['additional_rounds'],
             'invalid round accounting in stored parent continuation record')
     require(isinstance(stored_parent.get('completed'), dict), 'invalid completed map in stored parent continuation record')
-    return stored_parent['root_run_id'], dict(stored_parent['original_limits']), stored_parent
+    return stored_parent['root_run_id'], dict(stored_parent['original_limits']), {'_kind': 'continuation', **stored_parent}
 
 
 def _validate_parent_recovery(d, artifacts, reviewed_sha):
@@ -232,7 +275,11 @@ def _exhausted_code_failure(run, record, parent_home, completed_count, stored_pa
     if first == 'modules.review_code':
         if stored_parent is not None:
             require(stored_parent.get('target_kind') == 'module', eligible)
-            max_outer = completed_count - len(stored_parent['completed'])
+            if stored_parent.get('_kind') == 'jump':
+                max_outer = completed_count - stored_parent['prior_resolved_count'] + 1
+            else:
+                parent_resolved = len(stored_parent['completed']) + len(stored_parent.get('skipped') or {})
+                max_outer = completed_count - parent_resolved
             require(max_outer >= 1, eligible)
         else:
             max_outer = completed_count + 1
@@ -301,7 +348,7 @@ def _canonical_plan_matches(plan, reviewed_sha, head):
             'working plan text differs from reviewed Git blob; inspect the checkout')
 
 
-def _validate_partition(d, rev, partition, completed, head):
+def _validate_partition(d, rev, partition, completed, skipped, head):
     require(isinstance(partition, dict) and isinstance(partition.get('reviewed_sha'), str)
             and bool(REV_RE.fullmatch(partition['reviewed_sha'])),
             'invalid parent partition metadata')
@@ -330,20 +377,35 @@ def _validate_partition(d, rev, partition, completed, head):
     d.git('merge-base', '--is-ancestor', base_sha, head)
 
     require(isinstance(completed, dict), 'invalid parent completed map')
-    completed_keys = list(completed)
-    require(len(completed_keys) <= len(scopes) and completed_keys == scopes[:len(completed_keys)],
+    require(isinstance(skipped, dict), 'invalid parent skipped map')
+    require(not (set(completed) & set(skipped)), 'parent run marks module(s) as both completed and skipped_by_human')
+    resolved = {}
+    for scope in scopes:
+        if scope in completed:
+            done_sha = completed[scope]
+            require(isinstance(done_sha, str) and bool(REV_RE.fullmatch(done_sha)),
+                    f'invalid completed commit for {scope}')
+            resolved[scope] = done_sha
+        elif scope in skipped:
+            entry = skipped[scope]
+            require(isinstance(entry, dict)
+                    and entry.get('status') == pm.SKIPPED_STATUS
+                    and isinstance(entry.get('jump_commit'), str) and bool(REV_RE.fullmatch(entry['jump_commit'])),
+                    f'invalid skipped_by_human entry for {scope}')
+            resolved[scope] = entry['jump_commit']
+        else:
+            break
+    require(len(resolved) == len(completed) + len(skipped),
             'parent completed modules do not match partition prefix')
     prev_sha = base_sha
-    for done_scope, done_sha in completed.items():
-        require(isinstance(done_sha, str) and bool(REV_RE.fullmatch(done_sha)),
-                f'invalid completed commit for {done_scope}')
+    for done_scope, done_sha in resolved.items():
         d.git('merge-base', '--is-ancestor', prev_sha, done_sha)
         d.git('merge-base', '--is-ancestor', done_sha, head)
         prev_sha = done_sha
-    return groups, scopes, completed_keys
+    return groups, scopes, resolved
 
 
-def _validate_modules_state(artifacts, plan, rev, partition, groups, scopes, completed, head):
+def _validate_modules_state(artifacts, plan, rev, partition, groups, scopes, completed, skipped, head):
     modules_state = _read_artifact(artifacts, 'modules-state', required=False)
     modules_path = plan.with_name(plan.stem + '-modules.md')
     require(not modules_path.is_symlink(), 'symlinked modules status file')
@@ -367,6 +429,11 @@ def _validate_modules_state(artifacts, plan, rev, partition, groups, scopes, com
         if scope in completed:
             require(mod.get('status') == 'completed' and isinstance(mod.get('reviewed_sha'), str),
                     f'modules status state disagrees with completed module {scope}')
+        elif scope in skipped:
+            require(mod.get('status') == pm.SKIPPED_STATUS
+                    and mod.get('reviewed_sha') is None
+                    and mod.get('verification') is None,
+                    f'modules status state disagrees with skipped_by_human module {scope}')
         else:
             require(mod.get('status') == 'pending',
                     f'modules status state marks unfinished module {scope} as completed')
@@ -383,7 +450,7 @@ def _validate_modules_state(artifacts, plan, rev, partition, groups, scopes, com
 
 def inspect_run(d, run_id, add_rounds):
     """Validate all continuation preconditions and return (context_dict, internal_state)."""
-    run, record, cwd, gitdir, common, project_id, artifacts, inputs, (parent_home, parent_cont_id) = resolve_failed_run(
+    run, record, cwd, gitdir, common, project_id, artifacts, inputs, (parent_home, parent_link) = resolve_failed_run(
         run_id,
         failed_message='run is not stopped in failed state',
         missing_marker_message='missing run artifact run: execute-plan-run.json',
@@ -405,23 +472,27 @@ def inspect_run(d, run_id, add_rounds):
     require(plan_art == str(plan), 'parent plan artifact disagrees with run inputs')
     partition = _read_artifact(artifacts, 'partition', required=True)
     completed = _read_artifact(artifacts, 'completed', required=True)
+    skipped = _read_artifact(artifacts, 'skipped', required=False)
+    if skipped is None:
+        skipped = {}
     head = d.head()
-    groups, scopes, completed_keys = _validate_partition(d, rev, partition, completed, head)
+    groups, scopes, resolved = _validate_partition(d, rev, partition, completed, skipped, head)
+    resolved_keys = list(resolved)
     _validate_parent_recovery(d, artifacts, partition['reviewed_sha'])
 
     root_run_id, original_limits, stored_parent = _validate_parent_chain(
-        gitdir, parent_home, artifacts, parent_cont_id, run_id
+        gitdir, parent_home, artifacts, parent_link, run_id
     )
     target_kind, prior_limit, failure = _exhausted_code_failure(
-        run, record, parent_home, len(completed_keys), stored_parent
+        run, record, parent_home, len(resolved_keys), stored_parent
     )
 
     scope_ctx = _read_artifact(artifacts, 'scope', required=True)
     if target_kind == 'module':
-        idx = len(completed_keys)
+        idx = len(resolved_keys)
         require(idx < len(groups), 'no unfinished module to continue')
         previous = scopes[idx - 1] if idx else None
-        expected_base = completed[previous] if idx else d.partition_base(partition)
+        expected_base = resolved[previous] if idx else d.partition_base(partition)
         group = groups[idx]
         expected_scope = {
             'scope': scopes[idx],
@@ -433,7 +504,7 @@ def inspect_run(d, run_id, add_rounds):
         }
         remaining_modules = scopes[idx + 1:]
     else:
-        require(len(groups) > 1 and completed_keys == scopes,
+        require(len(groups) > 1 and resolved_keys == scopes,
                 'final review continuation requires all modules to be completed')
         expected_scope = {
             'scope': 'final-plan',
@@ -441,7 +512,7 @@ def inspect_run(d, run_id, add_rounds):
             'plan': str(plan),
             'review_plan': str(plan),
         }
-        d.git('merge-base', '--is-ancestor', completed[scopes[-1]], head)
+        d.git('merge-base', '--is-ancestor', resolved[scopes[-1]], head)
         remaining_modules = []
 
     require(scope_ctx == expected_scope, 'parent scope artifact disagrees with expected review scope')
@@ -479,7 +550,7 @@ def inspect_run(d, run_id, add_rounds):
                 'current HEAD already has a recorded review entry')
 
     modules_state, has_modules_state = _validate_modules_state(
-        artifacts, plan, rev, partition, groups, scopes, completed, head
+        artifacts, plan, rev, partition, groups, scopes, completed, skipped, head
     )
 
     implemented = _read_artifact(artifacts, 'implemented', required=False)
@@ -501,7 +572,7 @@ def inspect_run(d, run_id, add_rounds):
             require(verification == expected_v,
                     'parent verification artifact disagrees with last committed findings verification')
 
-    if stored_parent is not None:
+    if stored_parent is not None and stored_parent.get('_kind') == 'continuation':
         same_continued_scope = (
             failure['node_id'] == 'continued_module_review'
             or (failure['node_id'] == 'final_review' and stored_parent['target_kind'] == 'final')
@@ -531,6 +602,7 @@ def inspect_run(d, run_id, add_rounds):
         'additional_rounds': add_rounds,
         'original_limits': original_limits,
         'completed': completed,
+        'skipped': skipped,
         'partition': partition,
         'code_commit': code_commit,
         'failure': failure,
@@ -566,7 +638,8 @@ def inspect_run(d, run_id, add_rounds):
         'additional_rounds': add_rounds,
         'new_total_budget': new_total_budget,
         'original_limits': original_limits,
-        'completed_modules': completed_keys,
+        'completed_modules': list(completed),
+        'skipped_modules': list(skipped),
         'remaining_modules': remaining_modules,
         'completed_at': failure['completed_at'],
         'conditions': conditions,
@@ -579,6 +652,7 @@ def inspect_run(d, run_id, add_rounds):
         'runs_dir': artifacts.parent,
         'partition': partition,
         'completed': completed,
+        'skipped': skipped,
         'scope_ctx': scope_ctx,
         'verified': verified,
         'implemented': implemented,
@@ -670,6 +744,7 @@ def continue_review(d, args):
                 'original_limits': ctx['original_limits'],
                 'partition': state['partition'],
                 'completed': state['completed'],
+                'skipped': state['skipped'],
                 'scope_ctx': state['scope_ctx'],
                 'verified': state['verified'],
                 'implemented': state['implemented'],
@@ -778,6 +853,8 @@ def seed_continuation(d, plan, rev, cont_id):
     if not d.file_for('continuation').exists():
         d.store('partition', record['partition'])
         d.store('completed', record['completed'])
+        if record.get('skipped'):
+            d.store('skipped', record['skipped'])
         d.store('scope', record['scope_ctx'])
         d.store('verified', record['verified'])
         if record.get('implemented') is not None:

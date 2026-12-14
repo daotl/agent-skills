@@ -10,6 +10,7 @@ from journal_commit import require_safe_file
 
 PARTITION_SUBJECT = 'plan modules: record partition'
 MODULES_FILTER_ERROR = 'Git filter changes module status evidence; inspect attributes'
+SKIPPED_STATUS = 'skipped_by_human'
 
 
 def _require(condition, message):
@@ -43,6 +44,14 @@ def review_link(journal_name, scope, reviewed, *, short_label=False):
     if short_label:
         return f'[code-review]({target})'
     return f'[{journal_name} ({inline_code(f"{scope} @ {reviewed[:12]}")})]({target})'
+
+
+def audit_link(journal_name, heading, *, short_label=False, display_label=None):
+    target = f'./{journal_name}#{gfm_anchor(heading)}'
+    if short_label:
+        return f'[skip-audit]({target})'
+    label = display_label or heading
+    return f'[{journal_name} ({inline_code(label)})]({target})'
 
 
 def _valid_checks(ran):
@@ -163,6 +172,56 @@ def record_completion(state, scope, reviewed, verification):
     return updated
 
 
+def record_skip(state, skipped_scopes, skip_info):
+    """Record human-authorized skipped_by_human status without claiming verification or review passed."""
+    _require(isinstance(skipped_scopes, list) and bool(skipped_scopes), 'skipped_scopes must be a non-empty list')
+    _require(isinstance(skip_info, dict)
+             and isinstance(skip_info.get('head'), str) and bool(skip_info['head'].strip())
+             and isinstance(skip_info.get('target'), str) and bool(skip_info['target'].strip())
+             and isinstance(skip_info.get('authorized_by'), str) and bool(skip_info['authorized_by'].strip())
+             and isinstance(skip_info.get('executed_by'), str) and bool(skip_info['executed_by'].strip())
+             and isinstance(skip_info.get('execution'), str) and bool(skip_info['execution'].strip())
+             and isinstance(skip_info.get('reason'), str) and bool(skip_info['reason'].strip())
+             and isinstance(skip_info.get('log_heading'), str) and bool(skip_info['log_heading'].strip()),
+             'invalid skip audit metadata')
+    updated = copy.deepcopy(state)
+    normalized = {
+        'status': SKIPPED_STATUS,
+        'head': skip_info['head'],
+        'target': collapse(skip_info['target']),
+        'authorized_by': collapse(skip_info['authorized_by']),
+        'executed_by': collapse(skip_info['executed_by']),
+        'execution': collapse(skip_info['execution']),
+        'reason': collapse(skip_info['reason']),
+        'log_heading': skip_info['log_heading'],
+    }
+    if isinstance(skip_info.get('jump_id'), str) and skip_info['jump_id'].strip():
+        normalized['jump_id'] = skip_info['jump_id'].strip()
+    if isinstance(skip_info.get('parent_run_id'), str) and skip_info['parent_run_id'].strip():
+        normalized['parent_run_id'] = skip_info['parent_run_id'].strip()
+    if isinstance(skip_info.get('recorded_at'), str) and skip_info['recorded_at'].strip():
+        normalized['recorded_at'] = skip_info['recorded_at'].strip()
+
+    by_scope = {m['scope']: m for m in updated['modules']}
+    for scope in skipped_scopes:
+        _require(scope in by_scope, f'unknown module scope for skip update: {scope}')
+        mod = by_scope[scope]
+        _require(mod.get('status') == 'pending', f'module {scope} cannot be marked {SKIPPED_STATUS} from status {mod.get("status")!r}')
+        mod['status'] = SKIPPED_STATUS
+        mod['reviewed_sha'] = None
+        mod['verification'] = None
+        mod['skip'] = dict(normalized)
+    return updated
+
+
+def _format_skip_actor(skip):
+    auth = skip['authorized_by']
+    exec_by = skip['executed_by']
+    if skip.get('execution') == 'on-behalf' and exec_by != auth:
+        return f'{inline_code(auth)} (executed by {inline_code(exec_by)})'
+    return f'{inline_code(auth)} ({skip.get("execution", "direct-human")})'
+
+
 def render_run(state):
     lines = []
     if state['include_title']:
@@ -186,6 +245,11 @@ def render_run(state):
             status = 'Completed'
             sha_cell = inline_code(mod['reviewed_sha'][:12])
             log_cell = table_cell(review_link(state['code_journal'], mod['scope'], mod['reviewed_sha'], short_label=True))
+        elif mod['status'] == SKIPPED_STATUS:
+            skip = mod['skip']
+            status = inline_code(SKIPPED_STATUS)
+            sha_cell = '—'
+            log_cell = table_cell(audit_link(state['code_journal'], skip['log_heading'], short_label=True))
         else:
             status = 'Pending'
             sha_cell = '—'
@@ -195,13 +259,28 @@ def render_run(state):
         lines.append('')
         lines.append(f"### {i}. {mod['scope']}")
         lines.append('')
-        lines.append(f"- Status: {'Completed' if mod['status'] == 'completed' else 'Pending'}")
+        if mod['status'] == 'completed':
+            lines.append('- Status: Completed')
+        elif mod['status'] == SKIPPED_STATUS:
+            lines.append(f'- Status: {inline_code(SKIPPED_STATUS)} (human-authorized jump; not verified or code-reviewed)')
+        else:
+            lines.append('- Status: Pending')
         lines.append(f"- Reason: {mod['reason']}")
         lines.append(f"- Acceptance: {mod['acceptance']}")
         if mod['status'] == 'completed':
             lines.append(f"- Reviewed commit: {inline_code(mod['reviewed_sha'])}")
             lines.append(f"- Verification: {format_verification(mod['verification'])}")
             lines.append(f"- Review log: {review_link(state['code_journal'], mod['scope'], mod['reviewed_sha'])}")
+        elif mod['status'] == SKIPPED_STATUS:
+            skip = mod['skip']
+            lines.append(
+                f"- Skip authorization: {_format_skip_actor(skip)}; "
+                f"target: {inline_code(skip['target'])}; commit at jump: {inline_code(skip['head'])}"
+            )
+            lines.append(f"- Skip reason: {skip['reason']}")
+            short_head = skip['head'][:12]
+            display = f"jump to {skip['target']} @ {short_head}"
+            lines.append(f"- Audit log: {audit_link(state['code_journal'], skip['log_heading'], display_label=display)}")
     lines.append('')
     lines.append('### Whole-plan acceptance')
     lines.append('')
@@ -230,16 +309,29 @@ def render_with_prior(state, prior_blob, error):
     return prefix + render_run(state).encode()
 
 
-def prepare_update(path, state, reviewed, scope, verification):
-    """Validate committed modules file against run state and compute next content and state."""
+def _validate_committed_modules(path, state, rev):
     require_safe_file(path, 'unsafe or missing modules file', required=True)
-    prior = subprocess.check_output(['git', 'cat-file', 'blob', f'{reviewed}:{path}'])
+    prior = subprocess.check_output(['git', 'cat-file', 'blob', f'{rev}:{path}'])
     working = path.read_bytes()
     _require(working == prior or working.replace(b'\r\n', b'\n') == prior,
              'working modules file differs from committed state')
     mismatch = 'committed modules file differs from recorded run state'
     expected_prior = render_with_prior(state, prior, mismatch)
     _require(prior == expected_prior, mismatch)
+    return prior
+
+
+def prepare_update(path, state, reviewed, scope, verification):
+    """Validate committed modules file against run state and compute next content and state."""
+    prior = _validate_committed_modules(path, state, reviewed)
     next_state = record_completion(state, scope, reviewed, verification)
+    content = prior[:state['prefix_len']] + render_run(next_state).encode()
+    return content, next_state
+
+
+def prepare_skip_update(path, state, head_sha, skipped_scopes, skip_info):
+    """Validate committed modules file against run state and record skipped_by_human entries."""
+    prior = _validate_committed_modules(path, state, head_sha)
+    next_state = record_skip(state, skipped_scopes, skip_info)
     content = prior[:state['prefix_len']] + render_run(next_state).encode()
     return content, next_state

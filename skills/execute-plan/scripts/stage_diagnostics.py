@@ -414,9 +414,10 @@ def determine_resume_from(d, stage, observed, *, category=None):
         return 'final_review.code_review'
 
     completed = d.load('completed') if d.file_for('completed').exists() else {}
-    if name in completed:
+    skipped = d.skipped_modules() if hasattr(d, 'skipped_modules') else {}
+    if name in completed or name in skipped:
         partition = d.load('partition')
-        if len(completed) < len(partition['modules']):
+        if len(completed) + len(skipped) < len(partition['modules']):
             return 'modules.select'
         return 'final_review.code_review' if len(partition['modules']) > 1 else 'done'
 
@@ -1174,6 +1175,7 @@ def stage_status(d):
     pending_recovery = d.load('recovery') if d.file_for('recovery').exists() else None
     scope = _active_scope(d)
     completed = d.load('completed') if d.file_for('completed').exists() else {}
+    skipped = d.skipped_modules() if hasattr(d, 'skipped_modules') else {}
     raw_verified = d.load('verified') if d.file_for('verified').exists() else None
     verified = (
         raw_verified
@@ -1188,6 +1190,7 @@ def stage_status(d):
         'plan_review_completed': _plan_review_done(d),
         'partition_completed': d.file_for('partition').exists(),
         'completed_modules': list(completed.keys()),
+        'skipped_modules': list(skipped.keys()),
         'active_module': scope.get('scope') if scope else None,
         'verified': verified,
         'observed_git': observed,
@@ -1336,17 +1339,20 @@ def prepare_stage_resume(d, *, resume_from=None, note=None):
     if target in ('modules.select', 'modules.next_module'):
         _require(d.file_for('partition').exists(), 'module partition has not completed')
         _require(not observed['dirty'], f'working tree must be clean before resuming {target}')
-        completed = d.load('completed') if d.file_for('completed').exists() else {}
         partition = d.load('partition')
+        scopes = [','.join(g['refs']) for g in partition['modules']]
+        resolved = d.resolved_modules(scopes) if hasattr(d, 'resolved_modules') else (
+            d.load('completed') if d.file_for('completed').exists() else {}
+        )
         if target == 'modules.select':
-            _require(scope_ctx is None or scope_ctx.get('scope') in completed,
+            _require(scope_ctx is None or scope_ctx.get('scope') in resolved,
                      'cannot resume modules.select while an unfinished module scope is active')
-            _require(len(completed) < len(partition['modules']), 'all modules are already completed')
+            _require(len(resolved) < len(partition['modules']), 'all modules are already completed')
         else:
             _require(scope_ctx is not None and scope_ctx.get('scope') != 'final-plan',
                      'modules.next_module requires an active module scope')
             name, base = scope_ctx['scope'], scope_ctx['base']
-            _require(name not in completed, f'module {name} is already completed')
+            _require(name not in resolved, f'module {name} is already completed or skipped')
             _require(d.file_for('clean').exists() and d.load('clean') == [name, base, observed['head']],
                      'missing clean review receipt at HEAD for modules.next_module')
         d.file_for('stage-resume').unlink(missing_ok=True)
@@ -1356,16 +1362,18 @@ def prepare_stage_resume(d, *, resume_from=None, note=None):
     _require(scope_ctx is not None, 'no active module scope; inspect stage-status before resuming')
     scope, base = scope_ctx['scope'], scope_ctx['base']
     _require(observed['base_is_ancestor'], 'HEAD is not descended from module base; inspect the checkout')
-    completed = d.load('completed') if d.file_for('completed').exists() else {}
+    partition = d.load('partition') if d.file_for('partition').exists() else None
+    scopes = [','.join(g['refs']) for g in partition['modules']] if partition else []
+    resolved = d.resolved_modules(scopes) if (partition and hasattr(d, 'resolved_modules')) else (
+        d.load('completed') if d.file_for('completed').exists() else {}
+    )
 
     if target.startswith('final_review.'):
-        partition = d.load('partition')
-        scopes = [','.join(g['refs']) for g in partition['modules']]
-        _require(scope == 'final-plan' and list(completed) == scopes,
+        _require(scope == 'final-plan' and list(resolved) == scopes,
                  'final_review resume requires active final-plan scope with all modules completed')
     elif target.startswith('modules.'):
         _require(scope != 'final-plan', 'module resume target cannot be used during final-plan review')
-        _require(scope not in completed, f'module {scope} is already completed; cannot resume it')
+        _require(scope not in resolved, f'module {scope} is already completed or skipped; cannot resume it')
 
     if target == 'modules.verified':
         _require(not d.pending_review('code'), 'cannot resume verified while a blocked code review is pending; use recovery-context and supply-review')

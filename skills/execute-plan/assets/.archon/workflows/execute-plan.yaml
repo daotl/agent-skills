@@ -4,6 +4,7 @@ inputs:
   plan: {required: true, description: Committed repository-relative plan path}
   startup: {required: false, description: Digest of the explicit pre-review acceptance in the private worktree Git directory}
   continuation: {required: false, description: Continuation identifier in the private worktree Git directory}
+  jump: {required: false, description: Human-authorized stage jump identifier in the private worktree Git directory}
   rev: {required: true, description: Exact approved commit}
   home: {required: true, description: Absolute path of the execute-plan skill directory that holds the driver}
 # Each prompt states the rules of its step. The preceding *_method node prints HOW to do the step:

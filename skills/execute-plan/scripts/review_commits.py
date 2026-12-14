@@ -302,8 +302,8 @@ def resume_plan_prepare(d, intent):
 def commit_review(d, path, entry, message, reviewed, plan_result=None, *, code_scope=None, accepted=None,
                   verification=None):
     legacy_no_modules = (
-        d.file_for('continuation').exists()
-        and d.load('continuation').get('has_modules_state') is False
+        ((d.file_for('continuation').exists() and d.load('continuation').get('has_modules_state') is False)
+         or (d.file_for('jump').exists() and d.load('jump').get('has_modules_state') is False))
         and not d.file_for('modules-state').exists()
         and not d.modules_journal().exists()
     )

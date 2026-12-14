@@ -531,10 +531,15 @@ def init():
     plan, rev = plan_path(os.environ['INPUTS_PLAN']), os.environ['INPUTS_REV']
     startup = os.environ.get('INPUTS_STARTUP')
     continuation = os.environ.get('INPUTS_CONTINUATION')
-    require(not (startup and continuation), 'startup acceptance and review continuation cannot be combined')
+    jump = os.environ.get('INPUTS_JUMP')
+    require(sum(bool(x) for x in (startup, continuation, jump)) <= 1,
+            'startup acceptance, review continuation, and stage jump cannot be combined')
     if continuation:
         from review_continuation import seed_continuation
         return seed_continuation(sys.modules[__name__], plan, rev, continuation)
+    if jump:
+        from stage_jump import seed_jump
+        return seed_jump(sys.modules[__name__], plan, rev, jump)
     require(head() == rev and git('branch', '--show-current') == branch(plan, rev), 'not the approved checkout')
     require(not dirty(), 'dirty start')
     store('plan', str(plan))
@@ -545,8 +550,41 @@ def init():
     return str(plan)
 
 
+def skipped_modules():
+    return load('skipped') if file_for('skipped').exists() else {}
+
+
+def resolved_modules(scopes=None):
+    """Return ordered map of resolved (completed or skipped_by_human) module scope -> boundary SHA."""
+    completed = load('completed')
+    skipped = skipped_modules()
+    require(not (set(completed) & set(skipped)), 'module cannot be both completed and skipped_by_human')
+    if scopes is None:
+        scopes = [','.join(group['refs']) for group in load('partition')['modules']]
+    resolved = {}
+    for scope in scopes:
+        if scope in completed:
+            resolved[scope] = completed[scope]
+        elif scope in skipped:
+            entry = skipped[scope]
+            require(isinstance(entry, dict) and entry.get('status') == pm.SKIPPED_STATUS
+                    and isinstance(entry.get('jump_commit'), str) and bool(entry['jump_commit']),
+                    f'invalid {pm.SKIPPED_STATUS} record for {scope}')
+            resolved[scope] = entry['jump_commit']
+        else:
+            break
+    require(len(resolved) == len(completed) + len(skipped),
+            'completed and skipped modules do not form a contiguous partition prefix')
+    return resolved
+
+
 def run_mode():
     require_branch()
+    if file_for('jump').exists():
+        require(not file_for('continuation').exists(), 'continuation and jump cannot both be active')
+        kind = load('jump').get('target_kind')
+        require(kind in ('module', 'final'), 'invalid jump target kind')
+        return 'jump_module' if kind == 'module' else 'jump_final'
     if not file_for('continuation').exists():
         return 'normal'
     kind = load('continuation').get('target_kind')
@@ -565,16 +603,27 @@ def advance_continued():
 def modules_route():
     require_branch()
     partition = load('partition')
-    completed = load('completed')
     scopes = [','.join(group['refs']) for group in partition['modules']]
+    resolved = resolved_modules(scopes)
+    if file_for('jump').exists():
+        jump = load('jump')
+        if jump.get('target_kind') == 'module':
+            target_scope = jump.get('target_scope')
+            require(target_scope in scopes, 'jump target module is not in partition')
+            target_idx = scopes.index(target_scope)
+            require(len(resolved) >= target_idx, 'jump skipped modules are not resolved')
+            return 'run' if len(resolved) < len(scopes) else 'skip'
+        require(jump.get('target_kind') == 'final' and list(resolved) == scopes,
+                'final jump requires all modules to be resolved')
+        return 'skip'
     if file_for('continuation').exists():
         cont = load('continuation')
         if cont.get('target_kind') == 'module':
-            require(cont['scope'] in completed, 'continued module has not completed with a clean review')
+            require(cont['scope'] in load('completed'), 'continued module has not completed with a clean review')
         else:
-            require(cont.get('target_kind') == 'final' and list(completed) == scopes,
-                    'final continuation requires all modules to be completed')
-    return 'run' if len(completed) < len(scopes) else 'skip'
+            require(cont.get('target_kind') == 'final' and list(resolved) == scopes,
+                    'final continuation requires all modules to be resolved')
+    return 'run' if len(resolved) < len(scopes) else 'skip'
 
 
 INLINE_TOKEN = re.compile(
@@ -798,14 +847,15 @@ def prepare(proposal, rev):
 def select():
     require_branch()
     partition = load('partition')
-    completed = load('completed')
     groups = partition['modules']
-    i = len(completed)
+    scopes = [','.join(group['refs']) for group in groups]
+    resolved = resolved_modules(scopes)
+    i = len(resolved)
     require(i < len(groups), 'no unfinished module')
-    previous = ','.join(groups[i - 1]['refs']) if i else None
-    base = completed[previous] if i else partition_base(partition)
+    previous = scopes[i - 1] if i else None
+    base = resolved[previous] if i else partition_base(partition)
     group = groups[i]
-    ctx = {'scope': ','.join(group['refs']), 'reason': group['reason'], 'acceptance': group['acceptance'],
+    ctx = {'scope': scopes[i], 'reason': group['reason'], 'acceptance': group['acceptance'],
            'base': base, 'plan': load('plan'), 'review_plan': load('plan') if len(groups) == 1 else None}
     if file_for('scope').exists():
         saved = load('scope')
@@ -834,10 +884,14 @@ def select():
 def advance(scope):
     require_branch()
     modules = load('partition')['modules']
+    scopes = [','.join(group['refs']) for group in modules]
     completed = load('completed')
+    skipped = skipped_modules()
+    require(scope not in skipped, f'module {scope} was marked {pm.SKIPPED_STATUS} and cannot be advanced as completed')
+    resolved = resolved_modules(scopes)
     if scope not in completed:
-        index = len(completed)
-        require(index < len(modules) and scope == ','.join(modules[index]['refs']), 'unexpected module')
+        index = len(resolved)
+        require(index < len(modules) and scope == scopes[index], 'unexpected module')
         ctx = load('scope')
         require(ctx['scope'] == scope and not dirty(), 'not the active clean module')
         receipt = head()
@@ -848,7 +902,7 @@ def advance(scope):
         file_for('stage-resume').unlink(missing_ok=True)
         file_for('fix-receipt').unlink(missing_ok=True)
     # A replay returns that module's original result even if later modules advanced.
-    return 'done' if scope == ','.join(modules[-1]['refs']) else 'again'
+    return 'done' if scope == scopes[-1] else 'again'
 
 
 def _has_pending_code_commit():
@@ -861,22 +915,23 @@ def _has_pending_code_commit():
 def final_scope():
     require_branch()
     partition = load('partition')
-    completed = load('completed')
     scopes = [','.join(group['refs']) for group in partition['modules']]
-    require(list(completed) == scopes, 'modules not complete at their clean review commits')
+    resolved = resolved_modules(scopes)
+    require(list(resolved) == scopes, 'modules not complete at their clean review commits')
+    last_boundary = resolved[scopes[-1]]
     ctx = {'scope': 'final-plan', 'base': partition_base(partition), 'plan': load('plan'), 'review_plan': load('plan')}
     fix_cp = (sd.matching_stage_resume(sys.modules[__name__], ctx, 'fix_code')
               if len(scopes) > 1 and file_for('scope').exists() and load('scope') == ctx else None)
     if fix_cp is not None and not _has_pending_code_commit():
         _matching_fix_receipt()
-        git('merge-base', '--is-ancestor', completed[scopes[-1]], 'HEAD')
+        git('merge-base', '--is-ancestor', last_boundary, 'HEAD')
         return 'required'
     if len(scopes) > 1 and file_for('scope').exists() and load('scope') == ctx and file_for('code-commit').exists():
         resume_code_commit()
         committed_code_result()
         require(not dirty(), 'modules not complete at their clean review commits')
         sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
-        git('merge-base', '--is-ancestor', completed[scopes[-1]], 'HEAD')
+        git('merge-base', '--is-ancestor', last_boundary, 'HEAD')
         return 'required'
     if (len(scopes) > 1 and file_for('continuation').exists()
             and load('continuation').get('target_kind') == 'final'
@@ -886,9 +941,9 @@ def final_scope():
                 and file_for('verified').exists() and load('verified') == ['final-plan', ctx['base'], head()],
                 'final continuation checkout does not match verified HEAD')
         sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
-        git('merge-base', '--is-ancestor', completed[scopes[-1]], 'HEAD')
+        git('merge-base', '--is-ancestor', last_boundary, 'HEAD')
         return 'required'
-    require(not dirty() and head() == completed[scopes[-1]], 'modules not complete at their clean review commits')
+    require(not dirty() and head() == last_boundary, 'modules not complete at their clean review commits')
     if len(partition['modules']) == 1:
         return 'skip'
     sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
@@ -1752,6 +1807,9 @@ if __name__ == '__main__':
         elif command in ('continue-review-context', 'continue-review'):
             from review_continuation import dispatch as continue_dispatch
             value = continue_dispatch(sys.modules[__name__], command, *sys.argv[2:])
+        elif command in ('jump-context', 'jump'):
+            from stage_jump import dispatch as jump_dispatch
+            value = jump_dispatch(sys.modules[__name__], command, *sys.argv[2:])
         else:
             value = commands[command](*sys.argv[2:])
         if value is not None:

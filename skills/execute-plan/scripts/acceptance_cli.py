@@ -158,8 +158,8 @@ def stopped(run, record, artifacts, max_plan_rounds=None):
                 error_sha256=hashlib.sha256(error.encode()).hexdigest())
 
 
-def resolve_failed_run(run_id, *, failed_message, missing_marker_message=UNSUPPORTED,
-                       archon_fn=None, check_runtime=None):
+def resolve_run(run_id, *, allowed_statuses=('failed',), status_message=None,
+                missing_marker_message=UNSUPPORTED, archon_fn=None, check_runtime=None):
     """Resolve and validate common Archon run, worktree, project, and intake bindings."""
     call_archon = archon if archon_fn is None else archon_fn
     require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
@@ -180,13 +180,29 @@ def resolve_failed_run(run_id, *, failed_message, missing_marker_message=UNSUPPO
     project = absolute(projects[0]['default_cwd'])
     require(git_path(project, '--show-toplevel') == project and git_path(project, '--git-common-dir') == common,
             'run project and current repository differ')
-    require(run['status'] == 'failed', failed_message)
-    record = run['terminal_record']
-    require(isinstance(record, dict) and record['run_id'] == run_id and record['status'] == 'failed',
-            'no exact terminal failure record')
-    artifacts = absolute(record['artifacts']['root'])
-    require(artifacts == absolute(run['output_root']) / 'artifacts' / 'runs' / run_id and artifacts.is_dir(),
-            'run artifact root mismatch or missing')
+    status = run.get('status')
+    if status not in allowed_statuses:
+        if status == 'running':
+            pause_meta = run.get('metadata', {}).get('operator_pause')
+            if isinstance(pause_meta, dict) and pause_meta.get('requested'):
+                raise ValueError('run is still running (pause requested); wait until archon workflow status shows it paused')
+        raise ValueError(status_message or f'run status {status!r} is not eligible (expected {", ".join(allowed_statuses)})')
+    expected_artifacts = absolute(run['output_root']) / 'artifacts' / 'runs' / run_id
+    record = run.get('terminal_record')
+    if status == 'failed':
+        require(isinstance(record, dict) and record['run_id'] == run_id and record['status'] == 'failed',
+                'no exact terminal failure record')
+        artifacts = absolute(record['artifacts']['root'])
+        require(artifacts == expected_artifacts and artifacts.is_dir(), 'run artifact root mismatch or missing')
+    else:
+        if isinstance(record, dict):
+            require(record.get('run_id') == run_id and record.get('status') == status,
+                    'terminal record disagrees with run status')
+            rec_artifacts = (record.get('artifacts') or {}).get('root')
+            if rec_artifacts is not None:
+                require(absolute(rec_artifacts) == expected_artifacts, 'run artifact root mismatch or missing')
+        artifacts = expected_artifacts
+        require(artifacts.is_dir(), 'run artifact root mismatch or missing')
     marker = artifacts / 'execute-plan-run.json'
     require(marker.is_file() and not marker.is_symlink(), missing_marker_message)
     identity = json.loads(marker.read_text(encoding='utf-8'))
@@ -194,6 +210,19 @@ def resolve_failed_run(run_id, *, failed_message, missing_marker_message=UNSUPPO
             absolute(identity['workspace']) == cwd and absolute(identity['git_dir']) == gitdir and
             identity['rev'] == inputs['rev'] and identity['plan'] == inputs['plan'], 'run intake binding mismatch')
     return run, record, cwd, gitdir, common, projects[0]['id'], artifacts, inputs, runtime_info
+
+
+def resolve_failed_run(run_id, *, failed_message, missing_marker_message=UNSUPPORTED,
+                       archon_fn=None, check_runtime=None):
+    """Resolve and validate a failed Archon run and its worktree/project/intake bindings."""
+    return resolve_run(
+        run_id,
+        allowed_statuses=('failed',),
+        status_message=failed_message,
+        missing_marker_message=missing_marker_message,
+        archon_fn=archon_fn,
+        check_runtime=check_runtime,
+    )
 
 
 def resolve(run_id):
