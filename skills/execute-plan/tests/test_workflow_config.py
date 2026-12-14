@@ -13,6 +13,7 @@ from fixture_env import isolate_fixture_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d
+import stage_diagnostics as sd
 import workflow_config as wc
 
 
@@ -168,6 +169,93 @@ class WorkflowConfigUnitTest(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 wc.render_workflow_yaml(bad_yaml, {'plan_review': 4, 'code_review': 14, 'final_review': 7})
+
+    def test_is_protected_path_blocks_directory_symlinks_and_case_variants(self):
+        globs = ('secrets/**', 'config/prod/*.yaml', 'a/b*/c.txt', '*.env')
+        # Exact protected files, prefixes, directory/ancestor shadowing entries (with or without trailing slashes),
+        # and case variants.
+        for path in (
+            '.githooks',
+            '.githooks/',
+            '.githooks/pre-commit',
+            '.GitHooks',
+            '.GitHooks/',
+            '.GitHooks/pre-commit',
+            '.execute-plan',
+            '.execute-plan/',
+            '.execute-plan/config.toml',
+            '.Execute-Plan/Config.TOML',
+            'AGENTS.md',
+            'AGENTS.md/',
+            'agents.md',
+            'Agents.MD',
+            '.compound-engineering',
+            '.compound-engineering/',
+            '.compound-engineering/config.yaml',
+            '.Compound-Engineering',
+            '.Compound-Engineering/',
+            '.Compound-Engineering/config.yaml',
+            'docs',
+            'docs/',
+            'docs/plans',
+            'docs/plans/',
+            'docs/plans/feature-plan.md',
+            'Docs',
+            'Docs/',
+            'Docs/Plans',
+            'Docs/Plans/',
+            'Docs/Plans/other.md',
+            'secrets',
+            'secrets/',
+            'Secrets',
+            'Secrets/',
+            'Secrets/token.txt',
+            'config',
+            'config/',
+            'config/prod',
+            'config/prod/',
+            'Config/Prod/',
+            'Config/Prod/app.yaml',
+            'a',
+            'a/',
+            'A',
+            'a/b1/c.txt',
+            'A/B1/C.txt',
+            'LOCAL.ENV',
+        ):
+            with self.subTest(protected=path):
+                self.assertTrue(wc.is_protected_path(path, 'docs/plans/', globs))
+
+        # Sibling files, unrelated paths, empty/dot/slash-only paths, and segments after glob metacharacters stay unprotected.
+        for path in (
+            '',
+            '/',
+            '///',
+            '.',
+            'docs/readme.md',
+            'docs/plans-extra/',
+            'docs/plans-extra/note.md',
+            '.githooks-backup/',
+            '.githooks-backup/pre-commit',
+            '.compound-engineering/other.yaml',
+            '.compound-engineering/other.yaml/',
+            'secrets-public/',
+            'secrets-public/info.txt',
+            'config/dev/',
+            'config/dev/app.yaml',
+            'a/b1/',
+            'a/other.txt',
+            'src/',
+            'src/main.py',
+        ):
+            with self.subTest(unprotected=path):
+                self.assertFalse(wc.is_protected_path(path, 'docs/plans/', globs))
+
+        # Empty or '.' plan_dir_prefix must not protect '.' or unrelated root files.
+        for empty_prefix in ('', '.', './'):
+            self.assertFalse(wc.is_protected_path('.', empty_prefix))
+            self.assertFalse(wc.is_protected_path('src/app.py', empty_prefix))
+            self.assertTrue(wc.is_protected_path('.GitHooks/pre-commit', empty_prefix))
 
 
 class WorkflowOverrideIntegrationTest(unittest.TestCase):
@@ -485,6 +573,66 @@ class WorkflowOverrideIntegrationTest(unittest.TestCase):
                         d.accept_plan(ctx['token'], f'accept after {limit} round(s)', 'human@test', 'operator')
                         self.assertEqual(d.plan_route(), 'accepted_by_human')
                         self.assertEqual(d.plan_loop_result(), 'accepted_by_human')
+
+    def test_untracked_nested_git_repo_blocked_by_protected_path_and_diagnostics(self):
+        cfg_path = Path(d.CONFIG)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text('protected = ["config/prod/*.yaml"]\n', encoding='utf-8')
+        d.git('add', str(cfg_path))
+        d.git('commit', '-qm', 'add protected glob config')
+        base = d.head()
+        branch_name = d.branch(self.plan, base)
+        d.git('checkout', '-qb', branch_name)
+
+        def make_nested_repo(rel_dir):
+            nested = Path(rel_dir)
+            nested.mkdir(parents=True, exist_ok=True)
+            subprocess.run(['git', '-C', str(nested), 'init', '-q', '-b', 'main'], check=True)
+            subprocess.run(['git', '-C', str(nested), 'config', 'user.email', 'test@example.invalid'], check=True)
+            subprocess.run(['git', '-C', str(nested), 'config', 'user.name', 'Test'], check=True)
+            (nested / 'payload.txt').write_text('nested\n', encoding='utf-8')
+            subprocess.run(['git', '-C', str(nested), 'add', 'payload.txt'], check=True)
+            subprocess.run(['git', '-C', str(nested), 'commit', '-qm', 'nested commit'], check=True)
+            return nested
+
+        with patch.dict(os.environ, ARTIFACTS_DIR=str(self.out), INPUTS_REV=base,
+                        INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(d.HOME)):
+            d.init()
+            p_sha = d.begin('plan')
+            d.finish('plan', p_sha, d.review_receipt('plan', p_sha, self.report()))
+            reviewed_sha = d.head()
+            d.prepare({'modules': [{'refs': ['U1'], 'reason': 'first', 'acceptance': 'works'}]}, reviewed_sha)
+            d.select()
+            Path('u1.txt').write_text('v0\n', encoding='utf-8')
+            d.git('add', 'u1.txt')
+            d.git('commit', '-qm', 'implement U1')
+            d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['worker 1.0']})
+            c_sha = d.begin('code')
+            rep = d.review_receipt('code', c_sha, self.report(findings=['fix bug']))
+            self.assertEqual(d.review_action(c_sha, rep), 'fix')
+
+            for rel_dir in ('.compound-engineering', 'config/prod'):
+                nested = make_nested_repo(rel_dir)
+                expected_entry = rel_dir + '/'
+                try:
+                    with self.subTest(nested_repo=expected_entry):
+                        self.assertIn(expected_entry, d.dirty())
+                        self.assertIn(expected_entry, sd.observe_git_state(d)['protected_paths'])
+                        with self.assertRaisesRegex(ValueError, 'unexpected change to protected or unrelated files'):
+                            d.finish('code', c_sha, rep, 'attempt nested gitlink')
+                        self.assertEqual(d.head(), c_sha)
+                        self.assertFalse(d.git_paths('diff', '--cached', '--name-only', '-z'))
+                finally:
+                    shutil.rmtree(nested)
+                    if nested.parent != Path('.') and not any(nested.parent.iterdir()):
+                        nested.parent.rmdir()
+
+            unrelated = make_nested_repo('docs/plans-extra')
+            try:
+                self.assertIn('docs/plans-extra/', d.dirty())
+                self.assertNotIn('docs/plans-extra/', sd.observe_git_state(d)['protected_paths'])
+            finally:
+                shutil.rmtree(unrelated)
 
 
 if __name__ == '__main__':

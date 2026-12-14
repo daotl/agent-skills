@@ -124,6 +124,80 @@ def validate_code_intent(d, intent, ctx):
     return scope, base, result, subject
 
 
+def stage_journal_and_modules_commit(d, intent, *, intent_key, tmp_prefix, error, require_modules=False):
+    """Resume or complete a write-ahead code-review journal (+ optional modules-file) commit."""
+    path = d.code_journal()
+    mpath = d.modules_journal()
+    has_modules = intent.get('modules_state') is not None
+    if require_modules:
+        d.require(has_modules and isinstance(intent.get('modules_state'), dict), error)
+    elif has_modules:
+        d.require(isinstance(intent.get('modules_state'), dict), error)
+
+    prep = intent.get('prepare')
+    validate_append_prep(d, prep, error)
+    if has_modules:
+        validate_replace_prep(d, prep, error, prefix='modules_')
+    d.require(d.head() == intent['parent']
+              and prep['candidate'] == d.git('rev-parse', f"{intent['parent']}^{{tree}}"), error)
+
+    pending = prepare_append_file(d, path, intent['parent'], prep, tmp_prefix, error)
+    if has_modules:
+        next_state = intent['modules_state']
+        prior = subprocess.check_output(['git', 'cat-file', 'blob', f"{intent['parent']}:{mpath}"])
+        mbytes = pm.render_with_prior(next_state, prior, error)
+        m_pending = prepare_replace_file(d, mpath, intent['parent'], mbytes, prep,
+                                         '.execute-plan-modules-', error, prefix='modules_')
+    else:
+        next_state = None
+        mbytes = None
+        m_pending = None
+
+    require_safe_file(path, error)
+    allowed_dirty = {str(path), str(mpath)} if has_modules else {str(path)}
+    d.require(d.head() == intent['parent'] and d.dirty() <= allowed_dirty, error)
+    data, digest, entry, written = check_append_state(d, path, prep, error)
+    if has_modules:
+        _, mdigest = check_replace_state(d, mpath, prep, error, prefix='modules_')
+    else:
+        mdigest = None
+
+    candidate = prep['candidate']
+    stage_spec = {path: (prep['git_mode'], None)}
+    if has_modules:
+        stage_spec[mpath] = (prep['modules_git_mode'], None)
+
+    def write_files():
+        finish_append_file(d, path, pending, data, digest, entry, written, prep, error)
+        if has_modules:
+            finish_replace_file(d, mpath, m_pending, mdigest, mbytes, prep, error, prefix='modules_')
+
+    def verify_tree(tree):
+        journal_bytes = path.read_bytes()
+        d.require(hashlib.sha256(journal_bytes).hexdigest() == prep['after'], error)
+        staged_journal = subprocess.check_output(['git', 'cat-file', 'blob', f'{tree}:{path}'])
+        d.require(staged_journal in (journal_bytes, journal_bytes.replace(b'\r\n', b'\n')),
+                  'staged review journal differs from expected evidence')
+        if has_modules:
+            content = mpath.read_bytes()
+            d.require(hashlib.sha256(content).hexdigest() == prep['modules_after'], error)
+            return pm.verified_staged_modules(tree, mpath, content, next_state)
+        return None
+
+    files_ready = (digest == prep['after']) and (not has_modules or mdigest == prep['modules_after'])
+    after_digests = [(path, prep['after'])] + ([(mpath, prep['modules_after'])] if has_modules else [])
+    expected, state = stage_prepared_files(
+        d, candidate, stage_spec, files_ready, write_files, error,
+        verify_tree=verify_tree, after_digests=after_digests,
+    )
+    final_intent = {k: v for k, v in intent.items() if k != 'prepare'} | {
+        'tree': expected,
+        'modules_state': state,
+    }
+    finalize_staged_commit(d, intent_key, final_intent, intent['parent'], expected, intent['subject'])
+    return state
+
+
 def resume_code_prepare(d, intent):
     """Continue only our exact clean code-review journal and modules-file update; never reset user edits."""
     d.require_branch()
@@ -133,56 +207,10 @@ def resume_code_prepare(d, intent):
     d.require(result == 'clean' and isinstance(intent.get('modules_state'), dict), error)
     d.require_canonical_plan(intent['parent'])
     d.git('merge-base', '--is-ancestor', base, intent['parent'])
-    path = d.code_journal()
-    mpath = d.modules_journal()
-    prep = intent.get('prepare')
-    validate_append_prep(d, prep, error)
-    validate_replace_prep(d, prep, error, prefix='modules_')
-    d.require(d.head() == intent['parent']
-              and prep['candidate'] == d.git('rev-parse', f"{intent['parent']}^{{tree}}"), error)
-    next_state = intent['modules_state']
-    prior = subprocess.check_output(['git', 'cat-file', 'blob', f"{intent['parent']}:{mpath}"])
-    mbytes = pm.render_with_prior(next_state, prior, error)
-
-    pending = prepare_append_file(d, path, intent['parent'], prep, '.execute-plan-code-', error)
-    m_pending = prepare_replace_file(d, mpath, intent['parent'], mbytes, prep,
-                                     '.execute-plan-modules-', error, prefix='modules_')
-
-    require_safe_file(path, error)
-    d.require(d.head() == intent['parent'] and d.dirty() <= {str(path), str(mpath)}, error)
-    data, digest, entry, written = check_append_state(d, path, prep, error)
-    _, mdigest = check_replace_state(d, mpath, prep, error, prefix='modules_')
-
-    candidate = prep['candidate']
-    stage_spec = {
-        path: (prep['git_mode'], None),
-        mpath: (prep['modules_git_mode'], None),
-    }
-
-    def write_files():
-        finish_append_file(d, path, pending, data, digest, entry, written, prep, error)
-        finish_replace_file(d, mpath, m_pending, mdigest, mbytes, prep, error, prefix='modules_')
-
-    def verify_tree(tree):
-        journal_bytes = path.read_bytes()
-        d.require(hashlib.sha256(journal_bytes).hexdigest() == prep['after'], error)
-        staged_journal = subprocess.check_output(['git', 'cat-file', 'blob', f'{tree}:{path}'])
-        d.require(staged_journal in (journal_bytes, journal_bytes.replace(b'\r\n', b'\n')),
-                  'staged review journal differs from expected evidence')
-        content = mpath.read_bytes()
-        d.require(hashlib.sha256(content).hexdigest() == prep['modules_after'], error)
-        return pm.verified_staged_modules(tree, mpath, content, next_state)
-
-    expected, state = stage_prepared_files(
-        d, candidate, stage_spec, digest == prep['after'] and mdigest == prep['modules_after'],
-        write_files, error, verify_tree=verify_tree,
-        after_digests=[(path, prep['after']), (mpath, prep['modules_after'])],
+    stage_journal_and_modules_commit(
+        d, intent, intent_key='code-commit', tmp_prefix='.execute-plan-code-',
+        error=error, require_modules=True,
     )
-    final_intent = {k: v for k, v in intent.items() if k != 'prepare'} | {
-        'tree': expected,
-        'modules_state': state,
-    }
-    finalize_staged_commit(d, 'code-commit', final_intent, intent['parent'], expected, intent['subject'])
 
 
 def resume_code_commit(d):

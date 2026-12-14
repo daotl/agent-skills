@@ -1,5 +1,4 @@
 """Stage blocker diagnostics, classification, scene inspection, and safe resume for execute-plan."""
-from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -8,6 +7,8 @@ import re
 import shlex
 import subprocess
 import sys
+
+import workflow_config as wc
 
 
 SCHEMA_VERSION = 1
@@ -139,10 +140,7 @@ def _trusted_extra_protected(d):
     rev = os.environ.get('INPUTS_REV')
     if rev:
         try:
-            cfg = d.committed_config(rev)
-            globs = cfg.get('protected', [])
-            if isinstance(globs, list) and all(isinstance(g, str) and g for g in globs):
-                return globs
+            return wc.protected_globs(d.committed_config(rev), d.CONFIG)
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
     try:
@@ -152,11 +150,7 @@ def _trusted_extra_protected(d):
 
 
 def _is_protected_path(d, path_str, plan_prefix, extra_globs):
-    if (path_str.startswith((plan_prefix, '.githooks/', '.execute-plan/'))
-            or path_str in ('AGENTS.md', d.CE_CONFIG)
-            or any(fnmatchcase(path_str, g) for g in extra_globs)):
-        return True
-    return False
+    return wc.is_protected_path(path_str, plan_prefix, extra_globs, ce_config=d.CE_CONFIG)
 
 
 def _driver_journals_for_committed(d, scope):
@@ -174,11 +168,8 @@ def _driver_journals_for_committed(d, scope):
     if not (in_final or module_verified):
         return set()
     try:
-        plan_path = Path(d.load('plan'))
-        plan_parent = plan_path.parent
-        code_j = str(plan_parent / (plan_path.name[:-len('-plan.md')] + '-code-review.md'))
-        mod_j = str(plan_path.with_name(plan_path.stem + '-modules.md'))
-        return {code_j, mod_j}
+        code_j, mod_j = wc.plan_journal_paths(d.load('plan'))
+        return {str(code_j), str(mod_j)}
     except (OSError, ValueError, KeyError):
         return set()
 
@@ -387,6 +378,17 @@ def _plan_review_done(d):
         return False
 
 
+def _next_after_module_resolution(d, completed=None, skipped=None):
+    partition = d.load('partition')
+    if completed is None:
+        completed = d.load('completed') if d.file_for('completed').exists() else {}
+    if skipped is None:
+        skipped = d.skipped_modules() if hasattr(d, 'skipped_modules') else {}
+    if len(set(completed) | set(skipped)) < len(partition['modules']):
+        return 'modules.select'
+    return 'final_review.code_review' if len(partition['modules']) > 1 else 'done'
+
+
 def determine_resume_from(d, stage, observed, *, category=None):
     """Determine the first unverified step to resume from based on persisted state and observed Git scene."""
     if stage.startswith('review_plan') or not _plan_review_done(d):
@@ -397,11 +399,11 @@ def determine_resume_from(d, stage, observed, *, category=None):
                 return 'review_plan.plan_commit'
             return 'review_plan.plan_review'
     if stage in ('size_modules', 'partition') or not d.file_for('partition').exists():
-        return 'modules.select' if d.file_for('partition').exists() else 'size_modules'
+        return _next_after_module_resolution(d) if d.file_for('partition').exists() else 'size_modules'
 
     scope = _active_scope(d)
     if not scope:
-        return 'modules.select'
+        return _next_after_module_resolution(d)
     name = scope.get('scope')
     base = scope.get('base')
     head_sha = observed['head']
@@ -416,10 +418,7 @@ def determine_resume_from(d, stage, observed, *, category=None):
     completed = d.load('completed') if d.file_for('completed').exists() else {}
     skipped = d.skipped_modules() if hasattr(d, 'skipped_modules') else {}
     if name in completed or name in skipped:
-        partition = d.load('partition')
-        if len(completed) + len(skipped) < len(partition['modules']):
-            return 'modules.select'
-        return 'final_review.code_review' if len(partition['modules']) > 1 else 'done'
+        return _next_after_module_resolution(d, completed, skipped)
 
     if d.file_for('clean').exists() and d.load('clean') == [name, base, head_sha] and not observed['dirty']:
         return 'modules.next_module'
@@ -1306,6 +1305,37 @@ def _store_resume_checkpoint(d, target_kind, resume_from, scope, base, observed,
     }
 
 
+def _resolved_partition_modules(d):
+    if not d.file_for('partition').exists():
+        return None, [], {}
+    partition = d.load('partition')
+    scopes = [','.join(g['refs']) for g in partition['modules']]
+    resolved = d.resolved_modules(scopes) if hasattr(d, 'resolved_modules') else (
+        d.load('completed') if d.file_for('completed').exists() else {}
+    )
+    return partition, scopes, resolved
+
+
+def _finish_review_resume(d, target, scope, base, observed):
+    _require(not observed['dirty'], 'working tree must be clean to resume code review')
+    if d.pending_review('code'):
+        # Fail closed toward recovery-context / supply-review if no valid replacement was supplied.
+        d.recovered_report()
+    if target == 'modules.review_code':
+        _require(d.file_for('verified').exists() and d.load('verified') == [scope, base, observed['head']],
+                 'module commit is not verified at HEAD; verify it first before code review')
+    d.file_for('stage-resume').unlink(missing_ok=True)
+    d.file_for('fix-receipt').unlink(missing_ok=True)
+    clear_active_blocker(d, resolution='resumed_review')
+    return {
+        'status': 'ready',
+        'resume_from': target,
+        'module': scope,
+        'head': observed['head'],
+        'base': base,
+    }
+
+
 def prepare_stage_resume(d, *, resume_from=None, note=None):
     """Inspect the live scene and prepare a safe, fail-closed resume from the first unverified step."""
     d.require_branch()
@@ -1313,7 +1343,6 @@ def prepare_stage_resume(d, *, resume_from=None, note=None):
     blocker = d.load('stage-blocker') if d.file_for('stage-blocker').exists() else None
     stage_hint = blocker['stage'] if isinstance(blocker, dict) else ('modules.implement' if scope_ctx else 'size_modules')
     cat_hint = blocker['category'] if isinstance(blocker, dict) else None
-    is_final = bool(scope_ctx and scope_ctx.get('scope') == 'final-plan')
 
     base_for_obs = scope_ctx.get('base') if scope_ctx else None
     observed = observe_git_state(d, base=base_for_obs)
@@ -1321,6 +1350,7 @@ def prepare_stage_resume(d, *, resume_from=None, note=None):
              'protected path(s) modified; restore them before resuming: ' + ', '.join(observed['protected_paths']))
 
     first_unverified = determine_resume_from(d, stage_hint, observed, category=cat_hint)
+    is_final = bool(scope_ctx and scope_ctx.get('scope') == 'final-plan') or first_unverified == 'final_review.code_review'
     target = _normalize_resume_target(resume_from, is_final=is_final) if resume_from else first_unverified
 
     if isinstance(blocker, dict) and blocker.get('category') == 'human_decision_required':
@@ -1336,14 +1366,11 @@ def prepare_stage_resume(d, *, resume_from=None, note=None):
         clear_active_blocker(d, resolution='resumed_size_modules')
         return {'status': 'ready', 'resume_from': 'size_modules', 'head': observed['head']}
 
+    partition, scopes, resolved = _resolved_partition_modules(d)
+
     if target in ('modules.select', 'modules.next_module'):
-        _require(d.file_for('partition').exists(), 'module partition has not completed')
+        _require(partition is not None, 'module partition has not completed')
         _require(not observed['dirty'], f'working tree must be clean before resuming {target}')
-        partition = d.load('partition')
-        scopes = [','.join(g['refs']) for g in partition['modules']]
-        resolved = d.resolved_modules(scopes) if hasattr(d, 'resolved_modules') else (
-            d.load('completed') if d.file_for('completed').exists() else {}
-        )
         if target == 'modules.select':
             _require(scope_ctx is None or scope_ctx.get('scope') in resolved,
                      'cannot resume modules.select while an unfinished module scope is active')
@@ -1359,14 +1386,22 @@ def prepare_stage_resume(d, *, resume_from=None, note=None):
         clear_active_blocker(d, resolution=f'resumed_{target.split(".")[-1]}')
         return {'status': 'ready', 'resume_from': target, 'head': observed['head']}
 
+    if target == 'final_review.code_review' and (scope_ctx is None or scope_ctx.get('scope') in resolved):
+        _require(partition is not None, 'module partition has not completed')
+        _require(len(scopes) > 1 and list(resolved) == scopes,
+                 'final_review resume requires active final-plan scope with all modules completed')
+        _require(observed['head'] == resolved[scopes[-1]],
+                 'modules not complete at their clean review commits')
+        final_base = (
+            d.partition_base(partition)
+            if hasattr(d, 'partition_base')
+            else partition.get('partition_sha', partition['reviewed_sha'])
+        )
+        return _finish_review_resume(d, 'final_review.code_review', 'final-plan', final_base, observed)
+
     _require(scope_ctx is not None, 'no active module scope; inspect stage-status before resuming')
     scope, base = scope_ctx['scope'], scope_ctx['base']
     _require(observed['base_is_ancestor'], 'HEAD is not descended from module base; inspect the checkout')
-    partition = d.load('partition') if d.file_for('partition').exists() else None
-    scopes = [','.join(g['refs']) for g in partition['modules']] if partition else []
-    resolved = d.resolved_modules(scopes) if (partition and hasattr(d, 'resolved_modules')) else (
-        d.load('completed') if d.file_for('completed').exists() else {}
-    )
 
     if target.startswith('final_review.'):
         _require(scope == 'final-plan' and list(resolved) == scopes,
@@ -1386,23 +1421,7 @@ def prepare_stage_resume(d, *, resume_from=None, note=None):
         return verify_existing_module_commit(d, note=note)
 
     if target in ('modules.review_code', 'final_review.code_review'):
-        _require(not observed['dirty'], 'working tree must be clean to resume code review')
-        if d.pending_review('code'):
-            # Fail closed toward recovery-context / supply-review if no valid replacement was supplied.
-            d.recovered_report()
-        if target == 'modules.review_code':
-            _require(d.file_for('verified').exists() and d.load('verified') == [scope, base, observed['head']],
-                     'module commit is not verified at HEAD; verify it first before code review')
-        d.file_for('stage-resume').unlink(missing_ok=True)
-        d.file_for('fix-receipt').unlink(missing_ok=True)
-        clear_active_blocker(d, resolution='resumed_review')
-        return {
-            'status': 'ready',
-            'resume_from': target,
-            'module': scope,
-            'head': observed['head'],
-            'base': base,
-        }
+        return _finish_review_resume(d, target, scope, base, observed)
 
     if target == 'modules.implement':
         _require(not d.pending_review('code'), 'cannot resume implement while a blocked code review is pending; use recovery-context and supply-review')

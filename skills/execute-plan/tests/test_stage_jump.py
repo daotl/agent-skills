@@ -25,7 +25,7 @@ CHILD_RUN_2 = '33333333-3333-4333-8333-333333333333'
 CHILD_RUN_3 = '44444444-4444-4444-8444-444444444444'
 
 
-class StageJumpTest(unittest.TestCase):
+class StageJumpTestBase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.repo = self.root / 'repo'
@@ -221,6 +221,8 @@ class StageJumpTest(unittest.TestCase):
         claim = self.gitdir / sj.JUMP_DIR_NAME / 'by-parent' / f'{parent_run_id}.json'
         return json.loads(claim.read_text(encoding='utf-8'))['jump_id']
 
+
+class StageJumpTest(StageJumpTestBase):
     def test_arguments_and_actor_validation(self):
         # User's exact direct-human form: --authorized-by alone, without --executed-by or --context.
         args = sj.arguments('jump', [
@@ -244,7 +246,7 @@ class StageJumpTest(unittest.TestCase):
         self.assertEqual((agent.authorized_by, agent.executed_by, agent.execution, agent.context),
                          ('Nex', 'Antigravity', 'on-behalf', 'tok123'))
 
-        # Reject invalid actor combinations and empty values.
+        # Reject invalid actor combinations, missing on-behalf --context, control chars/newlines, and empty values.
         for bad in (
             ['--run', 'not-a-uuid', '--to', 'U5:implement', '--reason', 'ok'],
             ['--run', ROOT_RUN, '--to', '   ', '--reason', 'ok'],
@@ -253,9 +255,37 @@ class StageJumpTest(unittest.TestCase):
             ['--run', ROOT_RUN, '--to', 'U5:implement', '--executed-by', 'Agent', '--reason', 'ok'],
             ['--run', ROOT_RUN, '--to', 'U5:implement', '--authorized-by', 'Nex', '--executed-by', 'Nex', '--reason', 'ok'],
             ['--run', ROOT_RUN, '--to', 'U5:implement', '--authorized-by', 'direct-human', '--reason', 'ok'],
+            ['--run', ROOT_RUN, '--to', 'U5:implement', '--authorized-by', 'Nex', '--executed-by', 'Antigravity', '--reason', 'ok'],
+            ['--run', ROOT_RUN, '--to', 'U5:implement', '--authorized-by', 'Nex\n## U1 @ deadbeef', '--reason', 'ok'],
+            ['--run', ROOT_RUN, '--to', 'U5:implement', '--context', 'tok123',
+             '--authorized-by', 'Nex', '--executed-by', 'Agent\r\n## fake', '--reason', 'ok'],
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 sj.arguments('jump', bad)
+
+        # Defense in depth: _build_jump_audit_entry collapses any embedded newlines in actor names.
+        entry = sj._build_jump_audit_entry(d, {
+            'jump_id': '0' * 24,
+            'parent_run_id': ROOT_RUN,
+            'root_run_id': ROOT_RUN,
+            'target': 'U5:implement',
+            'target_kind': 'module',
+            'target_scope': 'U5',
+            'target_stage': 'implement',
+            'skipped_modules': ['U1'],
+            'from_head': 'a' * 40,
+            'current_base': 'b' * 40,
+            'created_at': '2026-12-14T00:00:00+00:00',
+            'authorization': {
+                'status': sj.SKIPPED_STATUS,
+                'reason': 'skip\n## forged',
+                'authorized_by': 'Nex\n## U1 @ ' + 'a' * 40,
+                'executed_by': 'Bot\r\n## U2 @ ' + 'a' * 40,
+                'execution': 'on-behalf',
+            },
+        }, f"jump to U5:implement @ {'a' * 40} — {sj.SKIPPED_STATUS}")
+        self.assertEqual([ln for ln in entry.splitlines() if ln.startswith('## ')],
+                         [f"## jump to U5:implement @ {'a' * 40} — {sj.SKIPPED_STATUS}"])
 
     def test_jump_from_paused_u1_to_u5_implement_preserves_u1_records_skipped_by_human_and_completes_rest(self):
         from_head = self._setup_partitioned_run(u1_commits=True, u1_review_round=True)
@@ -472,7 +502,7 @@ class StageJumpTest(unittest.TestCase):
                                 status='failed', jump=jump1, first_node='modules.review_code',
                                 prior_limit=5, outer_iteration=1)
         with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({CHILD_RUN: run2})), \
-                patch.object(rc_cont.subprocess, 'run', side_effect=self._ok_subprocess()):
+                patch.object(subprocess, 'run', side_effect=self._ok_subprocess()):
             cont_ctx = rc_cont.dispatch(d, 'continue-review-context', '--run', CHILD_RUN, '--add-rounds', '3')
             self.assertEqual(cont_ctx['root_run_id'], ROOT_RUN)
             self.assertEqual(cont_ctx['scope'], 'U3')
@@ -524,6 +554,21 @@ class StageJumpTest(unittest.TestCase):
             d.init()
             self.assertEqual(d.run_mode(), 'jump_final')
             self.assertEqual(d.modules_route(), 'skip')
+            # Before final_scope writes execute-plan-scope.json, stage-status and resume-stage
+            # (both default and explicit --from) must agree on final_review.code_review.
+            self.assertEqual(sd.stage_status(d)['first_unverified_step'], 'final_review.code_review')
+            for kw in ({}, {'resume_from': 'final_review.code_review'}, {'resume_from': 'review'}):
+                resumed = sd.prepare_stage_resume(d, **kw)
+                self.assertEqual(resumed['status'], 'ready')
+                self.assertEqual(resumed['resume_from'], 'final_review.code_review')
+                self.assertEqual(resumed['module'], 'final-plan')
+            # Dirty working tree still fails closed before final_scope.
+            Path('dirty-before-final.txt').write_text('dirty\n', encoding='utf-8')
+            try:
+                with self.assertRaisesRegex(ValueError, 'working tree must be clean'):
+                    sd.prepare_stage_resume(d)
+            finally:
+                Path('dirty-before-final.txt').unlink()
             self.assertEqual(d.final_scope(), 'required')
             s = d.begin('code')
             r = d.review_receipt('code', s, self._report())
@@ -596,51 +641,6 @@ class StageJumpTest(unittest.TestCase):
                 d.init()
         self.assertEqual((hooks / 'pre-commit.count').read_text().splitlines(), ['rejected'])
 
-    def test_abandon_and_launch_failures_roll_back_and_cross_claim_rejected(self):
-        self._setup_partitioned_run(u1_commits=True, u1_review_round=False)
-        run_doc = self._archon_run(ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home, status='paused')
-        real_run = sj.subprocess.run
-
-        def fail_abandon(cmd, **kwargs):
-            if cmd[:3] == ['archon', 'validate', 'workflows']:
-                return subprocess.CompletedProcess(cmd, 0)
-            if cmd[:3] == ['archon', 'workflow', 'abandon']:
-                raise subprocess.CalledProcessError(1, cmd)
-            return real_run(cmd, **kwargs)
-
-        with patch.object(sj, 'archon', side_effect=self._fake_archon({ROOT_RUN: run_doc})), \
-                patch.object(sj.subprocess, 'run', side_effect=fail_abandon):
-            with self.assertRaises(subprocess.CalledProcessError):
-                sj.dispatch(d, 'jump', '--run', ROOT_RUN, '--to', 'U5:implement',
-                            '--authorized-by', 'Nex', '--reason', 'abandon fails')
-        self.assertFalse((self.gitdir / sj.JUMP_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.json').exists())
-
-        def fail_after_start(cmd, **kwargs):
-            if cmd[:3] == ['archon', 'validate', 'workflows']:
-                return subprocess.CompletedProcess(cmd, 0)
-            if cmd[:3] == ['archon', 'workflow', 'abandon']:
-                return subprocess.CompletedProcess(cmd, 0)
-            if cmd[:3] == ['archon', 'workflow', 'run']:
-                (self.archon_root / 'artifacts' / 'runs' / CHILD_RUN).mkdir(parents=True)
-                raise subprocess.CalledProcessError(1, cmd)
-            return real_run(cmd, **kwargs)
-
-        with patch.object(sj, 'archon', side_effect=self._fake_archon({ROOT_RUN: run_doc})), \
-                patch.object(sj.subprocess, 'run', side_effect=fail_after_start):
-            with self.assertRaises(subprocess.CalledProcessError):
-                sj.dispatch(d, 'jump', '--run', ROOT_RUN, '--to', 'U5:implement',
-                            '--authorized-by', 'Nex', '--reason', 'fails mid-run')
-        self.assertTrue((self.gitdir / sj.JUMP_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.json').exists())
-
-        # Duplicate jump and cross-claiming with continue-review are both rejected.
-        with patch.object(sj, 'archon', side_effect=self._fake_archon({ROOT_RUN: run_doc})):
-            with self.assertRaisesRegex(ValueError, 'already has a stage jump'):
-                sj.dispatch(d, 'jump-context', '--run', ROOT_RUN, '--to', 'U5:implement')
-        failed_doc = self._archon_run(ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home, status='failed')
-        with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: failed_doc})):
-            with self.assertRaisesRegex(ValueError, 'already has a stage jump'):
-                rc_cont.dispatch(d, 'continue-review-context', '--run', ROOT_RUN, '--add-rounds', '5')
-
     def test_rejection_cases_and_legacy_run(self):
         head = self._setup_partitioned_run(u1_commits=False, u1_review_round=False)
         paused = self._archon_run(ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home, status='paused')
@@ -688,15 +688,7 @@ class StageJumpTest(unittest.TestCase):
         finally:
             cc_path.unlink()
 
-        # 6. Already clean at HEAD (awaiting advance) rejected.
-        clean_path = self.parent_artifacts / 'execute-plan-clean.json'
-        clean_path.write_text(json.dumps(['U1', head, head]), encoding='utf-8')
-        try:
-            check_rejected(paused, 'U5:implement', 'already has a clean review commit')
-        finally:
-            clean_path.unlink()
-
-        # 7. Missing partition rejected.
+        # 6. Missing partition rejected.
         part_path = self.parent_artifacts / 'execute-plan-partition.json'
         saved_part = part_path.read_text(encoding='utf-8')
         part_path.unlink()
@@ -705,7 +697,7 @@ class StageJumpTest(unittest.TestCase):
         finally:
             part_path.write_text(saved_part, encoding='utf-8')
 
-        # 8. Symlinked jump directory rejected.
+        # 7. Symlinked jump directory rejected.
         outside = self.root / 'outside'
         outside.mkdir()
         (self.gitdir / sj.JUMP_DIR_NAME).symlink_to(outside)
@@ -714,7 +706,7 @@ class StageJumpTest(unittest.TestCase):
         finally:
             (self.gitdir / sj.JUMP_DIR_NAME).unlink()
 
-        # 9. Grouped module ref gives helpful message.
+        # 8. Grouped module ref gives helpful message.
         part_obj = json.loads(saved_part)
         part_obj['modules'] = [
             {'refs': ['U1'], 'reason': 'r1', 'acceptance': 'a1'},
@@ -725,6 +717,43 @@ class StageJumpTest(unittest.TestCase):
             check_rejected(paused, 'U2:implement', "part of grouped module 'U5,U2'")
         finally:
             part_path.write_text(saved_part, encoding='utf-8')
+
+        # 9. Real clean review commit at HEAD (awaiting advance) hits the clean-review resume guard
+        # rather than a false protected-path tamper error.
+        env = dict(os.environ, ARTIFACTS_DIR=str(self.parent_artifacts),
+                   INPUTS_REV=self.approved_rev, INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(self.parent_home))
+        with patch.dict(os.environ, env):
+            d.select()
+            Path('u1.txt').write_text('clean U1 code\n')
+            d.git('add', 'u1.txt')
+            d.git('commit', '-qm', 'implement U1')
+            d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['worker 1.0']})
+            c_sha = d.begin('code')
+            rep = d.review_receipt('code', c_sha, self._report(findings=[]))
+            self.assertEqual(d.review_action(c_sha, rep), 'clean')
+        check_rejected(paused, 'U5:implement', 'already has a clean review commit')
+
+        # 10. All modules resolved with a final-plan findings commit hits the all-resolved guard
+        # rather than a false protected-path tamper error.
+        with patch.dict(os.environ, env):
+            d.advance('U1')
+            for mod_name in ('U5', 'U2'):
+                d.select()
+                Path(f'{mod_name.lower()}.txt').write_text(f'{mod_name} code\n')
+                d.git('add', f'{mod_name.lower()}.txt')
+                d.git('commit', '-qm', f'implement {mod_name}')
+                d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['worker 1.0']})
+                m_sha = d.begin('code')
+                m_rep = d.review_receipt('code', m_sha, self._report(findings=[]))
+                self.assertEqual(d.review_action(m_sha, m_rep), 'clean')
+                d.advance(mod_name)
+            d.final_scope()
+            f_sha = d.begin('code')
+            f_rep = d.review_receipt('code', f_sha, self._report(findings=['final nit']))
+            self.assertEqual(d.review_action(f_sha, f_rep), 'fix')
+            Path('u2.txt').write_text('U2 refined\n')
+            self.assertEqual(d.finish('code', f_sha, f_rep, 'fix final nit'), 'again')
+        check_rejected(paused, 'final-plan:review', 'all modules are already resolved')
 
     def test_legacy_run_without_modules_file(self):
         self._setup_partitioned_run(u1_commits=True, u1_review_round=False, legacy_no_modules=True)

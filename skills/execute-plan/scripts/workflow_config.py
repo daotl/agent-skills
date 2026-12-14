@@ -1,4 +1,5 @@
 """Review loop iteration defaults, repository overrides, and workflow YAML helpers."""
+from fnmatch import fnmatchcase
 from pathlib import Path
 import re
 import shutil
@@ -7,6 +8,8 @@ import subprocess
 
 DEFAULT_MAX_ITERATIONS = 10
 MAX_SAFE_ITERATIONS = (1 << 53) - 1  # Preserve exact integer round-trip in JavaScript/Archon.
+DEFAULT_CONFIG_PATH = '.execute-plan/config.toml'
+DEFAULT_CE_CONFIG = '.compound-engineering/config.yaml'
 LOOP_SECTIONS = ('plan_review', 'code_review', 'final_review')
 ALLOWED_CONFIG_KEYS = frozenset({'plan_dir', 'template', 'protected', 'stages', 'verify', *LOOP_SECTIONS})
 LOOP_NODES = {
@@ -34,9 +37,84 @@ def valid_limit(value):
     return type(value) is int and 1 <= value <= MAX_SAFE_ITERATIONS
 
 
-def validate_config_keys(cfg, config_path='.execute-plan/config.toml'):
+def validate_config_keys(cfg, config_path=DEFAULT_CONFIG_PATH):
     unknown = sorted(set(cfg) - ALLOWED_CONFIG_KEYS)
     _require(not unknown, f'unknown key(s) in {config_path}: {", ".join(unknown)}')
+
+
+def protected_globs(cfg, config_path=DEFAULT_CONFIG_PATH):
+    """Validate and return configured extra protected path globs."""
+    globs = cfg.get('protected', [])
+    _require(isinstance(globs, list) and all(isinstance(g, str) and g for g in globs),
+             f'protected in {config_path} must be a list of path patterns')
+    return globs
+
+
+def plan_prefix(plan):
+    """Return the repository-relative directory prefix (with trailing slash) for a plan path."""
+    parent = str(Path(plan).parent)
+    return (parent.rstrip('/') + '/') if parent and parent != '.' else ''
+
+
+def plan_journal_paths(plan):
+    """Return (code_review_journal, modules_journal) Paths for a <dir>/<name>-plan.md path."""
+    path = Path(plan)
+    _require(path.name.endswith('-plan.md') and len(path.name) > len('-plan.md'),
+             f'expected <name>-plan.md, got {path}')
+    code_log = path.with_name(path.name[:-len('-plan.md')] + '-code-review.md')
+    mod_log = path.with_name(path.stem + '-modules.md')
+    return code_log, mod_log
+
+
+def _static_ancestor_dirs(path_or_pattern):
+    """Yield non-empty static ancestor directory paths before the final segment or first glob metacharacter."""
+    cur = []
+    for part in path_or_pattern.split('/')[:-1]:
+        if not part or part in ('.', '..') or any(ch in part for ch in '*?['):
+            break
+        cur.append(part)
+        yield '/'.join(cur)
+
+
+def is_protected_path(path_str, plan_dir_prefix, extra_globs=(), *, ce_config=DEFAULT_CE_CONFIG):
+    """Return True when a repository-relative path is a protected workflow, plan, or configured artifact.
+
+    Matching is case-insensitive (preventing case-variant shadowing on macOS/Windows) and also matches
+    protected directories and static ancestor directories verbatim (with or without trailing slashes,
+    such as untracked nested repositories reported by `git ls-files --others`) so symlink/file/gitlink
+    entries cannot shadow protected directories.
+    """
+    if not path_str:
+        return False
+    path_lower = path_str.lower()
+    path_trimmed = path_lower.rstrip('/')
+    if not path_trimmed:
+        return False
+    prefixes = ['.githooks/', '.execute-plan/']
+    if plan_dir_prefix:
+        stripped_plan = plan_dir_prefix.strip().rstrip('/')
+        if stripped_plan and stripped_plan != '.':
+            prefixes.insert(0, stripped_plan.lower() + '/')
+    prefix_tuple = tuple(prefixes)
+
+    exact = {'agents.md'}
+    for prefix in prefix_tuple:
+        exact.update(_static_ancestor_dirs(prefix))
+    if ce_config:
+        ce_lower = ce_config.lower()
+        exact.add(ce_lower)
+        exact.update(_static_ancestor_dirs(ce_lower))
+    lower_globs = []
+    for glob in extra_globs:
+        g_lower = glob.lower()
+        lower_globs.append(g_lower)
+        exact.update(_static_ancestor_dirs(g_lower))
+
+    return (
+        path_lower.startswith(prefix_tuple)
+        or path_trimmed in exact
+        or any(fnmatchcase(path_lower, g) or fnmatchcase(path_trimmed, g) for g in lower_globs)
+    )
 
 
 def has_loop_overrides(cfg):

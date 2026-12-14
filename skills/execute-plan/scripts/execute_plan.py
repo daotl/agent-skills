@@ -17,6 +17,7 @@ from journal_commit import (
     raise_if_hook_pending,
     require_safe_file,
 )
+import linked_run as lr
 import plan_modules as pm
 import review_commits as rc
 import stage_diagnostics as sd
@@ -558,24 +559,9 @@ def resolved_modules(scopes=None):
     """Return ordered map of resolved (completed or skipped_by_human) module scope -> boundary SHA."""
     completed = load('completed')
     skipped = skipped_modules()
-    require(not (set(completed) & set(skipped)), 'module cannot be both completed and skipped_by_human')
     if scopes is None:
         scopes = [','.join(group['refs']) for group in load('partition')['modules']]
-    resolved = {}
-    for scope in scopes:
-        if scope in completed:
-            resolved[scope] = completed[scope]
-        elif scope in skipped:
-            entry = skipped[scope]
-            require(isinstance(entry, dict) and entry.get('status') == pm.SKIPPED_STATUS
-                    and isinstance(entry.get('jump_commit'), str) and bool(entry['jump_commit']),
-                    f'invalid {pm.SKIPPED_STATUS} record for {scope}')
-            resolved[scope] = entry['jump_commit']
-        else:
-            break
-    require(len(resolved) == len(completed) + len(skipped),
-            'completed and skipped modules do not form a contiguous partition prefix')
-    return resolved
+    return lr.resolve_ordered_modules(scopes, completed, skipped)
 
 
 def run_mode():
@@ -1035,16 +1021,12 @@ def _begin(kind):
 
 
 def extra_protected():
-    globs = config().get('protected', [])
-    require(isinstance(globs, list) and all(isinstance(g, str) and g for g in globs),
-            f'protected in {CONFIG} must be a list of path patterns')
-    return globs
+    return wc.protected_globs(config(), CONFIG)
 
 
 def protected(p):
     # Paths a run may never change: its own plan, logs and settings, plus anything the repository adds.
-    return (p.startswith((str(plan_dir()) + '/', '.githooks/', '.execute-plan/')) or p in ('AGENTS.md', CE_CONFIG)
-            or any(fnmatchcase(p, g) for g in extra_protected()))
+    return wc.is_protected_path(p, str(plan_dir()).rstrip('/') + '/', extra_protected(), ce_config=CE_CONFIG)
 
 
 def verify(paths, candidate='HEAD'):

@@ -250,7 +250,7 @@ class ReviewContinuationTest(unittest.TestCase):
         return _call
 
     def _ok_subprocess(self, dispatched=None):
-        real_run = rc_cont.subprocess.run
+        real_run = subprocess.run
 
         def _run(cmd, **kwargs):
             if cmd[:3] == ['archon', 'validate', 'workflows']:
@@ -307,7 +307,7 @@ class ReviewContinuationTest(unittest.TestCase):
 
         dispatched = {}
         with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: run_doc})), \
-                patch.object(rc_cont.subprocess, 'run', side_effect=self._ok_subprocess(dispatched)):
+                patch.object(subprocess, 'run', side_effect=self._ok_subprocess(dispatched)):
             ret = rc_cont.dispatch(
                 d, 'continue-review', '--run', ROOT_RUN, '--add-rounds', '15',
                 '--context', ctx['token'], '--reason', 'continue U1 up to 20',
@@ -382,7 +382,7 @@ class ReviewContinuationTest(unittest.TestCase):
                                 artifacts=self.parent_artifacts, home=self.parent_home)
 
         with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: run1})), \
-                patch.object(rc_cont.subprocess, 'run', side_effect=self._ok_subprocess()):
+                patch.object(subprocess, 'run', side_effect=self._ok_subprocess()):
             ctx1 = rc_cont.dispatch(d, 'continue-review-context', '--run', ROOT_RUN, '--add-rounds', '2')
             rc_cont.dispatch(d, 'continue-review', '--run', ROOT_RUN, '--add-rounds', '2',
                              '--context', ctx1['token'], '--reason', 'add 2')
@@ -454,7 +454,7 @@ class ReviewContinuationTest(unittest.TestCase):
         run1 = self._archon_run(ROOT_RUN, first_node='modules.review_code', prior_limit=5,
                                 artifacts=self.parent_artifacts, home=self.parent_home)
         with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: run1})), \
-                patch.object(rc_cont.subprocess, 'run', side_effect=self._ok_subprocess()):
+                patch.object(subprocess, 'run', side_effect=self._ok_subprocess()):
             ctx = rc_cont.dispatch(d, 'continue-review-context', '--run', ROOT_RUN, '--add-rounds', '3')
             rc_cont.dispatch(d, 'continue-review', '--run', ROOT_RUN, '--add-rounds', '3',
                              '--context', ctx['token'], '--reason', 'single module continue')
@@ -479,7 +479,7 @@ class ReviewContinuationTest(unittest.TestCase):
         run1 = self._archon_run(ROOT_RUN, first_node='final_review', prior_limit=5,
                                 artifacts=self.parent_artifacts, home=self.parent_home)
         with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: run1})), \
-                patch.object(rc_cont.subprocess, 'run', side_effect=self._ok_subprocess()):
+                patch.object(subprocess, 'run', side_effect=self._ok_subprocess()):
             ctx1 = rc_cont.dispatch(d, 'continue-review-context', '--run', ROOT_RUN, '--add-rounds', '2')
             self.assertEqual((ctx1['target_kind'], ctx1['scope'], ctx1['used_rounds'], ctx1['new_total_budget']),
                              ('final', 'final-plan', 5, 7))
@@ -524,7 +524,7 @@ class ReviewContinuationTest(unittest.TestCase):
                                    artifacts=self.parent_artifacts, home=self.parent_home)
 
         with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: run_doc})), \
-                patch.object(rc_cont.subprocess, 'run', side_effect=self._ok_subprocess()):
+                patch.object(subprocess, 'run', side_effect=self._ok_subprocess()):
             ctx = rc_cont.dispatch(d, 'continue-review-context', '--run', ROOT_RUN, '--add-rounds', '5')
             self.assertEqual(ctx['original_limits'], {'plan_review': 5, 'code_review': 5, 'final_review': 5})
             rc_cont.dispatch(d, 'continue-review', '--run', ROOT_RUN, '--add-rounds', '5',
@@ -548,7 +548,7 @@ class ReviewContinuationTest(unittest.TestCase):
         self._setup_module_exhausted(rounds=5)
         run_doc = self._archon_run(ROOT_RUN, first_node='modules.review_code', prior_limit=5,
                                    artifacts=self.parent_artifacts, home=self.parent_home)
-        real_run = rc_cont.subprocess.run
+        real_run = subprocess.run
 
         def fail_spawn(cmd, **kwargs):
             if cmd[:3] == ['archon', 'validate', 'workflows']:
@@ -558,7 +558,7 @@ class ReviewContinuationTest(unittest.TestCase):
             return real_run(cmd, **kwargs)
 
         with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: run_doc})), \
-                patch.object(rc_cont.subprocess, 'run', side_effect=fail_spawn):
+                patch.object(subprocess, 'run', side_effect=fail_spawn):
             ctx = rc_cont.dispatch(d, 'continue-review-context', '--run', ROOT_RUN, '--add-rounds', '5')
             with self.assertRaises(FileNotFoundError):
                 rc_cont.dispatch(d, 'continue-review', '--run', ROOT_RUN, '--add-rounds', '5',
@@ -577,7 +577,7 @@ class ReviewContinuationTest(unittest.TestCase):
             return real_run(cmd, **kwargs)
 
         with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: run_doc})), \
-                patch.object(rc_cont.subprocess, 'run', side_effect=fail_after_start):
+                patch.object(subprocess, 'run', side_effect=fail_after_start):
             with self.assertRaises(subprocess.CalledProcessError):
                 rc_cont.dispatch(d, 'continue-review', '--run', ROOT_RUN, '--add-rounds', '5',
                                  '--context', ctx['token'], '--reason', 'fails mid-run')
