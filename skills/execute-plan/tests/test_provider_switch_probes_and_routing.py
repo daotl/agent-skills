@@ -1,0 +1,544 @@
+"""Focused regression tests for live probes, routing verification, recovery errors, peer policy, and CLI dispatch."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+from provider_switch_fixture import (
+    ROOT_RUN,
+    SWITCH_CHILD_RUN,
+    ProviderSwitchTestBase,
+    _agy_ready_adapter,
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import execute_plan as d
+import provider_preflight as pp
+import provider_route as pr
+import provider_routing as prout
+import provider_switch as ps
+import run_watch as rw
+import stage_diagnostics as sd
+
+
+class ProviderSwitchProbesAndRoutingTests(ProviderSwitchTestBase):
+    def test_verify_switch_routing_handles_downstream_failure_partial_effort_and_claimed_runtime(self):
+        expected = {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'}
+        old = {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium'}
+        child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+        runs = {
+            SWITCH_CHILD_RUN: self._archon_run(
+                SWITCH_CHILD_RUN, artifacts=child_art, home=self.parent_home,
+                status='failed', first_node='modules.review_code.fix_code',
+                error='verification command failed',
+            )
+        }
+
+        # 1. Node 1 succeeds on target route, downstream node 2 fails on same route -> still verified!
+        logs_downstream_fail = '\n'.join([
+            json.dumps({'node_id': 'modules.review_code.code_review', 'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'ok': True}),
+            json.dumps({'node_id': 'modules.review_code.fix_code', 'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'execution': {'lifecycle': 'failed'}}),
+        ])
+        proof_fail = ps.verify_switch_routing(
+            SWITCH_CHILD_RUN, expected, old,
+            archon_fn=self._fake_archon(runs),
+            logs_fn=lambda _id: logs_downstream_fail,
+        )
+        self.assertTrue(proof_fail['verified'])
+        self.assertEqual(proof_fail['status'], 'verified')
+        self.assertEqual(proof_fail['first_provider_event']['node_id'], 'modules.review_code.code_review')
+
+        # 2. Multi-row JSONL where node_start logs effort and follow-up usage row omits effort -> verified!
+        logs_partial_effort = '\n'.join([
+            json.dumps({'node_id': 'modules.review_code.code_review', 'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'type': 'node_start'}),
+            json.dumps({'node_id': 'modules.review_code.code_review', 'provider': 'agy', 'model': 'gemini-4-neon-high', 'type': 'usage'}),
+        ])
+        proof_partial = ps.verify_switch_routing(
+            SWITCH_CHILD_RUN, expected, old,
+            archon_fn=self._fake_archon(runs),
+            logs_fn=lambda _id: logs_partial_effort,
+        )
+        self.assertTrue(proof_partial['verified'])
+        self.assertEqual(proof_partial['status'], 'verified')
+        self.assertEqual(proof_partial['observed_route']['effort'], 'high')
+
+        # 3. Foreground execute_switch where claimed child runs on new route then fails without git edits preserves switch_dir/runtime!
+        env_root = self._init_parent_module()
+        with patch.dict(os.environ, env_root):
+            d.select()
+        runs[ROOT_RUN] = self._archon_run(
+            ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+            status='failed', first_node='modules.implement', error='insufficient_quota',
+        )
+        ctx, _ = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        args = ps.arguments('switch-provider', [
+            '--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'downstream fail preserves claimed runtime',
+        ])
+
+        def _claim_and_fail_run(cmd, **kw):
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                sw_id = next(v.split('=', 1)[1] for v in cmd if v.startswith('switch='))
+                sw_dir = self.gitdir / ps.SWITCH_DIR_NAME / sw_id
+                (sw_dir / 'claimed-run.json').write_text(json.dumps({'run_id': SWITCH_CHILD_RUN}), encoding='utf-8')
+            return self._make_fake_dispatch(
+                runs, SWITCH_CHILD_RUN, child_art, status='failed', returncode=1,
+            )(cmd, **kw)
+
+        # Even if logs have effort_unverified (no mismatch), claimed-run.json MUST protect switch_dir from rmtree!
+        logs_no_effort = json.dumps({'node_id': 'modules.implement', 'provider': 'agy', 'model': 'gemini-4-neon-high', 'ok': True}) + '\n'
+        with self.assertRaisesRegex(ValueError, 'claim and pinned runtime were preserved'):
+            ps.execute_switch(
+                d, args,
+                archon_fn=self._fake_archon(runs),
+                run_fn=_claim_and_fail_run,
+                adapter_inspector=_agy_ready_adapter,
+                logs_fn=lambda _id: logs_no_effort,
+            )
+        claim_path = self.gitdir / ps.SWITCH_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.json'
+        self.assertTrue(claim_path.exists())
+        sw_id = json.loads(claim_path.read_text())['switch_id']
+        sw_dir = self.gitdir / ps.SWITCH_DIR_NAME / sw_id
+        self.assertTrue((sw_dir / 'runtime').is_dir())
+        self.assertTrue((sw_dir / 'record.json').is_file())
+        self.assertTrue((sw_dir / 'launch.json').is_file())
+        # Verify #16: dead review.diff is never staged
+        self.assertFalse((sw_dir / 'review.diff').exists())
+
+    def test_execute_plan_imports_only_provider_route_and_inherited_stage_note(self):
+        # Verify normal execute_plan import + stage_switch_note/validate_report never loads provider_switch/run_watch/stage_jump (#2)
+        scripts_dir = str(Path(__file__).resolve().parents[1] / 'scripts')
+        code = (
+            f"import sys; sys.path.insert(0, {scripts_dir!r}); "
+            "import execute_plan as d; "
+            "assert d.pr.routes_coincide({'provider': 'agy'}, {'provider': 'antigravity-acp'}); "
+            "loaded = [m for m in ('provider_switch', 'provider_preflight', 'provider_routing', 'run_watch', 'stage_jump') if m in sys.modules]; "
+            "assert not loaded, f'unexpected heavy imports: {loaded}'"
+        )
+        proc = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+        # Verify stage_switch_note emits active inherited route & peer independence alert on continuation/jump grandchildren
+        art = self.root / 'grandchild-art'
+        art.mkdir()
+        with patch.dict(os.environ, {'ARTIFACTS_DIR': str(art)}):
+            d.store('continuation', {
+                'inherited_route': {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+                'inherited_peer_eligibility': {'coincides_with_primary': True, 'require_independent_peer': True},
+                'inherited_route_lineage': {'switch_id': 'abcdef1234567890abcdef12'},
+            })
+            note = pr.stage_switch_note(d, 'code_review')
+            self.assertIn('Inherited provider switch route active', note)
+            self.assertIn('agy/gemini-4-neon-high (effort=high)', note)
+            self.assertIn('Peer independence alert', note)
+
+    def test_peer_policy_strict_precedence_and_suffixed_provider_coincidence(self):
+        # 1. Protected .compound-engineering/config.yaml cannot be downgraded by partial_review (#3)
+        ce_cfg = Path('.compound-engineering/config.yaml')
+        ce_cfg.parent.mkdir(parents=True, exist_ok=True)
+        ce_cfg.write_text('review_peer: antigravity\nrequire_independent_peer: true\n', encoding='utf-8')
+        new_route = {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'}
+        downgrade_partial = {
+            'review_policy': {
+                'require_independent_peer': False,
+                'configured_peer': {'provider': 'claude', 'model': 'claude-opus-4'},
+            }
+        }
+        elig = pr.assess_peer_eligibility(new_route, partial_review=downgrade_partial)
+        self.assertTrue(elig['require_independent_peer'])
+        self.assertEqual(elig['configured_peer']['provider'], 'antigravity')
+        self.assertTrue(elig['coincides_with_primary'])
+        self.assertEqual(elig['status'], 'blocked_independent_required')
+
+        # 2. Inherited prior_peer_eligibility also cannot be downgraded by partial_review (#3)
+        ce_cfg.unlink()
+        prior_elig = {
+            'require_independent_peer': True,
+            'configured_peer': {'provider': 'antigravity', 'model': None, 'source': 'inherited_peer_policy'},
+        }
+        elig2 = pr.assess_peer_eligibility(new_route, partial_review=downgrade_partial, prior_peer_eligibility=prior_elig)
+        self.assertTrue(elig2['require_independent_peer'])
+        self.assertEqual(elig2['configured_peer']['provider'], 'antigravity')
+        self.assertEqual(elig2['status'], 'blocked_independent_required')
+
+        # 3. Suffixed / compound provider identifiers cannot bypass routes_coincide (#13)
+        self.assertTrue(pr.routes_coincide({'provider': 'agy', 'model': 'gemini-4-neon-high'}, {'provider': 'antigravity-acp', 'route': None}))
+        self.assertTrue(pr.routes_coincide({'provider': 'agy', 'model': 'gemini-4-neon-high'}, {'provider': 'agy-cli', 'route': None}))
+        self.assertTrue(pr.routes_coincide({'provider': 'claude', 'model': 'claude-opus-4'}, {'provider': 'claude-code', 'route': None}))
+        self.assertTrue(pr.routes_coincide({'provider': 'pi', 'model': 'openai/gpt-6.3-astra'}, {'provider': 'codex-cli', 'route': None}))
+        self.assertTrue(pr.routes_coincide({'provider': 'pi', 'model': 'openai/gpt-6.3-astra'}, {'provider': 'custom-openai', 'route': None}))
+        self.assertFalse(pr.routes_coincide({'provider': 'agy', 'model': 'gemini-4-neon-high'}, {'provider': 'claude-code', 'route': None}))
+        # Non-colliding word containing 'agy' substring must not false-positive
+        self.assertFalse(pr.routes_coincide({'provider': 'agy', 'model': 'gemini-4-neon-high'}, {'provider': 'pedagogy', 'route': None}))
+
+        # End-to-end validate_report rejects suffixed same-family peer
+        art = self.root / 'peer-suffix-art'
+        art.mkdir()
+        with patch.dict(os.environ, {'ARTIFACTS_DIR': str(art)}):
+            d.store('switch', {
+                'switch_id': '1' * 24,
+                'resolved_route': {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+                'peer_eligibility': {'require_independent_peer': True},
+            })
+            with self.assertRaisesRegex(ValueError, 'coincides with active execution route'):
+                d.validate_report(self._report(external_review={
+                    'status': 'completed', 'usable_receipt': True, 'provider': 'antigravity-acp', 'route': None,
+                }))
+
+    def test_live_probe_isolation_mirrors_plugins_clears_database_url_and_handles_failure_cleanup(self):
+        caller_home = self.root / 'caller-archon-home'
+        (caller_home / 'plugins' / 'installed').mkdir(parents=True)
+        (caller_home / 'plugins' / 'installed' / 'agy.json').write_text('{"name":"agy"}', encoding='utf-8')
+        (caller_home / 'config.yaml').write_text('default_provider: agy\n', encoding='utf-8')
+        (caller_home / 'auth.json').write_text('{"token":"demo"}', encoding='utf-8')
+        (caller_home / 'archon.db').write_text('caller-db', encoding='utf-8')
+        (caller_home / 'archon.db-wal').write_text('caller-wal', encoding='utf-8')
+
+        observed_env = {}
+        observed_probe_entries = {}
+
+        # 1. Successful probe sees symlinked plugins/ and copied config/auth, clears DATABASE_URL, excludes archon.db* (#4, #14)
+        def _ok_probe_run(cmd, **kw):
+            p_env = kw['env']
+            p_home = Path(p_env['ARCHON_HOME'])
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                observed_env.update(p_env)
+                observed_probe_entries['plugins_symlink'] = (p_home / 'plugins').is_symlink()
+                observed_probe_entries['plugin_file'] = (p_home / 'plugins' / 'installed' / 'agy.json').is_file()
+                observed_probe_entries['config_copied'] = (p_home / 'config.yaml').is_file()
+                observed_probe_entries['auth_copied'] = (p_home / 'auth.json').is_file()
+                observed_probe_entries['db_excluded'] = not (p_home / 'archon.db').exists() and not (p_home / 'archon.db-wal').exists()
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'runId': SWITCH_CHILD_RUN}), stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'wait']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'attention': {'status': 'completed'}}), stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'get']:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({'id': SWITCH_CHILD_RUN, 'status': 'completed', 'output': {'probe_ok': True}}), stderr=''
+                )
+            if cmd[:3] == ['archon', 'workflow', 'logs']:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'ok': True}) + '\n', stderr=''
+                )
+            raise AssertionError(cmd)
+
+        res = pp._default_live_probe(
+            {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+            {},
+            env={'HOME': str(self.root), 'ARCHON_HOME': str(caller_home), 'DATABASE_URL': 'postgres://user:pass@host/db'},
+            run_fn=_ok_probe_run,
+        )
+        self.assertTrue(res['ok'])
+        self.assertEqual(observed_env['DATABASE_URL'], '')
+        self.assertTrue(all(observed_probe_entries.values()), observed_probe_entries)
+        self.assertEqual((caller_home / 'archon.db').read_text(encoding='utf-8'), 'caller-db')
+
+        # 2. Non-zero workflow run exit returns ok=False with stderr detail (#15)
+        res_nz = pp._default_live_probe(
+            {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+            {},
+            env={'HOME': str(self.root), 'ARCHON_HOME': str(caller_home)},
+            run_fn=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout='', stderr='adapter crashed'),
+        )
+        self.assertTrue(res_nz['probed'])
+        self.assertFalse(res_nz['ok'])
+        self.assertIn('adapter crashed', res_nz['error'])
+
+        # 3. Failed run_detail MUST return ok=False even if output contains probe_ok: true (#15)
+        def _failed_with_payload_run(cmd, **kw):
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'runId': SWITCH_CHILD_RUN}), stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'wait']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'attention': {'status': 'failed'}}), stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'get']:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({'id': SWITCH_CHILD_RUN, 'status': 'failed', 'output': {'probe_ok': True}}), stderr=''
+                )
+            if cmd[:3] == ['archon', 'workflow', 'logs']:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'ok': True}) + '\n', stderr=''
+                )
+            raise AssertionError(cmd)
+
+        res_failed = pp._default_live_probe(
+            {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+            {},
+            env={'HOME': str(self.root), 'ARCHON_HOME': str(caller_home)},
+            run_fn=_failed_with_payload_run,
+        )
+        self.assertFalse(res_failed['ok'])
+        self.assertIn('status=failed', res_failed['error'])
+
+        # 4. Non-terminal wait timeout triggers cancel -> abandon fallback in finally (#15)
+        cleanup_cmds = []
+
+        def _timeout_cleanup_run(cmd, **kw):
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'runId': SWITCH_CHILD_RUN}), stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'wait']:
+                raise subprocess.TimeoutExpired(cmd, 65)
+            if cmd[:3] == ['archon', 'workflow', 'cancel']:
+                cleanup_cmds.append(cmd[:4])
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='cancel refused')
+            if cmd[:3] == ['archon', 'workflow', 'abandon']:
+                cleanup_cmds.append(cmd[:4])
+                return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+            raise AssertionError(cmd)
+
+        res_to = pp._default_live_probe(
+            {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+            {},
+            env={'HOME': str(self.root), 'ARCHON_HOME': str(caller_home)},
+            run_fn=_timeout_cleanup_run,
+        )
+        self.assertFalse(res_to['ok'])
+        self.assertEqual(cleanup_cmds, [
+            ['archon', 'workflow', 'cancel', SWITCH_CHILD_RUN],
+            ['archon', 'workflow', 'abandon', SWITCH_CHILD_RUN],
+        ])
+
+    def test_switch_sizing_blocker_allows_stage_status_and_resume_stage(self):
+        # Verify #5: switch_sizing child hitting a sizing blocker can inspect stage-status and resume-stage --from size_modules
+        env_root = dict(
+            os.environ, ARTIFACTS_DIR=str(self.parent_artifacts), INPUTS_REV=self.approved_rev,
+            INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(self.parent_home),
+        )
+        with patch.dict(os.environ, env_root):
+            d.init()
+            p_sha = d.begin('plan')
+            rep = d.review_receipt('plan', p_sha, self._report())
+            self.assertEqual(d.finish('plan', p_sha, rep), 'clean')
+            reviewed_sha = d.head()
+
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='failed', first_node='size_modules', error='insufficient_quota',
+            )
+        }
+        ctx, _ = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        self.assertEqual(ctx['resume_plan']['resume_mode'], 'switch_sizing')
+        args = ps.arguments('switch-provider', [
+            '--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'switch at sizing',
+        ])
+        child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+        res = ps.execute_switch(
+            d, args,
+            archon_fn=self._fake_archon(runs),
+            run_fn=self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child_art),
+            adapter_inspector=_agy_ready_adapter,
+            logs_fn=self._ok_logs(),
+        )
+        sw_rt = self.gitdir / ps.SWITCH_DIR_NAME / res['switch_id'] / 'runtime'
+        env_child = dict(
+            os.environ, ARTIFACTS_DIR=str(child_art), INPUTS_REV=self.approved_rev,
+            INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(sw_rt), INPUTS_SWITCH=res['switch_id'],
+        )
+        with patch.dict(os.environ, env_child), patch.object(d, 'HOME', sw_rt):
+            d.init()
+            self.assertEqual(d.sizing_base(), reviewed_sha)
+            # Trigger a sizing blocker via unstructured output in prepare()
+            with self.assertRaisesRegex(ValueError, 'partition blocked'):
+                d.prepare('not valid json', reviewed_sha)
+            status = sd.stage_status(d)
+            self.assertTrue(status['plan_review_completed'])
+            self.assertEqual(status['first_unverified_step'], 'size_modules')
+            resumed = sd.resume_stage_cli(d, ['--from', 'size_modules', '--note', 'retry sizing'])
+            self.assertEqual(resumed['resume_from'], 'size_modules')
+            # After clearing the blocker, sizing_base() succeeds again!
+            self.assertEqual(d.sizing_base(), reviewed_sha)
+
+    def test_locate_child_run_and_terminal_log_errors_propagate_safely(self):
+        # 1. _locate_child_run propagates Archon lookup errors instead of returning None (#6)
+        sw_dir = self.root / 'empty-sw'
+        sw_dir.mkdir()
+        with self.assertRaisesRegex(ValueError, 'archon runs unavailable'):
+            prout._locate_child_run(
+                sw_dir, 'a' * 24, 'proj-1',
+                archon_fn=lambda *a: (_ for _ in ()).throw(ValueError('archon runs unavailable')),
+            )
+
+        # 2. Recovery passes runs_dir so an artifact-directory child is located without needing workflow runs (#6)
+        env_root = self._init_parent_module()
+        with patch.dict(os.environ, env_root):
+            d.select()
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='failed', first_node='modules.implement', error='insufficient_quota',
+            )
+        }
+        ctx, _ = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        args = ps.arguments('switch-provider', [
+            '--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'recovery runs_dir test',
+        ])
+        child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+
+        # Simulate timeout on launch where Archon lookup also fails -> claim MUST NOT be rolled back!
+        def _timeout_launch(cmd, **kw):
+            if cmd[:3] == ['archon', 'validate', 'workflows']:
+                return subprocess.CompletedProcess(cmd, 0)
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                raise subprocess.TimeoutExpired(cmd, 60)
+            raise AssertionError(cmd)
+
+        base_archon = self._fake_archon(runs)
+
+        def _failing_runs_archon(*a):
+            if a[:2] == ('workflow', 'runs'):
+                raise ValueError('workflow runs timed out')
+            return base_archon(*a)
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            ps.execute_switch(
+                d, args,
+                archon_fn=_failing_runs_archon,
+                run_fn=_timeout_launch,
+                adapter_inspector=_agy_ready_adapter,
+            )
+        claim_path = self.gitdir / ps.SWITCH_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.json'
+        self.assertTrue(claim_path.exists())
+        sw_id = json.loads(claim_path.read_text())['switch_id']
+
+        # Retry while workflow runs still fails -> MUST raise rather than launching duplicate child!
+        with self.assertRaisesRegex(ValueError, 'workflow runs timed out'):
+            ps.execute_switch(
+                d, args,
+                archon_fn=_failing_runs_archon,
+                run_fn=_timeout_launch,
+                adapter_inspector=_agy_ready_adapter,
+            )
+
+        # Write child's execute-plan-switch.json under runs_dir (without claimed-run.json/launch.json) ->
+        # recovery locates SWITCH_CHILD_RUN via runs_dir even though workflow runs fails!
+        child_art.mkdir(parents=True, exist_ok=True)
+        (child_art / 'execute-plan-switch.json').write_text(json.dumps({'switch_id': sw_id}), encoding='utf-8')
+        runs[SWITCH_CHILD_RUN] = self._archon_run(
+            SWITCH_CHILD_RUN, artifacts=child_art, home=self.gitdir / ps.SWITCH_DIR_NAME / sw_id / 'runtime',
+            status='failed', switch=sw_id,
+            ai_configuration={'assistant': 'agy', 'assistants': {'agy': {'model': 'gemini-4-neon-high', 'effort': 'high'}}},
+        )
+
+        # 3. Terminal child whose `archon workflow logs` fails/exits non-zero MUST raise ValueError and preserve claim/runtime (#10)
+        def _logs_fail_run(cmd, **kw):
+            if cmd[:3] == ['archon', 'workflow', 'logs']:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='log store busy')
+            raise AssertionError(f'unexpected cmd: {cmd}')
+
+        with self.assertRaisesRegex(ValueError, 'unable to fetch logs for terminal child run'):
+            ps.execute_switch(
+                d, args,
+                archon_fn=_failing_runs_archon,
+                run_fn=_logs_fail_run,
+                adapter_inspector=_agy_ready_adapter,
+            )
+        self.assertTrue(claim_path.exists())
+        self.assertTrue((self.gitdir / ps.SWITCH_DIR_NAME / sw_id / 'runtime').is_dir())
+        self.assertTrue((self.gitdir / ps.SWITCH_DIR_NAME / sw_id / 'launch.json').is_file())
+
+    def test_diagnose_stop_uses_public_run_watch_leaf_fallback(self):
+        # Verify #11: omitting first_failed_node still extracts leaf node via rw.extract_failure and matches stage blocker
+        art = self.root / 'diag-art'
+        art.mkdir()
+        (art / 'execute-plan-stage-blocker.json').write_text(json.dumps({
+            'status': 'blocked',
+            'stage': 'modules.implement',
+            'module': 'U1',
+            'category': 'human_decision_required',
+            'reason': 'ambiguous requirement',
+            'decision_questions': ['Should feature X be enabled by default?'],
+        }), encoding='utf-8')
+        (art / 'execute-plan-scope.json').write_text(json.dumps({'scope': 'U1'}), encoding='utf-8')
+        record = {
+            'status': 'failed',
+            'nodes': [
+                {'node_id': 'modules', 'state': 'failed', 'failure_kind': 'child_failed', 'error': 'child failed'},
+                {'node_id': 'modules.implement', 'state': 'failed', 'failure_kind': 'node_failed', 'error': 'blocked'},
+            ],
+        }
+        diag = pp.diagnose_stop({'status': 'failed'}, record, art)
+        self.assertEqual(diag['stuck_node'], 'modules.implement')
+        self.assertEqual(diag['category'], 'human_decision_required')
+        self.assertEqual(diag['decisions'], ['Should feature X be enabled by default?'])
+
+    def test_cli_dispatch_switch_context_switch_provider_and_error_wrapping(self):
+        # Verify #12: direct ps.dispatch() for switch-context, switch-provider, metadata error wrapping, and CLI entry point
+        with patch.object(ps, 'inspect_switch', return_value=({'eligible': True, 'token': 'tok'}, {})) as m_ins:
+            out = ps.dispatch(
+                d, 'switch-context', '--run', ROOT_RUN,
+                '--provider', 'agy', '--model', 'gemini-4-neon-high', '--effort', 'high',
+            )
+        self.assertEqual(out, {'eligible': True, 'token': 'tok'})
+        m_ins.assert_called_once()
+
+        tok = ps.encode_token(
+            {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'scope': 'remaining'},
+            'a' * 64,
+        )
+        with patch.object(ps, 'execute_switch', return_value={'status': 'verified', 'child_run_id': SWITCH_CHILD_RUN}) as m_exec:
+            out_exec = ps.dispatch(
+                d, 'switch-provider', '--run', ROOT_RUN, '--context', tok, '--reason', 'quota',
+            )
+        self.assertEqual(out_exec['status'], 'verified')
+        m_exec.assert_called_once()
+
+        with patch.object(ps, 'inspect_switch', side_effect=KeyError('missing_field')):
+            with self.assertRaisesRegex(ValueError, 'incomplete Archon run or switch metadata'):
+                ps.dispatch(
+                    d, 'switch-context', '--run', ROOT_RUN,
+                    '--provider', 'agy', '--model', 'gemini-4-neon-high',
+                )
+
+        # Subprocess CLI entry-point check for execute_plan.py switch-context validation failure
+        driver_path = Path(__file__).resolve().parents[1] / 'scripts' / 'execute_plan.py'
+        proc = subprocess.run(
+            [sys.executable, str(driver_path), 'switch-context', '--run', 'not-a-uuid',
+             '--provider', 'agy', '--model', 'gemini-4-neon-high'],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('UUID', proc.stderr + proc.stdout)
+
+    def test_real_archon_cli_live_probe_isolation_never_pollutes_caller_archon_home(self):
+        if shutil.which('archon') is None:
+            self.skipTest('archon CLI not on PATH')
+        caller_archon_home = self.root / 'caller_archon_home'
+        caller_archon_home.mkdir()
+        # Mirror real user's plugins dir if present so Archon sees installed plugins inside probe_archon_home (#4)
+        real_plugins = Path.home() / '.archon' / 'plugins'
+        if real_plugins.is_dir():
+            shutil.copytree(real_plugins, caller_archon_home / 'plugins')
+        before_entries = sorted(p.name for p in caller_archon_home.iterdir())
+        env = {
+            **os.environ,
+            'ARCHON_HOME': str(caller_archon_home),
+            'ARCHON_TELEMETRY_DISABLED': '1',
+            'DATABASE_URL': 'postgres://invalid-must-be-cleared/db',
+        }
+        # Running _default_live_probe against real Archon CLI must NEVER create archon.db or mutate caller_archon_home!
+        res = ps._default_live_probe(
+            {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium'},
+            {},
+            env=env,
+        )
+        self.assertTrue(res['probed'])
+        self.assertFalse((caller_archon_home / 'archon.db').exists())
+        self.assertEqual(sorted(p.name for p in caller_archon_home.iterdir()), before_entries)
+        if real_plugins.is_dir() and not res['ok']:
+            # If real plugins existed, failure must NOT be because plugins/ were omitted!
+            self.assertNotIn('No providers installed', res.get('error') or '')
+
+
+if __name__ == '__main__':
+    unittest.main()

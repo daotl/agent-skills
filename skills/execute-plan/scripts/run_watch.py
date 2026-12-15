@@ -291,7 +291,7 @@ def _read_artifact_json(dir_fd, filename, errors):
     return data
 
 
-def _extract_failure(record):
+def extract_failure(record):
     if not isinstance(record, dict):
         return None, '', None
     nodes = [n for n in _as_list(record.get('nodes')) if isinstance(n, dict)]
@@ -333,7 +333,7 @@ def _has_recovery_error_marker(node_error):
     )
 
 
-def _recovery_applies(stuck_node, node_error, recovery):
+def recovery_applies(stuck_node, node_error, recovery):
     if not isinstance(recovery, dict):
         return False
     kind = recovery.get('kind')
@@ -354,7 +354,7 @@ def _recovery_applies(stuck_node, node_error, recovery):
     return _has_recovery_error_marker(node_error)
 
 
-def _stage_blocker_applies(stuck_node, node_error, active, current_scope=None):
+def stage_blocker_applies(stuck_node, node_error, active, current_scope=None):
     if not isinstance(active, dict):
         return False
     stage = active.get('stage')
@@ -708,15 +708,15 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None):
         ]
         return base_result
 
-    stuck_node, node_error, failure_kind = _extract_failure(record)
+    stuck_node, node_error, failure_kind = extract_failure(record)
     base_result['stuck_node'] = stuck_node
     if node_error:
         base_result['technical_details']['error'] = _trim_text(node_error)
     if failure_kind:
         base_result['technical_details']['failure_kind'] = _trim_text(failure_kind, 120)
 
-    active_recovery = recovery if _recovery_applies(stuck_node, node_error, recovery) else None
-    active_blocker = stage_blocker_active if _stage_blocker_applies(stuck_node, node_error, stage_blocker_active, current_scope=current_scope) else None
+    active_recovery = recovery if recovery_applies(stuck_node, node_error, recovery) else None
+    active_blocker = stage_blocker_active if stage_blocker_applies(stuck_node, node_error, stage_blocker_active, current_scope=current_scope) else None
 
     decisions = []
     decision_source = None

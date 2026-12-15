@@ -21,6 +21,7 @@ import implement_context as ic
 import linked_run as lr
 import plan_markdown as pmd
 import plan_modules as pm
+import provider_route as pr
 import review_commits as rc
 import stage_diagnostics as sd
 import workflow_config as wc
@@ -87,49 +88,16 @@ def used(receipt):
 
 def _active_route_context():
     """Return active switched/inherited (route, peer_eligibility, lineage) from run artifacts, or (None, {}, {})."""
-    if not os.environ.get('ARTIFACTS_DIR'):
-        return None, {}, {}
-    if file_for('switch').exists():
-        sw = load('switch')
-        res = sw.get('resolved_route') if isinstance(sw.get('resolved_route'), dict) else None
-        peer_elig = sw.get('peer_eligibility') if isinstance(sw.get('peer_eligibility'), dict) else {}
-        lineage = {
-            'switch_id': sw.get('switch_id'),
-            'old_route': sw.get('old_route') if isinstance(sw.get('old_route'), dict) else {},
-            'authorization': sw.get('authorization') if isinstance(sw.get('authorization'), dict) else {},
-        }
-        return res, peer_elig, lineage
-    for key in ('continuation', 'jump'):
-        if file_for(key).exists():
-            doc = load(key)
-            inh = doc.get('inherited_route') if isinstance(doc, dict) and isinstance(doc.get('inherited_route'), dict) else None
-            if inh is not None:
-                peer_elig = doc.get('inherited_peer_eligibility') if isinstance(doc.get('inherited_peer_eligibility'), dict) else {}
-                lineage = doc.get('inherited_route_lineage') if isinstance(doc.get('inherited_route_lineage'), dict) else {}
-                return inh, peer_elig, lineage
-    return None, {}, {}
+    return pr.active_route_context(sys.modules[__name__])
 
 
 def versions(kind, scope, report):
     lines = [f'Versions: execute-plan {version()}', 'Review skills: ' + ('; '.join(used(report)) or 'none reported')]
     if kind == 'code' and file_for('implemented').exists() and load('implemented')[0] == scope:
         lines.append('Implementation skills: ' + ('; '.join(load('implemented')[1]) or 'none reported'))
-    res, _, lineage = _active_route_context()
-    if isinstance(res, dict) and (res.get('provider') or res.get('model')):
-        old = lineage.get('old_route') if isinstance(lineage.get('old_route'), dict) else {}
-        auth = lineage.get('authorization') if isinstance(lineage.get('authorization'), dict) else {}
-        route_str = f"{res.get('provider') or 'unknown'}/{res.get('model') or 'unknown'}"
-        details = []
-        if res.get('effort'):
-            details.append(f"effort={res['effort']}")
-        if lineage.get('switch_id'):
-            details.append(f"switch_id={lineage['switch_id']}")
-        if auth.get('authorized_by'):
-            details.append(f"authorized_by={pm.collapse(auth['authorized_by'])}")
-        if old.get('provider') or old.get('model'):
-            details.append(f"prior={old.get('provider') or 'unknown'}/{old.get('model') or 'unknown'}")
-        suffix = f" ({'; '.join(details)})" if details else ''
-        lines.append(f'Execution route: {route_str}{suffix}')
+    route_line = pr.format_execution_route_line(sys.modules[__name__])
+    if route_line:
+        lines.append(route_line)
     role_line = format_role_routes(report)
     if role_line:
         lines.append(role_line)
@@ -174,54 +142,8 @@ def canonical_report(report):
     return out
 
 
-def validate_role_routes(role_routes):
-    if role_routes is None:
-        return None
-    require(isinstance(role_routes, list), 'role_routes must be a list of role provenance objects')
-    normalized = []
-    for entry in role_routes:
-        require(isinstance(entry, dict), 'each role_routes entry must be a JSON object')
-        extra = set(entry) - {'role', 'provider', 'model', 'effort', 'reused'}
-        require(not extra, f'unexpected role_routes fields: {", ".join(sorted(extra))}')
-        role = entry.get('role')
-        require(isinstance(role, str) and bool(role.strip()), 'role_routes entry requires non-empty role')
-        require(not any(ord(ch) < 32 or ord(ch) == 127 for ch in role),
-                'role_routes.role cannot contain control characters or newlines')
-        for k in ('provider', 'model', 'effort'):
-            val = entry.get(k)
-            if val is not None:
-                require(isinstance(val, str) and bool(val.strip()), f'role_routes.{k} must be a non-empty string')
-                require(not any(ord(ch) < 32 or ord(ch) == 127 for ch in val),
-                        f'role_routes.{k} cannot contain control characters or newlines')
-        if 'reused' in entry and entry['reused'] is not None:
-            require(type(entry['reused']) is bool, 'role_routes.reused must be a boolean')
-        normalized.append({
-            'role': pm.collapse(role),
-            'provider': pm.collapse(entry['provider']) if entry.get('provider') else None,
-            'model': pm.collapse(entry['model']) if entry.get('model') else None,
-            'effort': pm.collapse(entry['effort']) if entry.get('effort') else None,
-            'reused': entry.get('reused'),
-        })
-    return normalized
-
-
-def format_role_routes(report):
-    entries = report.get('role_routes') if isinstance(report, dict) else None
-    if not isinstance(entries, list) or not entries:
-        return None
-    parts = []
-    for e in entries:
-        if not isinstance(e, dict) or not e.get('role'):
-            continue
-        prov = pm.collapse(e['provider']) if isinstance(e.get('provider'), str) and e['provider'].strip() else 'unknown'
-        model = pm.collapse(e['model']) if isinstance(e.get('model'), str) and e['model'].strip() else 'unknown'
-        route = f'{prov}/{model}'
-        if isinstance(e.get('effort'), str) and e['effort'].strip():
-            route += f"@{pm.collapse(e['effort'])}"
-        if e.get('reused') is True:
-            route += ' [reused]'
-        parts.append(f"{pm.collapse(e['role'])}={route}")
-    return f"Role routes: {'; '.join(parts)}" if parts else None
+validate_role_routes = pr.validate_role_routes
+format_role_routes = pr.format_role_routes
 
 
 def validate_external_review_shape(ext):
@@ -956,35 +878,7 @@ def _has_switched_fix_shortcut(ctx, *, expected_resume_mode=None):
 
 def _preserved_pre_switch_fix_route_context(reviewed, report):
     """Return historical (route, peer_elig, require_peer_id) iff report is an exact preserved pre-switch fix-receipt."""
-    if not (file_for('switch').exists() and file_for('fix-receipt').exists() and file_for('scope').exists()):
-        return None
-    sw = load('switch')
-    ctx = load('scope')
-    saved_fix = load('fix-receipt')
-    if not (isinstance(sw, dict) and isinstance(ctx, dict) and isinstance(saved_fix, dict)):
-        return None
-    if not (
-        sw.get('first_unfinished_stage', '').endswith('.fix_code')
-        and sw.get('active_scope') == ctx.get('scope')
-        and sw.get('head') == reviewed
-        and saved_fix.get('pre_switch_review') is True
-        and saved_fix.get('pre_switch_switch_id') == sw.get('switch_id')
-        and saved_fix.get('scope') == ctx.get('scope')
-        and saved_fix.get('base') == ctx.get('base')
-        and saved_fix.get('sha') == reviewed
-        and canonical_report(saved_fix.get('report')) == canonical_report(report)
-    ):
-        return None
-    review_route = saved_fix.get('review_route') if isinstance(saved_fix.get('review_route'), dict) else None
-    if review_route is not None and not (review_route.get('provider') or review_route.get('model')):
-        review_route = None
-    review_peer_elig = (
-        saved_fix.get('review_peer_eligibility')
-        if isinstance(saved_fix.get('review_peer_eligibility'), dict)
-        else {}
-    )
-    require_peer_id = bool(saved_fix.get('review_was_switched'))
-    return review_route, review_peer_elig, require_peer_id
+    return pr.preserved_pre_switch_fix_route_context(sys.modules[__name__], reviewed, report)
 
 
 def final_scope():
@@ -1301,8 +1195,7 @@ def workflow_stage(name):
                 'redo reviews. Return the supplied report from execute-plan-replacement.json in ARTIFACTS_DIR; '
                 'return its report field exactly. If a new blocker arises, report it instead; the gate will stop.')
     method = stage(name)
-    from provider_switch import stage_switch_note
-    sw_note = stage_switch_note(sys.modules[__name__], name)
+    sw_note = pr.stage_switch_note(sys.modules[__name__], name)
     if name == 'implement' and file_for('scope').exists():
         ctx = load('scope')
         if isinstance(ctx, dict) and ctx.get('scope') != 'final-plan':
@@ -1605,7 +1498,6 @@ def validate_report(report, *, route_context=None):
                 '(omitted, not_run, and local_fallback cannot satisfy strict peer policy)',
             )
         if ext is not None and ext['status'] == 'completed' and isinstance(active_route, dict):
-            from provider_switch import routes_coincide
             has_peer_id = bool(
                 (isinstance(ext.get('provider'), str) and ext['provider'].strip())
                 or (isinstance(ext.get('route'), str) and ext['route'].strip())
@@ -1617,7 +1509,7 @@ def validate_report(report, *, route_context=None):
                 )
             if has_peer_id:
                 peer_desc = {'provider': ext.get('provider'), 'route': ext.get('route')}
-                require(not routes_coincide(active_route, peer_desc),
+                require(not pr.routes_coincide(active_route, peer_desc),
                         'external review cannot be marked completed when peer coincides with active execution route; '
                         'use a genuinely independent peer or record local_fallback/failed')
         elif ext is not None and ext['status'] == 'local_fallback':

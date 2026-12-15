@@ -372,6 +372,13 @@ def compute_retry_policy(category, observed, attempt, retryable_hint=None, reaso
 def _plan_review_done(d):
     if d.file_for('partition').exists():
         return True
+    if d.file_for('switch').exists():
+        try:
+            sw = d.load('switch')
+            if isinstance(sw, dict) and sw.get('resume_mode') == 'switch_sizing':
+                return d.head() == sw.get('reviewed_sha_for_sizing')
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return False
     try:
         return d.committed_plan_result() in ('clean', 'accepted_by_human')
     except (ValueError, OSError, subprocess.SubprocessError):

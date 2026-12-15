@@ -1,0 +1,464 @@
+"""Shared test fixtures and fake Archon helpers for provider-switch test suites."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from fixture_env import isolate_fixture_env
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import execute_plan as d
+import provider_switch as ps
+import stage_jump as sj
+import workflow_config as wc
+
+
+ROOT_RUN = '11111111-1111-4111-8111-111111111111'
+JUMP_RUN = '22222222-2222-4222-8222-222222222222'
+SWITCH_CHILD_RUN = '33333333-3333-4333-8333-333333333333'
+SECOND_CHILD_RUN = '44444444-4444-4444-8444-444444444444'
+
+
+def _agy_ready_adapter(provider, *, model=None, effort=None, **_kwargs):
+    if provider == 'agy':
+        return {
+            'provider': 'agy',
+            'cli_reachable': True,
+            'cli_path': '/usr/local/bin/agy',
+            'workflow_adapter_available': True,
+            'installed_providers': ['pi', 'agy'],
+            'adapter_source': 'archon-provider:agy',
+            'authenticated': True,
+            'auth_detail': 'agy authenticated',
+            'models': ['gemini-4-neon-high', 'gemini-4-neon-medium'],
+            'supported_efforts': {'gemini-4-neon-high': ['medium', 'high']},
+            'capabilities': {
+                'noninteractive': True,
+                'structured_output': True,
+                'read_only': True,
+                'write_tools': True,
+                'shell_exec': True,
+            },
+            'supported_execution_paths': ['linked_snapshot'],
+        }
+    return {
+        'provider': provider,
+        'cli_reachable': provider == 'pi',
+        'cli_path': '/usr/local/bin/pi' if provider == 'pi' else None,
+        'workflow_adapter_available': provider == 'pi',
+        'installed_providers': ['pi'],
+        'adapter_source': 'archon-provider:pi' if provider == 'pi' else None,
+        'authenticated': provider == 'pi',
+        'auth_detail': 'pi authenticated' if provider == 'pi' else None,
+        'models': ['openai/gpt-6.3-astra', 'custom-openai/gemini-4-neon-xhigh'] if provider == 'pi' else None,
+        'supported_efforts': {'openai/gpt-6.3-astra': ['low', 'medium'], 'custom-openai/gemini-4-neon-xhigh': ['xhigh']},
+        'capabilities': {
+            'noninteractive': True,
+            'structured_output': True,
+            'read_only': True,
+            'write_tools': True,
+            'shell_exec': True,
+        },
+        'supported_execution_paths': ['linked_snapshot'] if provider == 'pi' else [],
+    }
+
+
+def _pi_only_with_standalone_agy_cli(provider, *, model=None, effort=None, **_kwargs):
+    if provider == 'agy':
+        return {
+            'provider': 'agy',
+            'cli_reachable': True,
+            'cli_path': '/opt/homebrew/bin/agy',
+            'workflow_adapter_available': False,
+            'installed_providers': ['pi'],
+            'adapter_source': None,
+            'authenticated': None,
+            'auth_detail': None,
+            'models': None,
+            'supported_efforts': None,
+            'capabilities': {
+                'noninteractive': False,
+                'structured_output': False,
+                'read_only': False,
+                'write_tools': False,
+                'shell_exec': False,
+            },
+            'supported_execution_paths': [],
+        }
+    return _agy_ready_adapter(provider, model=model, effort=effort)
+
+
+class ProviderSwitchTestBase(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.repo)
+        isolate_fixture_env(os.environ)
+
+        d.git('init', '-q', '-b', 'main')
+        d.git('config', 'user.email', 'test@example.invalid')
+        d.git('config', 'user.name', 'Test')
+        self.plan = Path('docs/plans/feature-plan.md')
+        self.plan.parent.mkdir(parents=True)
+        self.plan.write_text('### U1. First\n### U5. Fifth\n### U2. Second\n', encoding='utf-8')
+        cfg = Path('.execute-plan/config.toml')
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            'template = "compound-engineering"\n\n'
+            '[plan_review]\nmax_iterations = 10\n\n'
+            '[code_review]\nmax_iterations = 20\n\n'
+            '[final_review]\nmax_iterations = 20\n\n'
+            '[[verify]]\npaths = ["*.txt"]\nrun = ["true"]\n',
+            encoding='utf-8',
+        )
+        d.git('add', str(self.plan), str(cfg))
+        d.git('commit', '-qm', 'initial plan and config')
+        self.approved_rev = d.head()
+
+        self.branch = d.branch(self.plan, self.approved_rev)
+        self.ws = self.root / 'repo-execute-plan-runs' / self.branch.split('/')[1]
+        self.ws.parent.mkdir(parents=True, exist_ok=True)
+        d.git('worktree', 'add', '-qb', self.branch, str(self.ws), self.approved_rev)
+        os.chdir(self.ws)
+
+        self.gitdir = Path(d.git('rev-parse', '--path-format=absolute', '--absolute-git-dir')).resolve()
+        self.parent_home = self.gitdir / 'execute-plan-runtime'
+        self._install_runtime(self.parent_home, {'plan_review': 10, 'code_review': 20, 'final_review': 20})
+
+        self.archon_root = self.root / 'archon' / 'workspaces' / 'repo'
+        self.parent_artifacts = self.archon_root / 'artifacts' / 'runs' / ROOT_RUN
+        self.parent_artifacts.mkdir(parents=True)
+        self.project = {'id': 'proj-1', 'kind': 'repo', 'default_cwd': str(self.repo)}
+
+    def _install_runtime(self, dest, limits):
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(d.HOME / 'SKILL.md', dest)
+        for src, name in ((d.HOME / 'scripts', 'scripts'), (d.TEMPLATES, 'templates'), (d.WORKFLOWS, 'assets')):
+            shutil.copytree(src, dest / name, ignore=shutil.ignore_patterns('__pycache__'))
+        wf = dest / 'assets' / wc.WORKFLOW_SUBPATH
+        wf.chmod(wf.stat().st_mode | 0o200)
+        wf.write_text(wc.render_workflow_yaml(wf.read_text(encoding='utf-8'), limits), encoding='utf-8')
+
+    def _report(self, findings=(), summary='review summary', **extra):
+        rep = dict(
+            coverage_complete=True,
+            findings=list(findings),
+            blockers=[],
+            summary=summary,
+            skills=['compound-engineering 3.40.0 (ce-code-review)'],
+            missing_tasks=[],
+            decisions=[],
+            prerequisites=[],
+        )
+        rep.update(extra)
+        return rep
+
+    def _archon_run(
+        self,
+        run_id,
+        *,
+        artifacts,
+        home,
+        status='failed',
+        first_node='modules.review_code.code_receipt',
+        error='OpenAI subscription quota exhausted (insufficient_quota)',
+        continuation=None,
+        jump=None,
+        switch=None,
+        ai_configuration=None,
+        attention=None,
+    ):
+        inputs = {'plan': str(self.plan), 'rev': self.approved_rev, 'home': str(home)}
+        if continuation is not None:
+            inputs['continuation'] = continuation
+        if jump is not None:
+            inputs['jump'] = jump
+        if switch is not None:
+            inputs['switch'] = switch
+        if ai_configuration is None:
+            ai_configuration = {
+                'assistant': 'pi',
+                'assistants': {
+                    'pi': {
+                        'model': 'openai/gpt-6.3-astra',
+                        'effort': 'medium',
+                    }
+                },
+            }
+        metadata = {
+            'inputs': inputs,
+            'workflow_source': {'origin': str(home / 'assets')},
+            'ai_configuration': ai_configuration,
+        }
+        if status == 'paused':
+            metadata['operator_pause'] = {
+                'requested': {'at': '2026-12-14T10:00:00.000Z', 'via': 'cli'},
+                'pausedAt': '2026-12-14T10:01:00.000Z',
+            }
+        terminal_record = None
+        if status == 'failed':
+            nodes = [{'node_id': first_node, 'state': 'failed', 'failure_kind': 'node_failed', 'error': error}]
+            if '.' in first_node:
+                parent_group = first_node.split('.', 1)[0]
+                nodes.insert(0, {'node_id': parent_group, 'state': 'failed', 'failure_kind': 'child_failed', 'error': 'child failed'})
+            terminal_record = {
+                'run_id': run_id,
+                'status': 'failed',
+                'first_failed_node': first_node,
+                'nodes': nodes,
+                'artifacts': {'root': str(artifacts)},
+            }
+        elif status == 'cancelled':
+            terminal_record = {
+                'run_id': run_id,
+                'status': 'cancelled',
+                'first_failed_node': None,
+                'nodes': [],
+                'artifacts': {'root': str(artifacts)},
+            }
+        doc = {
+            'id': run_id,
+            'workflow_name': 'execute-plan',
+            'status': status,
+            'working_path': str(self.ws),
+            'codebase_id': self.project['id'],
+            'output_root': str(self.archon_root),
+            'completed_at': '2026-12-14T10:05:00.000Z' if status in ('failed', 'cancelled') else None,
+            'last_activity_at': '2026-12-14T10:05:00.000Z',
+            'metadata': metadata,
+            'terminal_record': terminal_record,
+            'loop_rounds': [],
+        }
+        if attention is not None:
+            doc['attention'] = attention
+        return doc
+
+    def _fake_archon(self, runs_by_id):
+        def _call(*args):
+            if args[:2] == ('workflow', 'get'):
+                run_id = args[2]
+                if run_id not in runs_by_id:
+                    raise ValueError(f'unknown run {run_id}')
+                return runs_by_id[run_id]
+            if args[:2] == ('workflow', 'runs'):
+                return {'runs': list(runs_by_id.values())}
+            if args[:2] == ('project', 'list'):
+                return {'projects': [self.project]}
+            raise AssertionError(f'unexpected archon call: {args}')
+        return _call
+
+    def _make_fake_dispatch(self, runs, child_run_id, child_artifacts, *, provider='agy', model='gemini-4-neon-high',
+                            effort='high', status='running', returncode=0, stdout_override=None, stderr_text=''):
+        def _fake_run(cmd, **kw):
+            if cmd[:3] == ['archon', 'validate', 'workflows']:
+                return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'abandon']:
+                rid = cmd[3]
+                if rid in runs:
+                    runs[rid] = {**runs[rid], 'status': 'cancelled', 'completed_at': '2026-12-14T11:00:00.000Z'}
+                return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'cancel']:
+                rid = cmd[3]
+                if rid in runs:
+                    runs[rid] = {**runs[rid], 'status': 'cancelled'}
+                return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                sw_id = next(v.split('=', 1)[1] for v in cmd if v.startswith('switch='))
+                sw_home = next(v.split('=', 1)[1] for v in cmd if v.startswith('home='))
+                child_artifacts.mkdir(parents=True, exist_ok=True)
+                runs[child_run_id] = self._archon_run(
+                    child_run_id,
+                    artifacts=child_artifacts,
+                    home=Path(sw_home),
+                    status=status,
+                    switch=sw_id,
+                    ai_configuration={'assistant': provider, 'assistants': {provider: {'model': model, 'effort': effort}}},
+                )
+                if stdout_override is not None:
+                    out = stdout_override
+                elif '--json' in cmd:
+                    out = json.dumps({'runId': child_run_id})
+                else:
+                    out = f'Running workflow: execute-plan\nrunId: {child_run_id}\n'
+                return subprocess.CompletedProcess(cmd, returncode, stdout=out, stderr=stderr_text)
+            return subprocess.run(cmd, **kw)
+        return _fake_run
+
+    def _ok_logs(self, provider='agy', model='gemini-4-neon-high', effort='high'):
+        return lambda _id: json.dumps({
+            'node_id': 'stage.node', 'provider': provider, 'model': model, 'effort': effort, 'ok': True,
+        }) + '\n'
+
+    def _init_parent_module(self, groups=None):
+        groups = groups or [
+            {'refs': ['U1'], 'reason': 'first unit', 'acceptance': 'U1 works'},
+            {'refs': ['U5', 'U2'], 'reason': 'remaining units', 'acceptance': 'U5 and U2 work'},
+        ]
+        env_root = dict(
+            os.environ, ARTIFACTS_DIR=str(self.parent_artifacts), INPUTS_REV=self.approved_rev,
+            INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(self.parent_home),
+        )
+        with patch.dict(os.environ, env_root):
+            d.init()
+            p_sha = d.begin('plan')
+            rep = d.review_receipt('plan', p_sha, self._report())
+            self.assertEqual(d.finish('plan', p_sha, rep), 'clean')
+            d.prepare({'modules': groups}, d.head())
+        return env_root
+
+    def _setup_agentgateway_u5_round16(self, *, require_independent_peer=False, configured_peer_provider=None):
+        """Build the exact Agentgateway fixture:
+        - Plan accepted_by_human (not clean)
+        - Partitioned into U1, U5, U2
+        - U1 skipped_by_human via stage jump
+        - U5 implemented, verified, 15 committed findings rounds (out of 20), interrupted at round 16
+          after 4 of 12 local reviewer roles saved valid results.
+        """
+        groups = [
+            {'refs': ['U1'], 'reason': 'first unit', 'acceptance': 'U1 works'},
+            {'refs': ['U5'], 'reason': 'fifth unit', 'acceptance': 'U5 works'},
+            {'refs': ['U2'], 'reason': 'second unit', 'acceptance': 'U2 works'},
+        ]
+        env_root = dict(
+            os.environ,
+            ARTIFACTS_DIR=str(self.parent_artifacts),
+            INPUTS_REV=self.approved_rev,
+            INPUTS_PLAN=str(self.plan),
+            INPUTS_HOME=str(self.parent_home),
+        )
+        with patch.dict(os.environ, env_root):
+            d.init()
+            p_sha = d.begin('plan')
+            bad_plan = self._report(findings=['minor risk'], coverage_complete=False, blockers=['timeout'])
+            with self.assertRaises(ValueError):
+                d.review_receipt('plan', p_sha, bad_plan)
+            acc_ctx = d.acceptance_context()
+            d.accept_plan(acc_ctx['token'], 'Human accepted plan draft and risks', 'Nex', 'Pi assistant')
+            self.assertEqual(d.plan_route(), 'accepted_by_human')
+            reviewed_sha = d.head()
+            d.prepare({'modules': groups}, reviewed_sha)
+
+        root_doc = self._archon_run(ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home, status='paused')
+        recorded_jump = {}
+        real_run = subprocess.run
+
+        def _jump_run(cmd, **kwargs):
+            if cmd[:3] == ['archon', 'validate', 'workflows']:
+                return subprocess.CompletedProcess(cmd, 0)
+            if cmd[:3] == ['archon', 'workflow', 'abandon']:
+                return subprocess.CompletedProcess(cmd, 0)
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                recorded_jump['cmd'] = cmd
+                return subprocess.CompletedProcess(cmd, 0)
+            return real_run(cmd, **kwargs)
+
+        with patch.object(sj, 'archon', side_effect=self._fake_archon({ROOT_RUN: root_doc})), \
+                patch.object(sj.subprocess, 'run', side_effect=_jump_run):
+            sj.dispatch(d, 'jump', '--run', ROOT_RUN, '--to', 'U5:implement',
+                        '--authorized-by', 'Nex', '--reason', 'U1 already completed previously')
+
+        jump_claim = json.loads((self.gitdir / sj.JUMP_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.json').read_text())
+        jump_id = jump_claim['jump_id']
+        jump_runtime = self.gitdir / sj.JUMP_DIR_NAME / jump_id / 'runtime'
+        jump_artifacts = self.archon_root / 'artifacts' / 'runs' / JUMP_RUN
+        jump_artifacts.mkdir(parents=True)
+
+        env_jump = dict(
+            os.environ,
+            ARTIFACTS_DIR=str(jump_artifacts),
+            INPUTS_REV=self.approved_rev,
+            INPUTS_PLAN=str(self.plan),
+            INPUTS_HOME=str(jump_runtime),
+            INPUTS_JUMP=jump_id,
+        )
+        with patch.dict(os.environ, env_jump), patch.object(d, 'HOME', jump_runtime):
+            d.init()
+            self.assertEqual(d.run_mode(), 'jump_module')
+            u5_ctx = d.select()
+            self.assertEqual(u5_ctx['scope'], 'U5')
+            u5_base = u5_ctx['base']
+            Path('u5.txt').write_text('u5 v0\n', encoding='utf-8')
+            d.git('add', 'u5.txt')
+            d.git('commit', '-qm', 'implement U5')
+            d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ok',
+                           'skills': ['compound-engineering 3.40.0 (ce-work)']})
+            for i in range(1, 16):
+                c_sha = d.begin('code')
+                rep = d.review_receipt('code', c_sha, self._report(findings=[f'U5 finding round {i}']))
+                self.assertEqual(d.review_action(c_sha, rep), 'fix')
+                Path('u5.txt').write_text(f'u5 v{i}\n', encoding='utf-8')
+                self.assertEqual(d.finish('code', c_sha, rep, f'fixed round {i}'), 'again')
+
+            r16_head = d.begin('code')
+            patch_sha = ps.compute_authoritative_patch_digest(d, u5_base, r16_head)
+            partial_roles = []
+            for idx in range(1, 5):
+                partial_roles.append({
+                    'role': f'local-reviewer-{idx}',
+                    'status': 'completed',
+                    'route': {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium'},
+                    'input_binding': {
+                        'scope': 'U5',
+                        'base': u5_base,
+                        'head': r16_head,
+                        'patch_sha256': patch_sha,
+                    },
+                    'summary': f'role {idx} clean',
+                    'findings': [],
+                    'artifact_path': f'/tmp/ce-r16-role-{idx}.json',
+                })
+            for idx in range(5, 13):
+                partial_roles.append({
+                    'role': f'local-reviewer-{idx}',
+                    'status': 'interrupted' if idx == 5 else 'not_started',
+                    'route': {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium'},
+                })
+            review_policy = {'reuse_across_route_switch': True, 'require_independent_peer': require_independent_peer}
+            if configured_peer_provider is not None:
+                review_policy['configured_peer'] = {'provider': configured_peer_provider, 'model': None}
+            d.store('partial-review', {
+                'schema_version': 1,
+                'kind': 'code',
+                'scope': 'U5',
+                'base': u5_base,
+                'head': r16_head,
+                'patch_sha256': patch_sha,
+                'review_policy': review_policy,
+                'roster': [f'local-reviewer-{i}' for i in range(1, 13)],
+                'roles': partial_roles,
+            })
+            blocked_rep = self._report(
+                coverage_complete=False,
+                blockers=['OpenAI subscription quota exhausted after 4 of 12 roles'],
+                missing_tasks=[f'local-reviewer-{i}: quota_exhausted' for i in range(5, 13)],
+            )
+            with self.assertRaises(ValueError):
+                d.review_receipt('code', r16_head, blocked_rep)
+
+        jump_run_doc = self._archon_run(
+            JUMP_RUN,
+            artifacts=jump_artifacts,
+            home=jump_runtime,
+            status='failed',
+            first_node='modules.review_code.code_receipt',
+            error='OpenAI subscription quota exhausted (insufficient_quota)',
+            jump=jump_id,
+        )
+        return {
+            'jump_id': jump_id,
+            'jump_runtime': jump_runtime,
+            'jump_artifacts': jump_artifacts,
+            'jump_run_doc': jump_run_doc,
+            'u5_base': u5_base,
+            'r16_head': r16_head,
+            'patch_sha': patch_sha,
+        }

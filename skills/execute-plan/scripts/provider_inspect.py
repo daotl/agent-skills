@@ -1,0 +1,742 @@
+"""Read-only stopped-run inspection, stage resolution, and binding-token generation for provider switching."""
+import base64
+import hashlib
+import json
+import os
+import re
+import subprocess
+
+from acceptance_cli import REV_RE, archon, require, resolve_run
+import implement_context as ic
+import linked_run as lr
+from plan_acceptance import validate_git
+from provider_preflight import diagnose_stop, preflight_route
+from provider_route import (
+    assess_peer_eligibility,
+    evaluate_review_evidence,
+    extract_old_route,
+)
+import stage_diagnostics as sd
+import workflow_config as wc
+
+
+VALID_SCOPES = ('remaining',)
+TOKEN_PREFIX = 'sw1.'
+
+
+def _b64url_encode(raw_bytes):
+    return base64.urlsafe_b64encode(raw_bytes).decode('ascii').rstrip('=')
+
+
+def _b64url_decode(encoded):
+    pad = '=' * (-len(encoded) % 4)
+    return base64.urlsafe_b64decode((encoded + pad).encode('ascii'))
+
+
+def encode_token(route_payload, binding_digest):
+    """Build a self-describing, integrity-bound token without writing preview state to disk."""
+    compact = json.dumps(route_payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return f'{TOKEN_PREFIX}{_b64url_encode(compact)}.{binding_digest}'
+
+
+def decode_token(token):
+    """Decode and validate the structural integrity of a switch-context token."""
+    require(isinstance(token, str) and token.startswith(TOKEN_PREFIX),
+            'invalid switch context token; run switch-context first')
+    rest = token[len(TOKEN_PREFIX):]
+    encoded, sep, digest = rest.rpartition('.')
+    require(sep == '.' and bool(encoded) and bool(re.fullmatch(r'[0-9a-f]{64}', digest)),
+            'malformed switch context token; run switch-context again')
+    try:
+        payload = json.loads(_b64url_decode(encoded).decode('utf-8'))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError(f'malformed switch context token: {exc}') from exc
+    require(isinstance(payload, dict) and set(payload) == {'provider', 'model', 'effort', 'scope'},
+            'malformed switch context token payload')
+    require(isinstance(payload['provider'], str) and bool(payload['provider'].strip())
+            and isinstance(payload['model'], str) and bool(payload['model'].strip())
+            and (payload['effort'] is None or (isinstance(payload['effort'], str) and bool(payload['effort'].strip())))
+            and isinstance(payload['scope'], str) and payload['scope'] in VALID_SCOPES,
+            'malformed route in switch context token')
+    require(wc._yaml_safe_scalar(payload['provider'], 'provider') == payload['provider'],
+            'malformed provider in switch context token')
+    require(wc._yaml_safe_scalar(payload['model'], 'model') == payload['model'],
+            'malformed model in switch context token')
+    if payload['effort'] is not None:
+        require(wc._yaml_safe_scalar(payload['effort'], 'effort') == payload['effort'],
+                'malformed effort in switch context token')
+    return payload, digest
+
+
+def compute_authoritative_patch_digest(d, base, head):
+    """Compute the SHA-256 hex digest of the authoritative journal-free binary diff for base..head."""
+    d.git('merge-base', '--is-ancestor', base, head)
+    raw = subprocess.check_output(
+        ['git', '--no-optional-locks', 'diff', '--no-ext-diff', '--no-textconv', '--binary',
+         base, head, *d.review_pathspec()]
+    )
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _count_committed_code_findings_rounds(d, scope_name, base_sha, head_sha):
+    """Count completed findings rounds committed for scope_name in base_sha..head_sha (never counting interrupted attempts)."""
+    expected_subject = f'code review ({scope_name}): apply findings'
+    raw = d.git('rev-list', '--format=%s', f'{base_sha}..{head_sha}')
+    return sum(1 for line in raw.splitlines() if line == expected_subject)
+
+
+def _count_committed_plan_rounds(d, rev, head_sha):
+    """Count completed plan findings rounds committed in rev..head_sha."""
+    expected_subject = 'plan review (plan): apply findings'
+    raw = d.git('rev-list', '--format=%s', f'{rev}..{head_sha}')
+    return sum(1 for line in raw.splitlines() if line == expected_subject)
+
+
+def _preserve_fix_stage_state(
+    d, observed_git, stage_blocker_art, stage_resume_art, scope_ctx,
+    *, review_route=None, review_peer_eligibility=None, review_was_switched=False,
+):
+    """Validate parent fix-receipt (stripping stale _recovery_token) and record historical review route provenance."""
+    preserved_stage_resume = None
+    if observed_git['dirty'] and isinstance(stage_blocker_art, dict) and stage_blocker_art.get('status') == 'blocked':
+        cp = sd.matching_stage_resume(d, scope_ctx, 'fix_code')
+        require(cp is not None,
+                'dirty fix stage has an active blocker; inspect with stage-status and run resume-stage before switching provider')
+        preserved_stage_resume = cp
+    elif isinstance(stage_resume_art, dict):
+        cp = sd.matching_stage_resume(d, scope_ctx, 'fix_code')
+        if cp is not None:
+            preserved_stage_resume = cp
+    validated_fix = d._matching_fix_receipt()
+    prior_route = validated_fix.get('review_route') if validated_fix.get('pre_switch_review') is True else None
+    if prior_route is None and isinstance(review_route, dict) and (review_route.get('provider') or review_route.get('model')):
+        prior_route = {
+            'provider': review_route.get('provider'),
+            'model': review_route.get('model'),
+            'effort': review_route.get('effort'),
+        }
+    prior_peer_elig = (
+        validated_fix.get('review_peer_eligibility')
+        if validated_fix.get('pre_switch_review') is True and isinstance(validated_fix.get('review_peer_eligibility'), dict)
+        else (review_peer_eligibility if isinstance(review_peer_eligibility, dict) else {})
+    )
+    prior_was_switched = (
+        bool(validated_fix.get('review_was_switched'))
+        if validated_fix.get('pre_switch_review') is True
+        else bool(review_was_switched)
+    )
+    preserved_fix_receipt = {
+        **validated_fix,
+        'report': d.canonical_report(validated_fix['report']),
+        'pre_switch_review': True,
+        'review_route': prior_route,
+        'review_peer_eligibility': prior_peer_elig,
+        'review_was_switched': prior_was_switched,
+    }
+    return preserved_fix_receipt, preserved_stage_resume
+
+
+def _active_module_budget(parent_home, parent_kind, stored_parent, original_limits, target_kind, active_scope):
+    """Determine the active scope's total round budget and already-used rounds before this switch."""
+    if target_kind == 'plan':
+        if parent_kind == 'switch' and stored_parent.get('resume_mode') == 'normal':
+            return stored_parent['current_budget'], stored_parent['used_rounds']
+        return wc.read_pinned_limit(parent_home / 'assets', 'review_plan'), 0
+    if target_kind == 'final':
+        pinned_final = wc.read_pinned_limit(parent_home / 'assets', 'final_review')
+        if parent_kind == 'continuation' and stored_parent.get('target_kind') == 'final':
+            return stored_parent['new_total_budget'], stored_parent['used_rounds']
+        if parent_kind == 'switch' and stored_parent.get('resume_mode') == 'switch_final':
+            return stored_parent['current_budget'], stored_parent['used_rounds']
+        return pinned_final, 0
+    if parent_kind == 'continuation' and stored_parent.get('target_kind') == 'module' and stored_parent.get('scope') == active_scope:
+        return stored_parent['new_total_budget'], stored_parent['used_rounds']
+    if (parent_kind == 'switch'
+            and stored_parent.get('resume_mode') == 'switch_module_review'
+            and stored_parent.get('active_scope') == active_scope):
+        return stored_parent['current_budget'], stored_parent['used_rounds']
+    return wc.read_pinned_limit(parent_home / 'assets', 'review_code'), 0
+
+
+def _inspect_pre_partition_stage(
+    d, plan, rev, head, observed_git, parent_home, parent_kind, stored_parent,
+    original_limits, acceptance_art, acceptance_commit_art, plan_commit_art, plan_accepted_by_human,
+):
+    """Resolve stage details when no module partition exists yet (plan review or switch_sizing)."""
+    plan_done = False
+    reviewed_sha_for_sizing = None
+    plan_journal = str(plan.with_name(plan.stem + '-review.md'))
+    allowed_plan_paths = {str(plan), plan_journal}
+    if isinstance(acceptance_commit_art, dict) and acceptance_commit_art.get('result') == d.ACCEPTED and head != acceptance_commit_art.get('parent'):
+        require(d.committed_plan_result() == d.ACCEPTED,
+                'committed plan acceptance disagrees with HEAD; inspect checkout before switching provider')
+        plan_done = True
+        plan_accepted_by_human = True
+        reviewed_sha_for_sizing = head
+    elif isinstance(plan_commit_art, dict) and plan_commit_art.get('result') == 'clean' and head != plan_commit_art.get('parent'):
+        require(d.committed_plan_result() == 'clean',
+                'committed clean plan review disagrees with HEAD; inspect checkout before switching provider')
+        plan_done = True
+        reviewed_sha_for_sizing = head
+    elif isinstance(stored_parent, dict) and stored_parent.get('resume_mode') == 'switch_sizing':
+        plan_done = True
+        reviewed_sha_for_sizing = stored_parent.get('reviewed_sha_for_sizing')
+        require(
+            isinstance(reviewed_sha_for_sizing, str)
+            and bool(REV_RE.fullmatch(reviewed_sha_for_sizing))
+            and reviewed_sha_for_sizing == head,
+            'chained switch_sizing HEAD no longer matches stored reviewed_sha_for_sizing; inspect checkout',
+        )
+
+    committed_plan_paths = d.git_paths('diff', '--no-renames', '--name-only', '-z', rev, head)
+    extra_committed = sorted(committed_plan_paths - allowed_plan_paths)
+    require(not extra_committed,
+            f'unexpected committed changes outside plan/journal before sizing: {", ".join(extra_committed)}')
+
+    if plan_done:
+        require(not observed_git['dirty'],
+                'working tree or index is dirty at sizing stage; clean or inspect before switching provider')
+        lr.canonical_plan_matches(plan, reviewed_sha_for_sizing, head, action_label='provider switch')
+        return {
+            'resume_mode': 'switch_sizing',
+            'first_unfinished_stage': 'size_modules',
+            'active_scope': 'partition',
+            'base_sha': reviewed_sha_for_sizing,
+            'current_budget': original_limits['plan_review'],
+            'used_rounds': _count_committed_plan_rounds(d, rev, head),
+            'remaining_rounds': original_limits['code_review'],
+            'required_stages': ['size_modules', 'implement', 'code_review', 'fix_code'],
+            'reviewed_sha_for_sizing': reviewed_sha_for_sizing,
+            'plan_accepted_by_human': plan_accepted_by_human,
+        }
+
+    require(
+        acceptance_art is None,
+        'parent run has a recorded uncommitted plan acceptance; '
+        'resume the parent run once to commit accepted_by_human before switching provider',
+    )
+    uncommitted = set(
+        observed_git['staged_paths'] + observed_git['unstaged_paths'] + observed_git['untracked_paths']
+    )
+    require(uncommitted <= {str(plan)},
+            'unexpected uncommitted changes outside plan file during plan review; inspect checkout')
+    require(not observed_git['dirty'],
+            'uncommitted plan draft changes during plan review; inspect draft or use acceptance-context / accept-plan before switching provider')
+    current_budget, carried_used = _active_module_budget(
+        parent_home, parent_kind, stored_parent, original_limits, 'plan', 'plan'
+    )
+    used_rounds = max(carried_used, _count_committed_plan_rounds(d, rev, head))
+    remaining_rounds = current_budget - used_rounds
+    require(remaining_rounds >= 1,
+            'plan review round budget is exhausted; use acceptance-context / accept-plan instead of switching provider')
+    return {
+        'resume_mode': 'normal',
+        'first_unfinished_stage': 'review_plan.plan_review',
+        'active_scope': 'plan',
+        'base_sha': rev,
+        'current_budget': current_budget,
+        'used_rounds': used_rounds,
+        'remaining_rounds': remaining_rounds,
+        'required_stages': ['plan_review', 'size_modules', 'implement', 'code_review', 'fix_code'],
+        'reviewed_sha_for_sizing': None,
+        'plan_accepted_by_human': plan_accepted_by_human,
+    }
+
+
+def _inspect_final_stage(
+    d, plan, rev, head, observed_git, artifacts, parent_home, parent_kind, stored_parent,
+    original_limits, groups, scopes, resolved, part_base, scope_ctx, verified, implemented,
+    verification, fix_receipt_art, stage_blocker_art, stage_resume_art,
+    old_route, prior_peer_eligibility, parent_was_switched,
+):
+    """Resolve stage details when all modules are resolved and final-plan review/fix is active."""
+    require(len(groups) > 1, 'all modules are already completed; nothing left to switch')
+    base_sha = part_base
+    last_boundary = resolved[scopes[-1]]
+    expected_scope = {'scope': 'final-plan', 'base': part_base, 'plan': str(plan), 'review_plan': str(plan)}
+    if scope_ctx is not None:
+        if scope_ctx != expected_scope:
+            require(
+                isinstance(scope_ctx, dict)
+                and scope_ctx.get('scope') == scopes[-1]
+                and head == last_boundary,
+                'parent scope artifact disagrees with final-plan scope',
+            )
+            verified = implemented = verification = None
+            scope_ctx = expected_scope
+    else:
+        scope_ctx = expected_scope
+
+    code_log_blob = lr.trusted_code_log_blob(
+        d, artifacts, plan, 'final-plan', last_boundary, head,
+        stored_parent=stored_parent, scope_base=part_base,
+    )
+    lr.validate_preserved_commits_and_config(
+        d, plan, rev, part_base, last_boundary, head, expected_code_log_blob=code_log_blob
+    )
+    require(
+        head == last_boundary or verified == ['final-plan', base_sha, head],
+        'unverified commits beyond last completed module at final-plan review; inspect checkout before switching provider',
+    )
+    require(
+        not observed_git['protected_paths'],
+        f'protected paths modified in worktree: {", ".join(observed_git["protected_paths"])}',
+    )
+    clean_art = lr.read_artifact(artifacts, 'clean', required=False)
+    require(clean_art != ['final-plan', base_sha, head],
+            'final-plan review already has a clean receipt at HEAD; resume to finish')
+    current_budget, carried_used = _active_module_budget(
+        parent_home, parent_kind, stored_parent, original_limits, 'final', 'final-plan'
+    )
+    used_rounds = max(carried_used, _count_committed_code_findings_rounds(d, 'final-plan', last_boundary, head))
+    remaining_rounds = current_budget - used_rounds
+    require(remaining_rounds >= 1,
+            'final review round budget is exhausted; use continue-review-context / continue-review instead')
+
+    fix_ready = (
+        isinstance(fix_receipt_art, dict)
+        and fix_receipt_art.get('scope') == 'final-plan'
+        and fix_receipt_art.get('base') == base_sha
+        and fix_receipt_art.get('sha') == head
+        and isinstance(fix_receipt_art.get('report'), dict)
+    )
+    patch_digest = preserved_fix_receipt = preserved_stage_resume = None
+    if fix_ready:
+        preserved_fix_receipt, preserved_stage_resume = _preserve_fix_stage_state(
+            d, observed_git, stage_blocker_art, stage_resume_art, scope_ctx,
+            review_route=old_route,
+            review_peer_eligibility=prior_peer_eligibility,
+            review_was_switched=parent_was_switched,
+        )
+        first_stage = 'final_review.fix_code'
+        req_stages = ['fix_code', 'code_review']
+    else:
+        require(not observed_git['dirty'],
+                'working tree or index is dirty at final code review; inspect checkout before switching provider')
+        patch_digest = compute_authoritative_patch_digest(d, base_sha, head)
+        first_stage = 'final_review.code_review'
+        req_stages = ['code_review', 'fix_code']
+
+    return {
+        'resume_mode': 'switch_final', 'first_unfinished_stage': first_stage,
+        'active_scope': 'final-plan', 'base_sha': base_sha, 'remaining_modules': [],
+        'current_budget': current_budget, 'used_rounds': used_rounds,
+        'remaining_rounds': remaining_rounds, 'required_stages': req_stages,
+        'scope_ctx': scope_ctx, 'verified': verified, 'implemented': implemented,
+        'verification': verification, 'patch_digest': patch_digest,
+        'fix_receipt': preserved_fix_receipt, 'stage_resume': preserved_stage_resume,
+    }
+
+
+def _inspect_module_stage(
+    d, plan, rev, head, observed_git, artifacts, parent_home, parent_kind, stored_parent,
+    original_limits, partition, scopes, completed, skipped, resolved, part_base, idx,
+    scope_ctx, verified, implemented, verification, fix_receipt_art, stage_blocker_art,
+    stage_resume_art, old_route, prior_peer_eligibility, parent_was_switched,
+):
+    """Resolve stage details for an active unfinished module (implement, code_review, or fix_code)."""
+    active_scope = scopes[idx]
+    previous = scopes[idx - 1] if idx else None
+    base_sha = resolved[previous] if idx else part_base
+    remaining_modules = scopes[idx + 1:]
+    expected_scope = ic.build_module_context(
+        d, partition, idx, base_sha,
+        completed=completed, skipped=skipped,
+        approved_sha=rev, plan_str=str(plan),
+    )
+    legacy_scope = ic.legacy_module_scope(partition, idx, base_sha, plan_str=str(plan))
+    if scope_ctx is not None:
+        if scope_ctx not in (expected_scope, legacy_scope):
+            require(
+                isinstance(scope_ctx, dict)
+                and previous is not None
+                and scope_ctx.get('scope') == previous
+                and head == base_sha,
+                'parent scope artifact disagrees with active module',
+            )
+            verified = implemented = verification = None
+        scope_ctx = expected_scope
+    else:
+        scope_ctx = expected_scope
+
+    code_log_blob = lr.trusted_code_log_blob(
+        d, artifacts, plan, active_scope, base_sha, head, stored_parent=stored_parent
+    )
+    lr.validate_preserved_commits_and_config(
+        d, plan, rev, part_base, base_sha, head, expected_code_log_blob=code_log_blob
+    )
+    clean_art = lr.read_artifact(artifacts, 'clean', required=False)
+    require(clean_art != [active_scope, base_sha, head],
+            f'module {active_scope} already has a clean review at HEAD; resume to advance')
+
+    patch_digest = preserved_fix_receipt = preserved_stage_resume = None
+    if verified == [active_scope, base_sha, head]:
+        current_budget, carried_used = _active_module_budget(
+            parent_home, parent_kind, stored_parent, original_limits, 'module', active_scope
+        )
+        used_rounds = max(carried_used, _count_committed_code_findings_rounds(d, active_scope, base_sha, head))
+        remaining_rounds = current_budget - used_rounds
+        require(remaining_rounds >= 1,
+                f'code review round budget for {active_scope} is exhausted; use continue-review-context / continue-review instead')
+        fix_ready = (
+            isinstance(fix_receipt_art, dict)
+            and fix_receipt_art.get('scope') == active_scope
+            and fix_receipt_art.get('base') == base_sha
+            and fix_receipt_art.get('sha') == head
+            and isinstance(fix_receipt_art.get('report'), dict)
+        )
+        if fix_ready:
+            require(not observed_git['protected_paths'],
+                    f'protected paths modified in worktree: {", ".join(observed_git["protected_paths"])}')
+            preserved_fix_receipt, preserved_stage_resume = _preserve_fix_stage_state(
+                d, observed_git, stage_blocker_art, stage_resume_art, scope_ctx,
+                review_route=old_route,
+                review_peer_eligibility=prior_peer_eligibility,
+                review_was_switched=parent_was_switched,
+            )
+            resume_mode = 'switch_module_review'
+            first_stage = 'continued_module_review.fix_code' if parent_kind == 'continuation' else 'modules.review_code.fix_code'
+            req_stages = ['fix_code', 'code_review'] + (['implement'] if remaining_modules else [])
+        else:
+            require(not observed_git['dirty'],
+                    'working tree or index is dirty at code review; inspect checkout before switching provider')
+            patch_digest = compute_authoritative_patch_digest(d, base_sha, head)
+            resume_mode = 'switch_module_review'
+            first_stage = 'continued_module_review.code_review' if parent_kind == 'continuation' else 'modules.review_code.code_review'
+            req_stages = ['code_review', 'fix_code'] + (['implement'] if remaining_modules else [])
+    else:
+        require(not observed_git['protected_paths'],
+                f'protected paths modified in worktree: {", ".join(observed_git["protected_paths"])}')
+        commits_ahead = int(d.git('rev-list', '--count', f'{base_sha}..{head}'))
+        resume_cp = sd.matching_stage_resume(d, scope_ctx, 'implement')
+        if observed_git['dirty'] or commits_ahead > 0:
+            require(resume_cp is not None,
+                    'dirty or uncertain implementation checkout; inspect with stage-status and run resume-stage before switching provider')
+            preserved_stage_resume = resume_cp
+        elif isinstance(stage_blocker_art, dict) and stage_blocker_art.get('status') == 'blocked' and resume_cp is not None:
+            preserved_stage_resume = resume_cp
+        current_budget = original_limits['code_review']
+        used_rounds = 0
+        remaining_rounds = current_budget
+        resume_mode = 'switch_module_implement'
+        first_stage = 'modules.implement'
+        req_stages = ['implement', 'code_review', 'fix_code']
+
+    return {
+        'resume_mode': resume_mode, 'first_unfinished_stage': first_stage,
+        'active_scope': active_scope, 'base_sha': base_sha, 'remaining_modules': remaining_modules,
+        'current_budget': current_budget, 'used_rounds': used_rounds,
+        'remaining_rounds': remaining_rounds, 'required_stages': req_stages,
+        'scope_ctx': scope_ctx, 'verified': verified, 'implemented': implemented,
+        'verification': verification, 'patch_digest': patch_digest,
+        'fix_receipt': preserved_fix_receipt, 'stage_resume': preserved_stage_resume,
+    }
+
+
+def _build_switch_preview(
+    *, run, record, run_id, root_run_id, cwd, gitdir, plan, rev, expected_branch, head,
+    stage_info, observed_git, wt_digest, patch_digest, original_limits, completed, skipped,
+    plan_accepted_by_human, old_route, requested_route, preflight, peer_eligibility,
+    evidence_reuse, stop_diag, recovery_art, stage_blocker_art,
+):
+    """Build the integrity-bound preview token, operator conditions, and context payload."""
+    provider = requested_route['provider']
+    model = requested_route['model']
+    effort = requested_route['effort']
+    scope = requested_route['scope']
+    parent_status = run['status']
+    pause_meta = run.get('metadata', {}).get('operator_pause')
+    parent_stopped_at = (
+        run.get('completed_at')
+        or (pause_meta.get('pausedAt') if isinstance(pause_meta, dict) else None)
+        or run.get('last_activity_at')
+    )
+    attempt_binding = {
+        'parent_status': parent_status,
+        'parent_stopped_at': parent_stopped_at,
+        'first_failed_node': record.get('first_failed_node') if isinstance(record, dict) else None,
+        'recovery_generation': recovery_art.get('generation') if isinstance(recovery_art, dict) else None,
+        'blocker_attempt': stage_blocker_art.get('attempt') if isinstance(stage_blocker_art, dict) else None,
+    }
+    binding = {
+        'run_id': run_id, 'root_run_id': root_run_id, 'attempt': attempt_binding,
+        'workspace': str(cwd), 'git_dir': str(gitdir), 'plan': str(plan), 'rev': rev,
+        'branch': expected_branch, 'head': head, 'base': stage_info['base_sha'],
+        'patch_sha256': patch_digest, 'worktree_digest': wt_digest,
+        'resume_mode': stage_info['resume_mode'],
+        'first_unfinished_stage': stage_info['first_unfinished_stage'],
+        'active_scope': stage_info['active_scope'],
+        'used_rounds': stage_info['used_rounds'],
+        'current_budget': stage_info['current_budget'],
+        'remaining_rounds': stage_info['remaining_rounds'],
+        'original_limits': original_limits, 'completed': completed, 'skipped': skipped,
+        'requested_route': requested_route, 'resolved_route': preflight['resolved'],
+        'peer_eligibility': peer_eligibility, 'evidence_reuse': evidence_reuse,
+        'plan_accepted_by_human': plan_accepted_by_human,
+    }
+    binding_digest = hashlib.sha256(json.dumps(binding, sort_keys=True).encode('utf-8')).hexdigest()
+    eligible = preflight['passed']
+    token = encode_token(requested_route, binding_digest) if eligible else None
+
+    conditions = [
+        f"Switches execution route for scope '{scope}' (all remaining unfinished stages) from "
+        f"{old_route.get('provider') or 'unknown'}/{old_route.get('model') or 'unknown'} "
+        f"(effort={old_route.get('effort') or 'unspecified'}) to {provider}/{model} "
+        f"(effort={effort or 'default'}) without modifying repo config, global Archon defaults, or other projects.",
+        f"Resumes at first unfinished stage '{stage_info['first_unfinished_stage']}' "
+        f"(scope: {stage_info['active_scope']}, HEAD: {head[:12]}) "
+        'without skipping any module, restarting plan review, or requesting a second plan approval.',
+        f"Preserves remaining review budget ({stage_info['remaining_rounds']} remaining of "
+        f"{stage_info['current_budget']} total; {stage_info['used_rounds']} committed findings round(s) used; "
+        'interrupted attempt is not counted as a findings round).',
+    ]
+    if evidence_reuse['has_partial_evidence']:
+        conditions.append(
+            f"Preserves {evidence_reuse['reuse_count']} completed role result(s) under their original model provenance "
+            f"and schedules {evidence_reuse['rerun_count']} remaining/incompatible role(s) on {provider}/{model}."
+        )
+    if peer_eligibility['coincides_with_primary']:
+        conditions.append(peer_eligibility['reason'])
+    if stop_diag['category'] == 'human_decision_required':
+        conditions.append(
+            'WARNING: Parent stop includes pending human product decisions; switching providers will not answer them.'
+        )
+
+    context = {
+        'eligible': eligible, 'token': token, 'run_id': run_id, 'root_run_id': root_run_id,
+        'parent_status': parent_status, 'parent_stopped_at': parent_stopped_at,
+        'plan': str(plan), 'rev': rev, 'branch': expected_branch, 'head': head,
+        'base': stage_info['base_sha'], 'patch_sha256': patch_digest,
+        'worktree_state': {
+            'dirty': observed_git['dirty'],
+            'staged_paths': observed_git['staged_paths'],
+            'unstaged_paths': observed_git['unstaged_paths'],
+            'untracked_paths': observed_git['untracked_paths'],
+            'worktree_digest': wt_digest,
+        },
+        'stop_diagnosis': stop_diag,
+        'route': {
+            'old': old_route,
+            'requested': preflight['requested'],
+            'resolved': preflight['resolved'],
+            'observed': preflight['observed'],
+        },
+        'preflight': {
+            'passed': preflight['passed'],
+            'cli_reachable': preflight['cli_reachable'],
+            'cli_path': preflight['cli_path'],
+            'workflow_adapter_available': preflight['workflow_adapter_available'],
+            'installed_providers': preflight['installed_providers'],
+            'execution_path': preflight['execution_path'],
+            'unsupported_capabilities': preflight['unsupported_capabilities'],
+            'checks': preflight['checks'],
+            'actionable_instructions': preflight['actionable_instructions'],
+        },
+        'resume_plan': {
+            'scope': scope,
+            'resume_mode': stage_info['resume_mode'],
+            'first_unfinished_stage': stage_info['first_unfinished_stage'],
+            'active_scope': stage_info['active_scope'],
+            'required_stages': stage_info['required_stages'],
+            'used_rounds': stage_info['used_rounds'],
+            'current_budget': stage_info['current_budget'],
+            'remaining_rounds': stage_info['remaining_rounds'],
+            'original_limits': original_limits,
+            'completed_modules': list(completed),
+            'skipped_modules': list(skipped),
+            'remaining_modules': stage_info.get('remaining_modules', []),
+            'plan_accepted_by_human': plan_accepted_by_human,
+        },
+        'evidence_reuse': evidence_reuse,
+        'peer_eligibility': peer_eligibility,
+        'conditions': conditions,
+        'actionable_instructions': preflight['actionable_instructions'],
+    }
+    return context, attempt_binding
+
+
+def inspect_switch(
+    d, run_id, provider, model, effort, scope,
+    *, probe=False, ignore_switch_id=None, archon_fn=None,
+    adapter_inspector=None, probe_fn=None, which_fn=None, run_fn=None,
+):
+    """Inspect a stopped execute-plan run, evaluate preflight/evidence/peer eligibility, and build a preview context."""
+    call_archon = archon if archon_fn is None else archon_fn
+    run, record, cwd, gitdir, common, project_id, artifacts, inputs, (parent_home, parent_kind, parent_child_id) = resolve_run(
+        run_id,
+        allowed_statuses=('failed', 'paused', 'cancelled'),
+        status_message='run must be failed, paused, or cancelled before switching provider (stop or pause it first)',
+        missing_marker_message='missing run artifact run: execute-plan-run.json',
+        archon_fn=call_archon,
+        check_runtime=lr.resolve_parent_runtime,
+    )
+    lr.require_unclaimed(gitdir, run_id, ignore_switch_id=ignore_switch_id)
+
+    rev = inputs['rev']
+    validate_git(d)
+    plan = d.plan_path(inputs['plan'])
+    expected_branch = d.branch(plan, rev)
+    require(d.git('branch', '--show-current') == expected_branch,
+            'not on the run branch for this plan and revision')
+    d.git('cat-file', '-e', f'{rev}:{plan}')
+
+    plan_art = lr.read_artifact(artifacts, 'plan', required=True)
+    require(plan_art == str(plan), 'parent plan artifact disagrees with run inputs')
+
+    head = d.head()
+    lr.check_no_pending_commit_intent(artifacts, head, action_label='switching provider')
+
+    root_run_id, original_limits, stored_parent = lr.validate_parent_chain(
+        gitdir, parent_home, artifacts, parent_kind, parent_child_id, run_id
+    )
+    lr.require_config_unchanged(d, rev, head)
+
+    old_route = extract_old_route(run, parent_home, artifacts, stored_parent=stored_parent)
+    prior_route_ctx, prior_peer_eligibility, _ = lr.read_inherited_route_context(
+        parent_home, stored_parent=stored_parent
+    )
+    parent_was_switched = bool(
+        prior_route_ctx is not None
+        or (isinstance(stored_parent, dict) and stored_parent.get('_kind') == 'switch')
+    )
+    stop_diag = diagnose_stop(run, record, artifacts)
+
+    partition = lr.read_artifact(artifacts, 'partition', required=False)
+    completed = lr.read_artifact(artifacts, 'completed', required=False) or {}
+    skipped = lr.read_artifact(artifacts, 'skipped', required=False) or {}
+    scope_ctx = lr.read_artifact(artifacts, 'scope', required=False)
+    verified = lr.read_artifact(artifacts, 'verified', required=False)
+    implemented = lr.read_artifact(artifacts, 'implemented', required=False)
+    verification = lr.read_artifact(artifacts, 'verification', required=False)
+    fix_receipt_art = lr.read_artifact(artifacts, 'fix-receipt', required=False)
+    stage_resume_art = lr.read_artifact(artifacts, 'stage-resume', required=False)
+    stage_blocker_art = lr.read_artifact(artifacts, 'stage-blocker', required=False)
+    recovery_art = lr.read_artifact(artifacts, 'recovery', required=False)
+    partial_review_art = lr.read_artifact(artifacts, 'partial-review', required=False)
+    if partial_review_art is None and isinstance(recovery_art, dict) and isinstance(recovery_art.get('partial_review'), dict):
+        partial_review_art = recovery_art['partial_review']
+    acceptance_art = lr.read_artifact(artifacts, 'acceptance', required=False)
+    acceptance_commit_art = lr.read_artifact(artifacts, 'acceptance-commit', required=False)
+    plan_commit_art = lr.read_artifact(artifacts, 'plan-commit', required=False)
+
+    env_view = {
+        **os.environ,
+        'ARTIFACTS_DIR': str(artifacts),
+        'INPUTS_REV': rev,
+        'INPUTS_PLAN': str(plan),
+        'INPUTS_HOME': str(parent_home),
+    }
+    saved_env = {k: os.environ.get(k) for k in ('ARTIFACTS_DIR', 'INPUTS_REV', 'INPUTS_PLAN', 'INPUTS_HOME')}
+    try:
+        os.environ.update(env_view)
+        observed_git = sd.observe_git_state(d)
+        patch_digest = modules_state = preserved_fix_receipt = preserved_stage_resume = reviewed_sha_for_sizing = None
+        has_modules_state = False
+        prior_resolved_count = 0
+        plan_accepted_by_human = bool(acceptance_art is not None or acceptance_commit_art is not None)
+        if not plan_accepted_by_human and isinstance(stored_parent, dict):
+            plan_accepted_by_human = bool(stored_parent.get('plan_accepted_by_human'))
+        if not plan_accepted_by_human:
+            plan_log = plan.with_name(plan.stem + '-review.md')
+            if plan_log.is_file() and not plan_log.is_symlink():
+                try:
+                    if d.ACCEPTED in plan_log.read_text(encoding='utf-8'):
+                        plan_accepted_by_human = True
+                except OSError:
+                    pass
+
+        if partition is None:
+            stage_info = _inspect_pre_partition_stage(
+                d, plan, rev, head, observed_git, parent_home, parent_kind, stored_parent,
+                original_limits, acceptance_art, acceptance_commit_art, plan_commit_art, plan_accepted_by_human,
+            )
+            reviewed_sha_for_sizing = stage_info['reviewed_sha_for_sizing']
+            plan_accepted_by_human = stage_info['plan_accepted_by_human']
+        else:
+            groups, scopes, resolved, part_base = lr.validate_partition_and_progress(
+                d, rev, partition, completed, skipped, head
+            )
+            lr.canonical_plan_matches(plan, partition['reviewed_sha'], head, action_label='provider switch')
+            modules_state, has_modules_state = lr.validate_modules_state(
+                artifacts, plan, rev, partition, groups, scopes, completed, skipped, head
+            )
+            prior_resolved_count = len(resolved)
+            if prior_resolved_count == len(scopes):
+                stage_info = _inspect_final_stage(
+                    d, plan, rev, head, observed_git, artifacts, parent_home, parent_kind, stored_parent,
+                    original_limits, groups, scopes, resolved, part_base, scope_ctx, verified, implemented,
+                    verification, fix_receipt_art, stage_blocker_art, stage_resume_art,
+                    old_route, prior_peer_eligibility, parent_was_switched,
+                )
+            else:
+                stage_info = _inspect_module_stage(
+                    d, plan, rev, head, observed_git, artifacts, parent_home, parent_kind, stored_parent,
+                    original_limits, partition, scopes, completed, skipped, resolved, part_base,
+                    prior_resolved_count, scope_ctx, verified, implemented, verification, fix_receipt_art,
+                    stage_blocker_art, stage_resume_art, old_route, prior_peer_eligibility, parent_was_switched,
+                )
+            scope_ctx = stage_info['scope_ctx']
+            verified = stage_info['verified']
+            implemented = stage_info['implemented']
+            verification = stage_info['verification']
+            patch_digest = stage_info['patch_digest']
+            preserved_fix_receipt = stage_info['fix_receipt']
+            preserved_stage_resume = stage_info['stage_resume']
+
+        observed_git = sd.observe_git_state(d, base=stage_info['base_sha'])
+        wt_digest = sd.worktree_digest(d, observed_git)
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    requested_route = {'provider': provider, 'model': model, 'effort': effort, 'scope': scope}
+    preflight = preflight_route(
+        requested_route, stage_info['required_stages'], probe=probe,
+        run_fn=run_fn, which_fn=which_fn, adapter_inspector=adapter_inspector, probe_fn=probe_fn,
+    )
+    recovery_for_peer = (
+        None
+        if (partition is not None and isinstance(recovery_art, dict) and recovery_art.get('kind') == 'plan')
+        else recovery_art
+    )
+    peer_eligibility = assess_peer_eligibility(
+        requested_route,
+        partial_review=partial_review_art,
+        recovery=recovery_for_peer,
+        prior_peer_eligibility=prior_peer_eligibility,
+    )
+    evidence_reuse = evaluate_review_evidence(
+        partial_review_art,
+        expected_kind='plan' if stage_info['active_scope'] == 'plan' else 'code',
+        expected_scope=stage_info['active_scope'],
+        expected_base=stage_info['base_sha'],
+        expected_head=head,
+        expected_patch_sha256=patch_digest,
+        old_route=old_route,
+        new_route=requested_route,
+    )
+    context, attempt_binding = _build_switch_preview(
+        run=run, record=record, run_id=run_id, root_run_id=root_run_id,
+        cwd=cwd, gitdir=gitdir, plan=plan, rev=rev, expected_branch=expected_branch, head=head,
+        stage_info=stage_info, observed_git=observed_git, wt_digest=wt_digest, patch_digest=patch_digest,
+        original_limits=original_limits, completed=completed, skipped=skipped,
+        plan_accepted_by_human=plan_accepted_by_human, old_route=old_route,
+        requested_route=requested_route, preflight=preflight, peer_eligibility=peer_eligibility,
+        evidence_reuse=evidence_reuse, stop_diag=stop_diag,
+        recovery_art=recovery_art, stage_blocker_art=stage_blocker_art,
+    )
+    state = {
+        'cwd': cwd, 'gitdir': gitdir, 'common': common, 'project_id': project_id,
+        'runs_dir': artifacts.parent, 'parent_artifacts': artifacts, 'parent_home': parent_home,
+        'partition': partition, 'completed': completed, 'skipped': skipped, 'scope_ctx': scope_ctx,
+        'verified': verified, 'implemented': implemented, 'verification': verification,
+        'modules_state': modules_state, 'has_modules_state': has_modules_state,
+        'fix_receipt': preserved_fix_receipt, 'stage_resume': preserved_stage_resume,
+        'partial_review': partial_review_art, 'prior_resolved_count': prior_resolved_count,
+        'reviewed_sha_for_sizing': reviewed_sha_for_sizing, 'attempt_binding': attempt_binding,
+        'adapter': preflight.get('_adapter'),
+    }
+    return context, state
