@@ -92,7 +92,11 @@ def extract_old_route(run, parent_home, artifacts, stored_parent=None):
 def _split_route_segments(value):
     if not isinstance(value, str) or not value.strip():
         return []
-    return [seg.strip().lower() for seg in value.strip().split('/') if seg.strip()]
+    return [seg.strip().lower() for seg in value.strip().split('/') if seg.strip() and any(ch.isalnum() for ch in seg)]
+
+
+def _valid_route_id(value):
+    return value if _split_route_segments(value) else None
 
 
 def _normalize_model_id(model):
@@ -296,19 +300,24 @@ def assess_peer_eligibility(
     if isinstance(prior_peer_eligibility, dict):
         prior_require = bool(prior_peer_eligibility.get('require_independent_peer'))
         prior_peer = prior_peer_eligibility.get('configured_peer')
-        if isinstance(prior_peer, dict) and (prior_peer.get('provider') or prior_peer.get('model')):
-            peer_provider = prior_peer.get('provider')
-            peer_model = prior_peer.get('model')
-            source = prior_peer.get('source') or 'inherited_peer_policy'
+        if isinstance(prior_peer, dict):
+            p_prov = _valid_route_id(prior_peer.get('provider'))
+            p_mod = _valid_route_id(prior_peer.get('model'))
+            if p_prov or p_mod:
+                peer_provider = p_prov
+                peer_model = p_mod
+                source = prior_peer.get('source') or 'inherited_peer_policy'
 
     configured = ce_peer if ce_peer is not None else _read_ce_peer_config()
     require_independent = prior_require
     if isinstance(configured, dict):
         if configured.get('require_independent_peer'):
             require_independent = True
-        if configured.get('provider') or configured.get('model'):
-            peer_provider = configured.get('provider') or peer_provider
-            peer_model = configured.get('model') or peer_model
+        c_prov = _valid_route_id(configured.get('provider'))
+        c_mod = _valid_route_id(configured.get('model'))
+        if c_prov or c_mod:
+            peer_provider = c_prov or peer_provider
+            peer_model = c_mod or peer_model
             source = configured.get('source') or source
 
     # Lower-trust partial_review may only strengthen require_independent_peer and may not overwrite
@@ -320,18 +329,23 @@ def assess_peer_eligibility(
                 require_independent = True
             if not peer_provider and not peer_model:
                 p_peer = policy.get('configured_peer')
-                if isinstance(p_peer, dict) and (p_peer.get('provider') or p_peer.get('model')):
-                    peer_provider = p_peer.get('provider')
-                    peer_model = p_peer.get('model')
-                    source = source or 'partial_review_policy'
+                if isinstance(p_peer, dict):
+                    p_prov = _valid_route_id(p_peer.get('provider'))
+                    p_mod = _valid_route_id(p_peer.get('model'))
+                    if p_prov or p_mod:
+                        peer_provider = p_prov
+                        peer_model = p_mod
+                        source = source or 'partial_review_policy'
 
     if not peer_provider and not peer_model and isinstance(recovery, dict):
         ext = recovery.get('external_review')
         if not isinstance(ext, dict) and isinstance(recovery.get('report'), dict):
             ext = recovery['report'].get('external_review')
-        if isinstance(ext, dict) and (ext.get('provider') or ext.get('route')):
-            peer_provider = ext.get('provider') or ext.get('route')
-            source = source or 'recovery_external_review'
+        if isinstance(ext, dict):
+            ext_id = _valid_route_id(ext.get('provider')) or _valid_route_id(ext.get('route'))
+            if ext_id:
+                peer_provider = ext_id
+                source = source or 'recovery_external_review'
 
     if not peer_provider and not peer_model:
         return {
@@ -682,10 +696,7 @@ def validate_switched_external_review(d, ext, *, route_context=None):
             PEER_POLICY_STRICT_REQUIRED,
         )
     if ext is not None and ext['status'] == 'completed' and (isinstance(active_route, dict) or peer_elig.get('require_independent_peer')):
-        has_peer_id = bool(
-            (isinstance(ext.get('provider'), str) and ext['provider'].strip())
-            or (isinstance(ext.get('route'), str) and ext['route'].strip())
-        )
+        has_peer_id = bool(_split_route_segments(ext.get('provider')) or _split_route_segments(ext.get('route')))
         if require_peer_id:
             _require(has_peer_id, PEER_POLICY_MISSING_ID)
         if has_peer_id:

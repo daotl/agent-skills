@@ -877,6 +877,66 @@ class ProviderSwitchLifecycleTests(ProviderSwitchTestBase):
             finally:
                 lock_link.unlink(missing_ok=True)
 
+    def test_delimiter_only_peer_ids_rejected_in_validate_report_and_assess_peer_eligibility(self):
+        """R8 #1: Delimiter-only peer IDs fail closed in validate_report() and assess_peer_eligibility()."""
+        active_route = {'provider': 'agy', 'model': 'gemini-4-neon-high'}
+        strict_ctx = (active_route, {'require_independent_peer': True}, True)
+
+        def _receipt(ext):
+            rep = self._report()
+            rep['external_review'] = {'status': 'completed', 'usable_receipt': True, **ext}
+            return rep
+
+        for ext, expected_msg in (
+            ({'provider': '/'}, pr.PEER_POLICY_MISSING_ID),
+            ({'route': '///'}, pr.PEER_POLICY_MISSING_ID),
+            ({'provider': '---'}, pr.PEER_POLICY_MISSING_ID),
+            ({'provider': '---', 'route': '///'}, pr.PEER_POLICY_MISSING_ID),
+            ({'provider': 'pi', 'route': 'pi/-'}, pr.PEER_POLICY_GENERIC_ROUTER),
+            ({'provider': 'custom', 'route': '---'}, pr.PEER_POLICY_GENERIC_ROUTER),
+        ):
+            with self.subTest(ext=ext):
+                with self.assertRaisesRegex(ValueError, expected_msg.replace('(', r'\(').replace(')', r'\)')):
+                    d.validate_report(_receipt(ext), route_context=strict_ctx)
+
+        # Valid independent peer still passes validate_report().
+        items, _summary = d.validate_report(
+            _receipt({'provider': 'claude', 'route': 'claude/claude-opus-4'}),
+            route_context=strict_ctx,
+        )
+        self.assertEqual(items, [])
+
+        # assess_peer_eligibility ignores delimiter-only configured peers instead of marking them independent.
+        for bad_peer in (
+            {'provider': '/', 'require_independent_peer': False},
+            {'provider': '///', 'require_independent_peer': True},
+            {'provider': '---', 'model': '///', 'require_independent_peer': True},
+        ):
+            with self.subTest(bad_peer=bad_peer):
+                elig = pr.assess_peer_eligibility(active_route, ce_peer=bad_peer)
+                self.assertEqual(elig['status'], 'not_configured')
+                self.assertIsNone(elig['configured_peer'])
+                self.assertIsNone(elig['independent'])
+                self.assertEqual(elig['require_independent_peer'], bad_peer['require_independent_peer'])
+
+        elig_rec = pr.assess_peer_eligibility(
+            active_route,
+            ce_peer={},
+            partial_review={'review_policy': {'configured_peer': {'provider': '///'}, 'require_independent_peer': True}},
+            recovery={'external_review': {'status': 'completed', 'provider': '---', 'route': '///'}},
+        )
+        self.assertEqual(elig_rec['status'], 'not_configured')
+        self.assertIsNone(elig_rec['configured_peer'])
+        self.assertTrue(elig_rec['require_independent_peer'])
+
+        elig_pi_dash = pr.assess_peer_eligibility(
+            active_route,
+            ce_peer={'provider': 'pi', 'model': 'pi/-', 'require_independent_peer': True},
+        )
+        self.assertEqual(elig_pi_dash['status'], 'blocked_independent_required')
+        self.assertFalse(elig_pi_dash['independent'])
+        self.assertTrue(elig_pi_dash['coincides_with_primary'])
+
 
 if __name__ == '__main__':
     unittest.main()
