@@ -419,12 +419,13 @@ def evaluate_review_evidence(
     policy = partial.get('review_policy') if isinstance(partial.get('review_policy'), dict) else {}
     policy_allows_reuse = policy.get('reuse_across_route_switch', True) is not False
 
+    valid_code_patch = isinstance(expected_patch_sha256, str) and bool(expected_patch_sha256)
     top_matches = (
         partial.get('kind') in (None, expected_kind)
         and partial.get('scope') == expected_scope
         and partial.get('base') == expected_base
         and partial.get('head') == expected_head
-        and (expected_kind != 'code' or partial.get('patch_sha256') == expected_patch_sha256)
+        and (expected_kind != 'code' or (valid_code_patch and partial.get('patch_sha256') == expected_patch_sha256))
     )
 
     roles_list = partial.get('roles') if isinstance(partial.get('roles'), list) else []
@@ -466,7 +467,10 @@ def evaluate_review_evidence(
                 binding.get('scope', expected_scope) == expected_scope
                 and binding.get('base', expected_base) == expected_base
                 and binding.get('head', expected_head) == expected_head
-                and (expected_kind != 'code' or binding.get('patch_sha256', expected_patch_sha256) == expected_patch_sha256)
+                and (
+                    expected_kind != 'code'
+                    or (valid_code_patch and binding.get('patch_sha256', expected_patch_sha256) == expected_patch_sha256)
+                )
             )
         )
 

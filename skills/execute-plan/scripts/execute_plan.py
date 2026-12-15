@@ -1499,13 +1499,16 @@ def review_action(reviewed, report):
             findings, _ = validate_report(report)
             require(not findings, 'pending clean code commit disagrees with current review findings')
             resume_code_commit()
-            return committed_code_result()
+            result = committed_code_result()
+            file_for('switch-evidence').unlink(missing_ok=True)
+            return result
     require(head() == reviewed and not dirty(), 'code review must be read-only; inspect the checkout')
     check_code_replacement(report)
     findings, _ = validate_report(report)
     if findings:
         ctx = load('scope')
         store('fix-receipt', {'scope': ctx['scope'], 'base': ctx['base'], 'sha': reviewed, 'report': report})
+        file_for('switch-evidence').unlink(missing_ok=True)
         return 'fix'
     file_for('fix-receipt').unlink(missing_ok=True)
     return finish('code', reviewed, report)
@@ -1530,7 +1533,7 @@ def plan_route():
                                   'pending plan result or subject disagrees; inspect the checkout')
         resume_plan_prepare(intent)
     result = committed_plan_result()
-    for key in ('plan-start', 'recovery', 'replacement'):
+    for key in ('plan-start', 'recovery', 'replacement', 'switch-evidence'):
         file_for(key).unlink(missing_ok=True)
     if exhausted_plan_round(result):
         return 'exhausted'  # Preserve the final committed receipt; never dispatch another reviewer.
@@ -1624,7 +1627,9 @@ def _apply_plan_acceptance(reviewed):
                 raise_if_hook_pending(sys.modules[__name__], intent, 'acceptance', ACCEPT_SUBJECT,
                                       'accepted decision and pending commit disagree')
             resume_plan_prepare(intent)
-        return committed_plan_result()
+        result = committed_plan_result()
+        file_for('switch-evidence').unlink(missing_ok=True)
+        return result
     require(acceptance_context(ctx['failure']) == ctx, 'decision context changed before commit; preserve edits outside the checkout, inspect the recorded decision and restore the exact accepted state before resuming')
     plan = plan_path(ctx['plan'])
     path = plan.with_name(plan.stem + '-review.md')
@@ -1640,6 +1645,7 @@ def _apply_plan_acceptance(reviewed):
              + '    ' + json.dumps(decision, sort_keys=True, ensure_ascii=False) + '\n')
     commit_review(path, entry.encode(), ACCEPT_SUBJECT, ctx['head'], ACCEPTED, accepted=decision)
     sd.clear_active_blocker(sys.modules[__name__], resolution='accepted_by_human', expected_stages=('review_plan.',))
+    file_for('switch-evidence').unlink(missing_ok=True)
     return committed_plan_result()
 
 

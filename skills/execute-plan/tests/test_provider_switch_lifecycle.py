@@ -976,6 +976,21 @@ class ProviderSwitchLifecycleTests(ProviderSwitchTestBase):
                 self.assertEqual(elig_soft['status'], 'reassess_required')
         self.assertFalse(pr.is_underspecified_generic_router({'provider': None, 'model': 'deepseek-r1'}))
 
+    def test_evaluate_review_evidence_rejects_missing_code_patch_sha256(self):
+        old_r, new_r = {'provider': 'openai', 'model': 'gpt-6.3-astra'}, {'provider': 'agy', 'model': 'gemini-4-neon-high'}
+        for missing in (None, ''):
+            roles = [
+                {'role': 'correctness', 'status': 'completed', 'input_binding': {'scope': 'U1', 'base': 'b1', 'head': 'h1'}},
+                {'role': 'testing', 'status': 'completed', 'input_binding': {'scope': 'U1', 'base': 'b1', 'head': 'h1', 'patch_sha256': missing}},
+            ]
+            partial = {'kind': 'code', 'scope': 'U1', 'base': 'b1', 'head': 'h1', 'roles': roles, **({} if missing is None else {'patch_sha256': missing})}
+            ev = pr.evaluate_review_evidence(
+                partial, expected_kind='code', expected_scope='U1', expected_base='b1', expected_head='h1',
+                expected_patch_sha256=missing, old_route=old_r, new_route=new_r,
+            )
+            self.assertEqual(ev['reusable_roles'], [])
+            self.assertEqual({r['role']: r['reason'] for r in ev['rerun_roles']}, {'correctness': 'input_or_patch_mismatch', 'testing': 'input_or_patch_mismatch'})
+
 
 if __name__ == '__main__':
     unittest.main()

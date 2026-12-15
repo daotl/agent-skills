@@ -978,5 +978,11 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
         ctx3, _ = ps.inspect_switch(d, SECOND_CHILD_RUN, 'pi', 'openai/gpt-6.3-astra', 'medium', 'remaining', archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter)
         self.assertEqual({r['role']: r['original_route']['provider'] for r in ctx3['evidence_reuse']['reusable_roles']}, {'correctness': 'claude', 'adversarial-peer': 'agy'})
 
+    def test_chained_switch_non_review_fix_code_ignores_and_clears_stale_switch_evidence(self):
+        self._run_chained_non_review_switch(mode='fix_code')
+
+    def test_chained_switch_non_review_size_modules_ignores_and_clears_stale_switch_evidence(self):
+        self._run_chained_non_review_switch(mode='size_modules')
+
 if __name__ == '__main__':
     unittest.main()

@@ -667,19 +667,6 @@ def inspect_switch(
     stage_resume_art = lr.read_artifact(artifacts, 'stage-resume', required=False)
     stage_blocker_art = lr.read_artifact(artifacts, 'stage-blocker', required=False)
     recovery_art = lr.read_artifact(artifacts, 'recovery', required=False)
-    partial_review_art = lr.read_artifact(artifacts, 'partial-review', required=False)
-    evidence_old_route = old_route
-    if partial_review_art is None and isinstance(recovery_art, dict) and isinstance(recovery_art.get('partial_review'), dict):
-        partial_review_art = recovery_art['partial_review']
-    if partial_review_art is None:
-        switch_ev_art = lr.read_artifact(artifacts, 'switch-evidence', required=False)
-        if isinstance(switch_ev_art, dict) and isinstance(switch_ev_art.get('partial_review'), dict):
-            partial_review_art = switch_ev_art['partial_review']
-            ev_old = switch_ev_art.get('evidence_old_route')
-            if not isinstance(ev_old, dict):
-                ev_old = switch_ev_art.get('old_route')
-            if isinstance(ev_old, dict):
-                evidence_old_route = ev_old
     acceptance_art = lr.read_artifact(artifacts, 'acceptance', required=False)
     acceptance_commit_art = lr.read_artifact(artifacts, 'acceptance-commit', required=False)
     plan_commit_art = lr.read_artifact(artifacts, 'plan-commit', required=False)
@@ -762,6 +749,23 @@ def inspect_switch(
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+    is_review_stage = stage_info['first_unfinished_stage'].endswith(('.plan_review', '.code_review'))
+    partial_review_art = None
+    evidence_old_route = old_route
+    if is_review_stage:
+        partial_review_art = lr.read_artifact(artifacts, 'partial-review', required=False)
+        if partial_review_art is None and isinstance(recovery_art, dict) and isinstance(recovery_art.get('partial_review'), dict):
+            partial_review_art = recovery_art['partial_review']
+        if partial_review_art is None:
+            switch_ev_art = lr.read_artifact(artifacts, 'switch-evidence', required=False)
+            if isinstance(switch_ev_art, dict) and isinstance(switch_ev_art.get('partial_review'), dict):
+                partial_review_art = switch_ev_art['partial_review']
+                ev_old = switch_ev_art.get('evidence_old_route')
+                if not isinstance(ev_old, dict):
+                    ev_old = switch_ev_art.get('old_route')
+                if isinstance(ev_old, dict):
+                    evidence_old_route = ev_old
 
     requested_route = {'provider': provider, 'model': model, 'effort': effort, 'scope': scope}
     preflight = preflight_route(

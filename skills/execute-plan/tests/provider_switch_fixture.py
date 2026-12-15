@@ -479,7 +479,7 @@ class ProviderSwitchTestBase(unittest.TestCase):
             'patch_sha': patch_sha,
         }
 
-    def _setup_u1_partial_code_review(self, roles, *, roster=None, ai_configuration=None):
+    def _setup_u1_partial_code_review(self, roles, *, roster=None, ai_configuration=None, review_policy=None):
         """Implement U1, start code review, store partial-review, and return (runs, base, head, patch_sha)."""
         env_root = self._init_parent_module()
         with patch.dict(os.environ, env_root):
@@ -491,12 +491,15 @@ class ProviderSwitchTestBase(unittest.TestCase):
             head = d.begin('code')
             base = d.load('scope')['base']
             patch_sha = pi.compute_authoritative_patch_digest(d, base, head)
-            d.store('partial-review', {
+            partial_doc = {
                 'schema_version': 1, 'kind': 'code', 'scope': 'U1',
                 'base': base, 'head': head, 'patch_sha256': patch_sha,
                 'roster': roster or [r['role'] for r in roles],
                 'roles': roles,
-            })
+            }
+            if review_policy is not None:
+                partial_doc['review_policy'] = review_policy
+            d.store('partial-review', partial_doc)
         runs = {
             ROOT_RUN: self._archon_run(
                 ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
@@ -505,6 +508,87 @@ class ProviderSwitchTestBase(unittest.TestCase):
             ),
         }
         return runs, base, head, patch_sha
+
+    def _run_chained_non_review_switch(self, *, mode):
+        """Run Switch 1 with partial evidence, advance into fix_code or size_modules, and assert Switch 2 stays clean."""
+        policy = {'require_independent_peer': True, 'configured_peer': {'provider': 'claude'}}
+        roles = [{'role': 'correctness', 'status': 'completed'}, {'role': 'testing', 'status': 'running'}]
+        if mode == 'fix_code':
+            runs, _base, head, _patch = self._setup_u1_partial_code_review(roles, review_policy=policy)
+            _, res1, c1_art, sw1_rt = self._exec_and_seed_switch(
+                runs, ROOT_RUN, SWITCH_CHILD_RUN, 'pi', 'openai/gpt-6.3-astra', 'medium',
+                reason='hop1-fix', failed_node='modules.review_code.fix_code',
+            )
+            ev1 = c1_art / 'execute-plan-switch-evidence.json'
+            self.assertTrue(ev1.is_file())
+            stale_ev = ev1.read_text(encoding='utf-8')
+            env1 = dict(
+                os.environ, ARTIFACTS_DIR=str(c1_art), INPUTS_REV=self.approved_rev,
+                INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(sw1_rt), INPUTS_SWITCH=res1['switch_id'],
+            )
+            with patch.dict(os.environ, env1), patch.object(d, 'HOME', sw1_rt):
+                rep = self._report(
+                    findings=['fix bug'],
+                    external_review={'status': 'completed', 'usable_receipt': True, 'provider': 'claude', 'route': 'claude/claude-opus-4'},
+                )
+                self.assertEqual(d.review_action(head, rep), 'fix')
+            self.assertFalse(ev1.exists())
+            expected_stage = 'modules.review_code.fix_code'
+        else:
+            env_root = dict(
+                os.environ, ARTIFACTS_DIR=str(self.parent_artifacts),
+                INPUTS_REV=self.approved_rev, INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(self.parent_home),
+            )
+            with patch.dict(os.environ, env_root):
+                d.init()
+                d.store('partial-review', {
+                    'schema_version': 1, 'kind': 'plan', 'scope': 'plan',
+                    'base': self.approved_rev, 'head': self.approved_rev,
+                    'review_policy': policy, 'roster': ['correctness', 'testing'], 'roles': roles,
+                })
+            runs = {
+                ROOT_RUN: self._archon_run(
+                    ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                    status='failed', first_node='review_plan.plan_receipt', error='insufficient_quota',
+                ),
+            }
+            _, res1, c1_art, sw1_rt = self._exec_and_seed_switch(
+                runs, ROOT_RUN, SWITCH_CHILD_RUN, 'pi', 'openai/gpt-6.3-astra', 'medium',
+                reason='hop1-plan', failed_node='size_modules',
+            )
+            ev1 = c1_art / 'execute-plan-switch-evidence.json'
+            self.assertTrue(ev1.is_file())
+            stale_ev = ev1.read_text(encoding='utf-8')
+            env1 = dict(
+                os.environ, ARTIFACTS_DIR=str(c1_art), INPUTS_REV=self.approved_rev,
+                INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(sw1_rt), INPUTS_SWITCH=res1['switch_id'],
+            )
+            with patch.dict(os.environ, env1), patch.object(d, 'HOME', sw1_rt):
+                d.begin('plan')
+                with self.assertRaises(ValueError):
+                    d.review_receipt('plan', self.approved_rev, self._report(coverage_complete=False, blockers=['blocked']))
+                acc_ctx = d.acceptance_context()
+                d.accept_plan(acc_ctx['token'], 'accept plan risk', 'direct-human', 'direct-human')
+                self.assertEqual(d.apply_plan_acceptance(self.approved_rev), d.ACCEPTED)
+            self.assertFalse(ev1.exists())
+            expected_stage = 'size_modules'
+
+        # Re-plant stale switch-evidence to also verify provider_inspect gates non-review stages independently.
+        ev1.write_text(stale_ev, encoding='utf-8')
+        ctx2, state2 = ps.inspect_switch(
+            d, SWITCH_CHILD_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        self.assertEqual(ctx2['resume_plan']['first_unfinished_stage'], expected_stage)
+        self.assertFalse(ctx2['evidence_reuse']['has_partial_evidence'])
+        self.assertIsNone(state2['partial_review'])
+        self.assertTrue(ctx2['peer_eligibility']['require_independent_peer'])
+        self.assertEqual(ctx2['peer_eligibility']['configured_peer']['provider'], 'claude')
+        _, _, c2_art, _ = self._exec_and_seed_switch(
+            runs, SWITCH_CHILD_RUN, SECOND_CHILD_RUN, 'agy', 'gemini-4-neon-high', 'high',
+            reason=f'hop2-{mode}', failed_node=expected_stage,
+        )
+        self.assertFalse((c2_art / 'execute-plan-switch-evidence.json').exists())
 
     def _exec_and_seed_switch(
         self, runs, parent_id, child_id, provider, model, effort,
