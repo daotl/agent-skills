@@ -483,6 +483,12 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
     }
 
 
+def token_for_binding(requested_route, binding):
+    """Encode the single-use switch binding token from a canonical binding dictionary."""
+    binding_digest = hashlib.sha256(json.dumps(binding, sort_keys=True).encode('utf-8')).hexdigest()
+    return encode_token(requested_route, binding_digest)
+
+
 def _build_switch_preview(
     *, run, record, run_id, root_run_id, cwd, gitdir, plan, rev, expected_branch, head,
     stage_info, observed_git, wt_digest, patch_digest, original_limits, completed, skipped,
@@ -524,9 +530,8 @@ def _build_switch_preview(
         'peer_eligibility': peer_eligibility, 'evidence_reuse': evidence_reuse,
         'plan_accepted_by_human': plan_accepted_by_human,
     }
-    binding_digest = hashlib.sha256(json.dumps(binding, sort_keys=True).encode('utf-8')).hexdigest()
     eligible = preflight['passed']
-    token = encode_token(requested_route, binding_digest) if eligible else None
+    token = token_for_binding(requested_route, binding) if eligible else None
 
     conditions = [
         f"Switches execution route for scope '{scope}' (all remaining unfinished stages) from "
@@ -602,7 +607,7 @@ def _build_switch_preview(
         'conditions': conditions,
         'actionable_instructions': preflight['actionable_instructions'],
     }
-    return context, attempt_binding
+    return context, attempt_binding, binding
 
 
 def inspect_switch(
@@ -774,7 +779,7 @@ def inspect_switch(
         old_route=old_route,
         new_route=requested_route,
     )
-    context, attempt_binding = _build_switch_preview(
+    context, attempt_binding, binding = _build_switch_preview(
         run=run, record=record, run_id=run_id, root_run_id=root_run_id,
         cwd=cwd, gitdir=gitdir, plan=plan, rev=rev, expected_branch=expected_branch, head=head,
         stage_info=stage_info, observed_git=observed_git, wt_digest=wt_digest, patch_digest=patch_digest,
@@ -793,6 +798,6 @@ def inspect_switch(
         'fix_receipt': preserved_fix_receipt, 'stage_resume': preserved_stage_resume,
         'partial_review': partial_review_art, 'prior_resolved_count': prior_resolved_count,
         'reviewed_sha_for_sizing': reviewed_sha_for_sizing, 'attempt_binding': attempt_binding,
-        'adapter': preflight.get('_adapter'),
+        'binding': binding, 'adapter': preflight.get('_adapter'),
     }
     return context, state

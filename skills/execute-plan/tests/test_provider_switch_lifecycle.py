@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d
 import linked_run as lr
 import provider_inspect as pi
+import provider_preflight as pp
+import provider_route as pr
 import provider_routing as prout
 import provider_switch as ps
 import run_watch as rw
@@ -509,6 +512,370 @@ class ProviderSwitchLifecycleTests(ProviderSwitchTestBase):
         self.assertIs(sj.jump_actors, lr.jump_actors)
         self.assertIs(sj._clean_actor, lr._clean_actor)
         self.assertNotIn('stage_jump', ps.__dict__)
+
+    def test_archon_v019_binding_model_dict_routing_verification_probe_and_watch(self):
+        """R7 #1 + watch_run gap: Archon v0.19.0 nested binding.model dict works across routing, live probe, and watch_run."""
+        expected = {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'}
+
+        def _row(row_type, status, provider, model_obj, effort='high', node_id='modules.implement'):
+            return json.dumps({
+                'type': row_type,
+                'execution': {
+                    'node': {'id': node_id},
+                    'binding': {'provider': provider, 'model': model_obj, 'effort': effort},
+                    'lifecycle': {'status': status},
+                },
+            })
+
+        # 1. node_start with resolved.source == 'unavailable' is pending (no false mismatch).
+        start_log = _row('node_start', 'started', 'agy', {
+            'requested': 'gemini-4-neon-high',
+            'resolved': {'source': 'unavailable', 'reason': 'not_reported'},
+        }) + '\n'
+        ev_start = prout.evaluate_run_routing({'id': SWITCH_CHILD_RUN, 'status': 'running'}, start_log, expected)
+        self.assertIsNone(ev_start['mismatch'])
+        self.assertEqual(ev_start['status'], 'started_pending_provider_event')
+
+        # 2. node_complete with resolved.source == 'provider' matching AND resolved.source == 'unavailable' both verify.
+        for label, model_obj in (
+            ('provider_match', {'requested': 'gemini-4-neon-high', 'resolved': {'source': 'provider', 'value': 'gemini-4-neon-high'}}),
+            ('unavailable_fallback', {'requested': 'gemini-4-neon-high', 'resolved': {'source': 'unavailable', 'reason': 'not_reported'}}),
+        ):
+            with self.subTest(label=label):
+                ok_log = start_log + _row('node_complete', 'completed', 'agy', model_obj) + '\n'
+                ev_ok = prout.evaluate_run_routing({'id': SWITCH_CHILD_RUN, 'status': 'completed'}, ok_log, expected)
+                self.assertTrue(ev_ok['verified'])
+                self.assertEqual(ev_ok['status'], 'verified')
+                self.assertEqual(ev_ok['observed_route']['model'], 'gemini-4-neon-high')
+
+        # 3. Mismatched resolved.value OR mismatched requested both trigger routing_mismatch.
+        for label, bad_obj in (
+            ('resolved_mismatch', {'requested': 'gemini-4-neon-high', 'resolved': {'source': 'provider', 'value': 'openai/gpt-6.3-astra'}}),
+            ('requested_mismatch', {'requested': 'openai/gpt-6.3-astra', 'resolved': {'source': 'provider', 'value': 'gemini-4-neon-high'}}),
+            ('requested_mismatch_unavail', {'requested': 'openai/gpt-6.3-astra', 'resolved': {'source': 'unavailable', 'reason': 'not_reported'}}),
+        ):
+            with self.subTest(label=label):
+                bad_log = _row('node_complete', 'completed', 'agy', bad_obj) + '\n'
+                ev_bad = prout.evaluate_run_routing({'id': SWITCH_CHILD_RUN, 'status': 'completed'}, bad_log, expected)
+                self.assertEqual(ev_bad['status'], 'routing_mismatch')
+                self.assertIsNotNone(ev_bad['mismatch'])
+
+        # 4. default_live_probe parses Archon v0.19.0 binding.model dict cleanly.
+        probe_log = start_log + _row('node_complete', 'completed', 'agy', {
+            'requested': 'gemini-4-neon-high',
+            'resolved': {'source': 'provider', 'value': 'gemini-4-neon-high'},
+        }, node_id='probe') + '\n'
+
+        def _fake_probe_run(cmd, **kw):
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'runId': SWITCH_CHILD_RUN}), stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'wait']:
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    stdout=json.dumps({
+                        'ok': True, 'runId': SWITCH_CHILD_RUN, 'result': 'attention',
+                        'attention': {'kind': 'terminal', 'status': 'completed'},
+                    }),
+                    stderr='',
+                )
+            if cmd[:3] == ['archon', 'workflow', 'get']:
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    stdout=json.dumps({'id': SWITCH_CHILD_RUN, 'status': 'completed', 'nodes': [{'output': {'probe_ok': True}}]}),
+                    stderr='',
+                )
+            if cmd[:3] == ['archon', 'workflow', 'logs']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=probe_log, stderr='')
+            raise AssertionError(cmd)
+
+        obs = pp.default_live_probe(expected, _agy_ready_adapter('agy'), run_fn=_fake_probe_run)
+        self.assertTrue(obs['probed'])
+        self.assertIsNone(obs['error'])
+        self.assertEqual(obs['model'], 'gemini-4-neon-high')
+        self.assertTrue(obs['structured_output'])
+
+        # 5. run_watch.inspect_run and run_watch.watch_run handle v0.19.0 dict logs (match & mismatch on deadline/terminal).
+        _, runs = self._setup_stopped_implement_run()
+        child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+        child_art.mkdir(parents=True, exist_ok=True)
+        (child_art / 'execute-plan-switch.json').write_text(json.dumps({
+            'switch_id': 'sw123456',
+            'parent_run_id': ROOT_RUN,
+            'old_route': {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium'},
+            'resolved_route': expected,
+            'resume_mode': 'switch_module_implement',
+            'first_unfinished_stage': 'modules.implement',
+        }), encoding='utf-8')
+        runs[SWITCH_CHILD_RUN] = self._archon_run(
+            SWITCH_CHILD_RUN, artifacts=child_art, home=self.parent_home, status='running', switch='sw123456',
+        )
+        ok_dict_log = _row('node_complete', 'completed', 'agy', {
+            'requested': 'gemini-4-neon-high',
+            'resolved': {'source': 'provider', 'value': 'gemini-4-neon-high'},
+        }) + '\n'
+        triaged_ok = rw.inspect_run(SWITCH_CHILD_RUN, archon_fn=self._fake_archon(runs), logs_fn=lambda _id: ok_dict_log)
+        self.assertEqual(triaged_ok['notification_kind'], 'running')
+        self.assertTrue(triaged_ok['technical_details']['provider_switch']['routing_verified'])
+
+        bad_dict_log = _row('node_complete', 'completed', 'agy', {
+            'requested': 'gemini-4-neon-high',
+            'resolved': {'source': 'provider', 'value': 'openai/gpt-6.3-astra'},
+        }) + '\n'
+
+        def _wait_deadline(cmd, **kw):
+            return subprocess.CompletedProcess(
+                cmd, 3,
+                stdout=json.dumps({'ok': True, 'action': 'wait', 'runId': SWITCH_CHILD_RUN, 'result': 'deadline'}),
+                stderr='',
+            )
+
+        watched_bad = rw.watch_run(
+            SWITCH_CHILD_RUN, timeout=5, run_fn=_wait_deadline,
+            archon_fn=self._fake_archon(runs), logs_fn=lambda _id: bad_dict_log,
+        )
+        self.assertEqual(watched_bad['notification_kind'], 'technical_failure')
+        self.assertIn('routing_mismatch', watched_bad['technical_details']['provider_switch'])
+
+    def test_archon_doctor_skipped_vault_warns_and_allows_live_probe_with_default_inspector(self):
+        """R7 #2 + testing gap: skipped AI credentials warns without suppressing --probe; default inspector warns on catalog."""
+        probed = {'calls': 0}
+
+        def _doctor_no_vault(cmd, **kw):
+            if cmd[:3] == ['archon', 'validate', 'workflows']:
+                return subprocess.CompletedProcess(cmd, 0, stdout='Valid\n', stderr='')
+            if cmd[:3] == ['archon', 'ai', 'default']:
+                return subprocess.CompletedProcess(cmd, 0, stdout='Default: agy\nProviders: agy\n', stderr='')
+            if cmd[:2] == ['archon', 'doctor']:
+                return subprocess.CompletedProcess(cmd, 0, stdout='○ AI credentials: none connected\n', stderr='')
+            raise AssertionError(cmd)
+
+        def _fake_probe(req, _adapter, **_kw):
+            probed['calls'] += 1
+            return {
+                'ok': True, 'probed': True, 'provider': req['provider'], 'model': req['model'],
+                'effort': req.get('effort'), 'structured_output': True, 'error': None,
+            }
+
+        req = {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'scope': 'remaining'}
+        pf = pp.preflight_route(
+            req, ['implement', 'code_review'], probe=True,
+            run_fn=_doctor_no_vault, which_fn=lambda _n: '/usr/local/bin/agy', probe_fn=_fake_probe,
+        )
+        self.assertTrue(pf['passed'])
+        self.assertEqual(probed['calls'], 1)
+        by_name = {c['name']: c for c in pf['checks']}
+        self.assertEqual(by_name['authentication']['status'], 'warn')
+        self.assertEqual(by_name['model_catalog']['status'], 'warn')
+        self.assertEqual(by_name['live_probe']['status'], 'pass')
+
+        # Default adapter_inspector + failing --probe rejects invalid model/unstructured output cleanly.
+        pf_fail = pp.preflight_route(
+            req, ['code_review'], probe=True,
+            run_fn=_doctor_no_vault, which_fn=lambda _n: '/usr/local/bin/agy',
+            probe_fn=lambda r, _a, **_kw: {
+                'probed': True, 'provider': r['provider'], 'model': r['model'],
+                'effort': r.get('effort'), 'structured_output': False, 'error': 'model not found', 'note': 'fail',
+            },
+        )
+        self.assertFalse(pf_fail['passed'])
+        self.assertIn('live_probe', pf_fail['unsupported_capabilities'])
+
+    def test_suffixed_generic_routers_multi_segment_routes_symlink_ce_dir_and_dead_constant_removed(self):
+        """R7 #3, #5, #9: suffixed/nested generic routers & multi-segment same-vendor routes blocked; symlinked .compound-engineering ignored."""
+        for opaque in (
+            {'provider': 'pi-cli', 'route': None},
+            {'provider': 'custom-router', 'route': None},
+            {'provider': 'pi', 'route': 'pi/custom/pi'},
+            {'provider': 'pi', 'route': 'pi/custom/pi-cli'},
+        ):
+            with self.subTest(opaque=opaque):
+                self.assertTrue(pr.is_underspecified_generic_router(opaque))
+                self.assertTrue(pr.routes_coincide({'provider': 'agy', 'model': 'gemini-4-neon-high'}, opaque))
+
+        self.assertFalse(pr.is_underspecified_generic_router({'provider': 'pedagogy', 'route': None}))
+        self.assertFalse(pr.is_underspecified_generic_router({'provider': 'pi', 'route': 'claude/claude-opus-4'}))
+        self.assertFalse(pr.routes_coincide(
+            {'provider': 'pi-cli', 'model': 'openai/gpt-6.3-astra'},
+            {'provider': 'pi-cli', 'route': 'claude/claude-opus-4'},
+        ))
+        self.assertTrue(pr.routes_coincide(
+            {'provider': 'agy', 'model': 'gemini-4-neon-high'},
+            {'provider': 'pi', 'route': 'pi/custom/google/neon-high'},
+        ))
+        self.assertTrue(pr.routes_coincide(
+            {'provider': 'pi', 'model': 'openai/gpt-6.3-astra'},
+            {'provider': 'pi', 'route': 'pi/custom/openai/astra'},
+        ))
+
+        # End-to-end validate_switched_external_review rejects both opaque wrappers and multi-segment same-vendor routes.
+        strict_ctx = ({'provider': 'agy', 'model': 'gemini-4-neon-high'}, {'require_independent_peer': True}, True)
+        with self.assertRaisesRegex(ValueError, 'generic router'):
+            pr.validate_switched_external_review(
+                d, {'status': 'completed', 'provider': 'pi-cli', 'route': None}, route_context=strict_ctx,
+            )
+        with self.assertRaisesRegex(ValueError, 'generic router'):
+            pr.validate_switched_external_review(
+                d, {'status': 'completed', 'provider': 'pi', 'route': 'pi/custom/pi'}, route_context=strict_ctx,
+            )
+        with self.assertRaisesRegex(ValueError, 'coincides with active execution route'):
+            pr.validate_switched_external_review(
+                d, {'status': 'completed', 'provider': 'pi', 'route': 'pi/custom/google/neon-high'}, route_context=strict_ctx,
+            )
+
+        # #9: Dead strict local_fallback constant removed; strict policy rejects local_fallback via STRICT_REQUIRED.
+        self.assertFalse(hasattr(pr, 'PEER_POLICY_STRICT_LOCAL_FALLBACK'))
+        with self.assertRaisesRegex(ValueError, 'independent cross-model coverage is mandatory'):
+            pr.validate_switched_external_review(
+                d, {'status': 'local_fallback', 'provider': None, 'route': None}, route_context=strict_ctx,
+            )
+
+        # #5: Symlinked .compound-engineering parent directory is NOT followed by _read_ce_peer_config().
+        with tempfile.TemporaryDirectory() as ext_dir:
+            ext_path = Path(ext_dir)
+            (ext_path / 'config.yaml').write_text('review_peer: claude\nrequire_independent_peer: true\n', encoding='utf-8')
+            ce_dir = Path('.compound-engineering')
+            if ce_dir.exists() or ce_dir.is_symlink():
+                shutil.rmtree(ce_dir) if ce_dir.is_dir() and not ce_dir.is_symlink() else ce_dir.unlink()
+            os.symlink(ext_path, ce_dir)
+            try:
+                self.assertIsNone(pr._read_ce_peer_config())
+            finally:
+                ce_dir.unlink()
+
+    def test_foreground_pending_wait_errors_and_malformed_exit3_preserve_live_child_without_spinning(self):
+        """R7 #4 & #6: Pending-verification non-zero wait, unrecognized zero-exit wait, and malformed exit-3 preserve child."""
+        _, runs = self._setup_stopped_implement_run()
+        ctx, _ = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+
+        cases = [
+            ('nonzero_wait_pending', 2, '', 'wait backend error', 'failed with code 2'),
+            ('unrecognized_zero_pending', 0, '{}', '', 'returned without terminal or attention state'),
+            ('malformed_exit3_not_json', 3, 'not-json', '', 'failed with code 3'),
+            ('malformed_exit3_wrong_runid', 3, json.dumps({'ok': True, 'runId': ROOT_RUN, 'result': 'deadline'}), '', 'failed with code 3'),
+            ('malformed_exit3_ok_false', 3, json.dumps({'ok': False, 'runId': SWITCH_CHILD_RUN, 'result': 'deadline'}), '', 'failed with code 3'),
+        ]
+        for label, w_rc, w_out, w_err, expected_rx in cases:
+            with self.subTest(label=label):
+                self._clear_switch_claim(ROOT_RUN)
+                runs.pop(SWITCH_CHILD_RUN, None)
+                wait_calls = {'n': 0}
+                stop_calls = []
+
+                def _fake_wait_run(cmd, _rc=w_rc, _out=w_out, _err=w_err, **kw):
+                    if cmd[:3] in (['archon', 'workflow', 'cancel'], ['archon', 'workflow', 'abandon']):
+                        stop_calls.append(cmd)
+                        raise AssertionError(f'must not cancel live pending child on {label}: {cmd}')
+                    if cmd[:3] == ['archon', 'workflow', 'wait']:
+                        wait_calls['n'] += 1
+                        if wait_calls['n'] > 1:
+                            raise AssertionError(f'exit-3 spin loop detected in {label}')
+                        return subprocess.CompletedProcess(cmd, _rc, stdout=_out, stderr=_err)
+                    return self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child_art, status='running')(cmd, **kw)
+
+                fg_args = ps.arguments('switch-provider', [
+                    '--run', ROOT_RUN, '--context', ctx['token'], '--reason', f'fg wait {label}',
+                ])
+                with self.assertRaisesRegex(ValueError, expected_rx) as cm:
+                    ps.execute_switch(
+                        d, fg_args,
+                        archon_fn=self._fake_archon(runs),
+                        run_fn=_fake_wait_run,
+                        adapter_inspector=_agy_ready_adapter,
+                        logs_fn=lambda _id: '',
+                        fg_wait_step=1,
+                    )
+                self.assertIn(SWITCH_CHILD_RUN, str(cm.exception))
+                self.assertIn(f'watch-run --run {SWITCH_CHILD_RUN}', str(cm.exception))
+                self.assertEqual(wait_calls['n'], 1)
+                self.assertEqual(stop_calls, [])
+                self.assertEqual(runs[SWITCH_CHILD_RUN]['status'], 'running')
+                claim_p = self.gitdir / ps.SWITCH_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.json'
+                self.assertTrue(claim_p.exists())
+                sw_id = json.loads(claim_p.read_text(encoding='utf-8'))['switch_id']
+                self.assertTrue((self.gitdir / ps.SWITCH_DIR_NAME / sw_id / 'launch.json').is_file())
+
+    def test_abandoned_pause_recovery_rejects_omitted_bound_field_mutation_and_launch_lock_symlink(self):
+        """R7 #8 & #10: Abandoned-pause recovery verifies full canonical binding; symlinked per-parent launch lock rejected."""
+        env_root = self._init_parent_module()
+        with patch.dict(os.environ, env_root):
+            d.select()
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='paused', first_node='modules.implement',
+            )
+        }
+        ctx, _ = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        args = ps.arguments('switch-provider', [
+            '--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'paused abandon full binding test',
+        ])
+
+        def _crash_after_abandon(cmd, **kw):
+            if cmd[:3] == ['archon', 'validate', 'workflows']:
+                return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'abandon']:
+                runs[ROOT_RUN] = {**runs[ROOT_RUN], 'status': 'cancelled', 'completed_at': '2026-12-14T12:00:00.000Z'}
+                return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                raise RuntimeError('crash right after abandon')
+            return subprocess.run(cmd, **kw)
+
+        with self.assertRaisesRegex(RuntimeError, 'crash right after abandon'):
+            ps.execute_switch(
+                d, args, archon_fn=self._fake_archon(runs), run_fn=_crash_after_abandon,
+                adapter_inspector=_agy_ready_adapter, logs_fn=self._ok_logs(),
+            )
+
+        # Mutate a previously omitted bound field (attempt.first_failed_node) after parent abandonment -> MUST reject!
+        runs[ROOT_RUN] = {
+            **runs[ROOT_RUN],
+            'terminal_record': {
+                'run_id': ROOT_RUN,
+                'status': 'cancelled',
+                'first_failed_node': 'modules.review_code.code_review',
+            },
+        }
+        with self.assertRaisesRegex(ValueError, 'switch context changed since inspection'):
+            ps.execute_switch(
+                d, args, archon_fn=self._fake_archon(runs),
+                adapter_inspector=_agy_ready_adapter, logs_fn=self._ok_logs(),
+            )
+
+        # #10: Symlinked per-parent .launch.lock file is rejected before opening!
+        self._clear_switch_claim(ROOT_RUN)
+        runs[ROOT_RUN] = self._archon_run(
+            ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+            status='failed', first_node='modules.implement', error='insufficient_quota',
+        )
+        ctx_sym, _ = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        by_parent = self.gitdir / ps.SWITCH_DIR_NAME / 'by-parent'
+        by_parent.mkdir(parents=True, exist_ok=True)
+        lock_link = by_parent / f'{ROOT_RUN}.launch.lock'
+        lock_link.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory() as ext_dir:
+            target = Path(ext_dir) / 'outside.lock'
+            target.write_text('', encoding='utf-8')
+            os.symlink(target, lock_link)
+            try:
+                sym_args = ps.arguments('switch-provider', [
+                    '--run', ROOT_RUN, '--context', ctx_sym['token'], '--reason', 'symlink launch lock test',
+                ])
+                with self.assertRaisesRegex(ValueError, 'symlinked path not allowed'):
+                    ps.execute_switch(
+                        d, sym_args, archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+                    )
+            finally:
+                lock_link.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

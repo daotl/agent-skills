@@ -70,24 +70,27 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
         self.assertFalse(pf['passed'])
         self.assertFalse(pf['workflow_adapter_available'])
 
-        # 2. Installed provider with missing AI credentials fails auth check!
-        def _archon_no_auth(cmd, **kw):
+        # 2. Installed provider with skipped Archon vault AI credentials warns without failing or suppressing --probe
+        def _archon_no_vault_auth(cmd, **kw):
             if cmd[:3] == ['archon', 'validate', 'workflows']:
                 return subprocess.CompletedProcess(cmd, 0, stdout='Valid\n', stderr='')
             if cmd[:3] == ['archon', 'ai', 'default']:
                 return subprocess.CompletedProcess(cmd, 0, stdout='Default: pi\nProviders: pi\n', stderr='')
             if cmd[:2] == ['archon', 'doctor']:
-                return subprocess.CompletedProcess(cmd, 0, stdout='AI credentials: none connected\n', stderr='')
+                return subprocess.CompletedProcess(cmd, 0, stdout='○ AI credentials: none connected\n', stderr='')
             raise AssertionError(cmd)
 
-        pf_no_auth = pp.preflight_route(
+        pf_no_vault = pp.preflight_route(
             {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium', 'scope': 'remaining'},
             ['code_review'],
-            run_fn=_archon_no_auth,
+            run_fn=_archon_no_vault_auth,
             which_fn=lambda name: '/usr/local/bin/pi',
         )
-        self.assertFalse(pf_no_auth['passed'])
-        self.assertIn('authentication', pf_no_auth['unsupported_capabilities'])
+        self.assertTrue(pf_no_vault['passed'])
+        self.assertNotIn('authentication', pf_no_vault['unsupported_capabilities'])
+        auth_chk = next(c for c in pf_no_vault['checks'] if c['name'] == 'authentication')
+        self.assertEqual(auth_chk['status'], 'warn')
+        self.assertIn('--probe', auth_chk['detail'])
 
         # 3. Empty Providers: line rejects provider even if validate prints no warning
         def _archon_empty_providers(cmd, **kw):

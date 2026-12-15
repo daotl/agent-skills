@@ -178,6 +178,27 @@ def locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdou
     return None
 
 
+def _unwrap_model_field(raw):
+    """Extract (effective_model, requested_model, resolved_model) from a string or Archon v0.19.0 binding.model dict."""
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return (cleaned or None), None, None
+    if isinstance(raw, dict):
+        req = raw.get('requested')
+        req_val = req.strip() if isinstance(req, str) and req.strip() else None
+        res = raw.get('resolved')
+        res_val = None
+        if isinstance(res, dict):
+            if res.get('source') == 'provider':
+                val = res.get('value')
+                if isinstance(val, str) and val.strip():
+                    res_val = val.strip()
+        elif isinstance(res, str) and res.strip():
+            res_val = res.strip()
+        return (res_val or req_val), req_val, res_val
+    return None, None, None
+
+
 def extract_provider_events_from_logs(log_text):
     """Parse JSONL transcript rows from `archon workflow logs --format jsonl` for provider execution events."""
     events = []
@@ -202,7 +223,12 @@ def extract_provider_events_from_logs(log_text):
             or binding.get('provider') or binding.get('assistant')
             or data.get('provider') or data.get('assistant')
         )
-        model = row.get('model') or binding.get('model') or data.get('model')
+        model = requested_model = resolved_model = None
+        for raw_model in (row.get('model'), binding.get('model'), data.get('model')):
+            eff_m, req_m, res_m = _unwrap_model_field(raw_model)
+            if eff_m is not None:
+                model, requested_model, resolved_model = eff_m, req_m, res_m
+                break
         effort = (
             row.get('effort') or row.get('reasoning_effort') or row.get('model_reasoning_effort')
             or row.get('reasoningEffort') or row.get('modelReasoningEffort')
@@ -253,7 +279,7 @@ def extract_provider_events_from_logs(log_text):
                     )
                 )
             )
-            events.append({
+            event = {
                 'node_id': node_id,
                 'provider': provider,
                 'model': model,
@@ -263,7 +289,12 @@ def extract_provider_events_from_logs(log_text):
                 'ok': ok_flag,
                 'started': started,
                 'failed': failed,
-            })
+            }
+            if requested_model is not None:
+                event['requested_model'] = requested_model
+            if resolved_model is not None:
+                event['resolved_model'] = resolved_model
+            events.append(event)
     return events
 
 
@@ -273,12 +304,19 @@ def event_route_mismatches(event, expected_route):
     exp_e = expected_route.get('effort')
     obs_p = event.get('provider')
     obs_m = event.get('model')
+    obs_req_m = event.get('requested_model')
+    obs_res_m = event.get('resolved_model')
     obs_e = event.get('effort')
     mismatches = []
     if obs_p and exp_p and obs_p != exp_p:
         mismatches.append(f'provider observed={obs_p!r} expected={exp_p!r}')
-    if obs_m and exp_m and obs_m != exp_m:
-        mismatches.append(f'model observed={obs_m!r} expected={exp_m!r}')
+    if exp_m:
+        if obs_m and obs_m != exp_m:
+            mismatches.append(f'model observed={obs_m!r} expected={exp_m!r}')
+        elif obs_res_m and obs_res_m != exp_m:
+            mismatches.append(f'resolved model observed={obs_res_m!r} expected={exp_m!r}')
+        if obs_req_m and obs_req_m != exp_m and obs_req_m != obs_m:
+            mismatches.append(f'requested model observed={obs_req_m!r} expected={exp_m!r}')
     if obs_e and exp_e and obs_e != exp_e:
         mismatches.append(f'effort observed={obs_e!r} expected={exp_e!r}')
     return mismatches

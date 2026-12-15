@@ -89,13 +89,15 @@ def extract_old_route(run, parent_home, artifacts, stored_parent=None):
     return {'provider': None, 'model': None, 'effort': None, 'source': 'unknown'}
 
 
+def _split_route_segments(value):
+    if not isinstance(value, str) or not value.strip():
+        return []
+    return [seg.strip().lower() for seg in value.strip().split('/') if seg.strip()]
+
+
 def _normalize_model_id(model):
-    if not isinstance(model, str) or not model.strip():
-        return None
-    clean = model.strip().lower()
-    if '/' in clean:
-        return clean.split('/', 1)[1]
-    return clean
+    segs = _split_route_segments(model)
+    return segs[-1] if segs else None
 
 
 def _infer_vendor(name):
@@ -113,15 +115,35 @@ def _infer_vendor(name):
     return None
 
 
-def _model_vendor_and_family(provider, model):
-    prov_lower = provider.strip().lower() if isinstance(provider, str) and provider.strip() else ''
-    model_lower = model.strip().lower() if isinstance(model, str) and model.strip() else ''
-    prefix = model_lower.split('/', 1)[0] if '/' in model_lower else ''
-    bare_model = _normalize_model_id(model) or ''
+def _is_generic_router_name(name):
+    if not isinstance(name, str) or not name.strip():
+        return False
+    clean = name.strip().lower()
+    if clean in _GENERIC_ROUTERS:
+        return True
+    if _infer_vendor(clean) is not None:
+        return False
+    return any(tok in _GENERIC_ROUTERS for tok in _VENDOR_TOKEN_RE.split(clean) if tok)
 
-    vendor = _infer_vendor(prov_lower)
-    if vendor is None and prefix:
-        vendor = _infer_vendor(prefix)
+
+def _model_vendor_and_family(provider, model):
+    prov_segs = _split_route_segments(provider)
+    model_segs = _split_route_segments(model)
+    prov_lower = prov_segs[0] if prov_segs else ''
+    bare_model = model_segs[-1] if model_segs else ''
+
+    vendor = None
+    for seg in prov_segs:
+        vendor = _infer_vendor(seg)
+        if vendor is not None:
+            break
+    if vendor is None:
+        for seg in model_segs[:-1]:
+            vendor = _infer_vendor(seg)
+            if vendor is not None:
+                break
+    if vendor is None and bare_model:
+        vendor = _infer_vendor(bare_model)
     if vendor is None and prov_lower:
         vendor = prov_lower
 
@@ -142,7 +164,7 @@ def _model_vendor_and_family(provider, model):
 
 
 def _route_fingerprints(route_dict):
-    """Collect (vendors, families, bare_models) across provider, model, and route fields."""
+    """Collect (vendors, families, bare_models) across provider, model, and multi-segment route fields."""
     vendors, families, bare_models = set(), set(), set()
     prov = route_dict.get('provider')
     model = route_dict.get('model')
@@ -151,20 +173,26 @@ def _route_fingerprints(route_dict):
     pairs = []
     if prov or model:
         pairs.append((prov, model))
-    if isinstance(prov, str) and '/' in prov:
-        p_head, p_tail = prov.split('/', 1)
-        pairs.append((p_head, p_tail))
-    if isinstance(route, str) and route.strip():
+    p_segs = _split_route_segments(prov)
+    if len(p_segs) > 1:
+        for seg in p_segs[:-1]:
+            pairs.append((seg, p_segs[-1]))
+    m_segs = _split_route_segments(model)
+    if len(m_segs) > 1:
+        for seg in m_segs[:-1]:
+            pairs.append((seg, m_segs[-1]))
+    r_segs = _split_route_segments(route)
+    if len(r_segs) > 1:
         r_clean = route.strip()
-        if '/' in r_clean:
-            r_head, r_tail = r_clean.split('/', 1)
-            pairs.append((r_head, r_clean))
-            pairs.append((r_head, r_tail))
-            if prov:
-                pairs.append((prov, r_clean))
-        else:
-            pairs.append((r_clean, None))
+        pairs.append((r_segs[0], r_clean))
+        for seg in r_segs[:-1]:
+            pairs.append((seg, r_segs[-1]))
+        if prov:
             pairs.append((prov, r_clean))
+    elif len(r_segs) == 1:
+        r_clean = route.strip()
+        pairs.append((r_clean, None))
+        pairs.append((prov, r_clean))
 
     for cand_prov, cand_model in pairs:
         v, f, b = _model_vendor_and_family(cand_prov, cand_model)
@@ -189,9 +217,9 @@ def is_underspecified_generic_router(route_dict):
         return False
     return (
         bool(vendors)
-        and vendors <= _GENERIC_ROUTERS
+        and all(_is_generic_router_name(v) for v in vendors)
         and not families
-        and (not bare or bare <= _GENERIC_ROUTERS)
+        and (not bare or all(_is_generic_router_name(b) for b in bare))
     )
 
 
@@ -208,8 +236,8 @@ def routes_coincide(primary_route, peer_route):
 
     if p_bare & q_bare:
         return True
-    non_generic_p = {v for v in p_vendors if v not in _GENERIC_ROUTERS}
-    non_generic_q = {v for v in q_vendors if v not in _GENERIC_ROUTERS}
+    non_generic_p = {v for v in p_vendors if not _is_generic_router_name(v)}
+    non_generic_q = {v for v in q_vendors if not _is_generic_router_name(v)}
     if non_generic_p & non_generic_q:
         return True
     if p_families & q_families:
@@ -220,7 +248,7 @@ def routes_coincide(primary_route, peer_route):
 def _read_ce_peer_config():
     """Inspect .compound-engineering/config.yaml (if present) for configured external review peer settings."""
     path = Path('.compound-engineering/config.yaml')
-    if path.is_symlink() or not path.is_file():
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         return None
     try:
         text = path.read_text(encoding='utf-8')
@@ -631,15 +659,11 @@ PEER_POLICY_COINCIDES = (
     'external review cannot be marked completed when peer coincides with active execution route; '
     'use a genuinely independent peer or record local_fallback/failed'
 )
-PEER_POLICY_STRICT_LOCAL_FALLBACK = (
-    'independent cross-model coverage is mandatory; local_fallback cannot satisfy strict peer policy'
-)
 PEER_POLICY_REJECTION_REASONS = (
     PEER_POLICY_STRICT_REQUIRED,
     PEER_POLICY_MISSING_ID,
     PEER_POLICY_GENERIC_ROUTER,
     PEER_POLICY_COINCIDES,
-    PEER_POLICY_STRICT_LOCAL_FALLBACK,
 )
 
 
@@ -669,8 +693,6 @@ def validate_switched_external_review(d, ext, *, route_context=None):
             _require(not is_underspecified_generic_router(peer_desc), PEER_POLICY_GENERIC_ROUTER)
             if isinstance(active_route, dict):
                 _require(not routes_coincide(active_route, peer_desc), PEER_POLICY_COINCIDES)
-    elif ext is not None and ext['status'] == 'local_fallback':
-        _require(not peer_elig.get('require_independent_peer'), PEER_POLICY_STRICT_LOCAL_FALLBACK)
 
 
 def _peer_independence_alert():

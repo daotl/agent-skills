@@ -265,8 +265,11 @@ def inspect_archon_adapters(provider, *, model=None, effort=None, env=None, run_
         doc_proc = call_run(['archon', 'doctor'], capture_output=True, text=True, env=call_env, timeout=20)
         doc_out = (doc_proc.stdout or '') + '\n' + (doc_proc.stderr or '')
         if 'AI credentials: none connected' in doc_out:
-            authenticated = False
-            auth_detail = 'no AI credentials connected in Archon'
+            # Archon's doctor line checks only its optional SQLite vault; native CLI logins and env vars still work.
+            auth_detail = (
+                'no Archon vault AI credentials connected; native CLI logins or environment '
+                'variables may still authenticate (verify with --probe)'
+            )
     except (OSError, subprocess.SubprocessError):
         pass
 

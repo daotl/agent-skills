@@ -351,18 +351,22 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
         finally:
             Path('stray.txt').unlink()
 
-        # 3. Changing HEAD / patch after preview invalidates token
+        # 3. Changing HEAD / patch through an inspect-eligible transition invalidates token digest itself
         orig_head = d.head()
+        ver_path = fx['jump_artifacts'] / 'execute-plan-verified.json'
+        orig_ver = ver_path.read_text(encoding='utf-8')
         Path('u5.txt').write_text('extra commit\n', encoding='utf-8')
         d.git('add', 'u5.txt')
         d.git('commit', '-qm', 'mutate head')
+        ver_path.write_text(json.dumps(['U5', fx['u5_base'], d.head()]), encoding='utf-8')
         try:
             args = ps.arguments('switch-provider', [
                 '--run', JUMP_RUN, '--context', token, '--reason', 'stale head',
             ])
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, 'switch context changed since inspection'):
                 ps.execute_switch(d, args, archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter)
         finally:
+            ver_path.write_text(orig_ver, encoding='utf-8')
             d.git('reset', '--hard', '-q', orig_head)
 
         # 4. Simulated crash immediately after claiming (when archon workflow run is invoked)

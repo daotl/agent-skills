@@ -23,6 +23,7 @@ from provider_inspect import (
     VALID_SCOPES,
     decode_token,
     inspect_switch,
+    token_for_binding,
 )
 from provider_preflight import evaluate_live_probe
 from provider_routing import (
@@ -124,7 +125,7 @@ def arguments(command, argv):
 
 def _parent_launch_lock_path(gitdir, parent_run_id):
     """Store per-parent launch lock outside switch_dir so rollback can remove switch_dir cleanly on all platforms."""
-    return lr.no_symlink_components(gitdir, Path(SWITCH_DIR_NAME) / 'by-parent') / f'{parent_run_id}.launch.lock'
+    return lr.no_symlink_components(gitdir, Path(SWITCH_DIR_NAME) / 'by-parent' / f'{parent_run_id}.launch.lock')
 
 
 @contextmanager
@@ -165,20 +166,24 @@ def _verify_abandoned_pause_recovery(switch_dir, stored_rec, ctx, state):
         return False
     if stored_rec.get('parent_status') != 'paused' or ctx.get('parent_status') != 'cancelled':
         return False
-    stored_att = stored_rec.get('attempt_binding') if isinstance(stored_rec.get('attempt_binding'), dict) else {}
-    live_att = state.get('attempt_binding') if isinstance(state.get('attempt_binding'), dict) else {}
-    direct_keys = ('root_run_id', 'plan', 'rev', 'branch', 'head', 'base', 'patch_sha256', 'evidence_reuse', 'peer_eligibility')
-    resume_keys = ('resume_mode', 'first_unfinished_stage', 'active_scope', 'remaining_rounds', 'original_limits')
-    return (
-        ctx['run_id'] == stored_rec.get('parent_run_id')
-        and all(ctx[k] == stored_rec.get(k) for k in direct_keys)
-        and ctx['worktree_state']['worktree_digest'] == stored_rec.get('worktree_digest')
-        and all(ctx['resume_plan'][k] == stored_rec.get(k) for k in resume_keys)
-        and ctx['route']['requested'] == stored_rec.get('requested_route')
-        and ctx['route']['resolved'] == stored_rec.get('resolved_route')
-        and live_att.get('recovery_generation') == stored_att.get('recovery_generation')
-        and live_att.get('blocker_attempt') == stored_att.get('blocker_attempt')
-    )
+    stored_token = stored_rec.get('token')
+    stored_att = stored_rec.get('attempt_binding')
+    live_binding = state.get('binding')
+    if (
+        not isinstance(stored_token, str) or not stored_token
+        or not isinstance(stored_att, dict)
+        or stored_att.get('parent_status') != 'paused'
+        or not isinstance(live_binding, dict)
+        or not isinstance(live_binding.get('attempt'), dict)
+    ):
+        return False
+    adjusted = dict(live_binding)
+    adjusted['attempt'] = {
+        **live_binding['attempt'],
+        'parent_status': stored_att['parent_status'],
+        'parent_stopped_at': stored_att.get('parent_stopped_at'),
+    }
+    return token_for_binding(ctx['route']['requested'], adjusted) == stored_token
 
 
 def _inspect_and_verify_switch_token(
@@ -370,11 +375,10 @@ def _verify_routing_or_rollback(
 def _finalize_child_verification(
     d, *, gitdir, claim_path, switch_dir, switch_id, parent_run_id, child_run_id,
     expected_route, old_route, expected_head, expected_wt_digest, base_sha, plan_str, rev,
-    artifacts_dir=None, detached=False, recovered=False, stdout_text='', stderr_text='',
+    artifacts_dir=None, detached=False, recovered=False, launch_ok=True, stdout_text='', stderr_text='',
     archon_fn=None, logs_fn=None, run_fn=None, env=None, precomputed_proof=None,
-    wait_event=None, wait_ok=False,
 ):
-    """Verify child routing; preserve claimed runtimes on non-mismatch failures and non-terminal starts."""
+    """Verify child routing; preserve healthy non-terminal children and claimed runtimes on non-mismatch waits."""
     call_archon = archon if archon_fn is None else archon_fn
     call_run = subprocess.run if run_fn is None else run_fn
 
@@ -392,25 +396,10 @@ def _finalize_child_verification(
         )
 
     child_status = proof.get('child_status')
-    wait_res = wait_event.get('result') if isinstance(wait_event, dict) else None
-    wait_lost_or_aborted = (
-        not detached
-        and wait_ok
-        and child_status in _ACTIVE_CHILD_STATUSES
-        and wait_res in ('owner_lost', 'aborted')
-    )
-    non_terminal_state, _ = (
-        _non_terminal_wait_state(wait_event, child_status)
-        if wait_ok
-        else (None, None)
-    )
     pending_ok = (
         proof.get('status') in _PENDING_VERIFICATION_STATUSES
-        and (
-            ((detached or recovered) and child_status in _NON_TERMINAL_CHILD_STATUSES)
-            or non_terminal_state is not None
-            or wait_lost_or_aborted
-        )
+        and child_status in _NON_TERMINAL_CHILD_STATUSES
+        and (detached or launch_ok)
     )
     if not proof.get('verified') and not pending_ok:
         child_terminal = ensure_child_terminal(
@@ -664,10 +653,18 @@ def _launch_and_verify_switch(
             wait_cmd = ['archon', 'workflow', 'wait', child_run_id, '--json', '--timeout', str(step_sec)]
             wait_proc = call_run(wait_cmd, check=False, env=env, capture_output=True, text=True, timeout=step_sec + 30)
             w_rc = getattr(wait_proc, 'returncode', 0)
-            if w_rc == 3:
+            w_stdout = wait_proc.stdout if isinstance(getattr(wait_proc, 'stdout', None), str) else ''
+            w_event = _parse_wait_event(w_stdout)
+            if (
+                w_rc == 3
+                and isinstance(w_event, dict)
+                and w_event.get('ok') is True
+                and w_event.get('runId') == child_run_id
+                and w_event.get('result') == 'deadline'
+            ):
                 continue
             wait_returncode = w_rc
-            wait_stdout = wait_proc.stdout if isinstance(getattr(wait_proc, 'stdout', None), str) else ''
+            wait_stdout = w_stdout
             wait_stderr = wait_proc.stderr if isinstance(getattr(wait_proc, 'stderr', None), str) else ''
             precomputed_proof = None
             break
@@ -683,9 +680,10 @@ def _launch_and_verify_switch(
         expected_head=expected_head, expected_wt_digest=expected_wt_digest,
         base_sha=base_sha, plan_str=plan_str, rev=rev,
         artifacts_dir=artifacts_dir, detached=detached, recovered=recovering_pending,
+        launch_ok=(returncode == 0),
         stdout_text=comb_stdout, stderr_text=comb_stderr,
         archon_fn=call_archon, logs_fn=logs_fn, run_fn=call_run, env=env,
-        precomputed_proof=precomputed_proof, wait_event=wait_event, wait_ok=wait_ok,
+        precomputed_proof=precomputed_proof,
     )
     print(f'Child run: {child_run_id}', flush=True)
     print(f'Watcher re-attach: watch-run --run {child_run_id}', flush=True)
@@ -701,8 +699,10 @@ def _launch_and_verify_switch(
         detail = _trim_proc_output(wait_stdout, wait_stderr)
         raise ValueError(
             f'waiting for switched child run {child_run_id} failed with code {wait_returncode} '
-            f'(routing proof: {proof.get("status")})'
-            + (f'; {detail}' if detail else '')
+            f'(routing proof: {proof.get("status")}); inspect with `inspect-run --run {child_run_id}` '
+            f'or re-attach `watch-run --run {child_run_id}`, and if wedged use '
+            f'`archon workflow abandon {child_run_id}` or `archon workflow resume {child_run_id}`'
+            + (f' [{detail}]' if detail else '')
         )
     child_status = proof.get('child_status')
     if not detached and child_status in ('failed', 'cancelled'):
@@ -779,9 +779,9 @@ def execute_switch(
 
     switch_id = switch_dir = claim_path = ctx = state = existing_child_id = stored_rec = launch_lock_cm = None
     recovering_pending = False
-    launch_lock_path = _parent_launch_lock_path(gitdir, args.run)
 
     with lr.child_run_lock(d, gitdir, SWITCH_DIR_NAME) as root:
+        launch_lock_path = _parent_launch_lock_path(gitdir, args.run)
         existing_claim_path = lr.parent_claim_path(gitdir, SWITCH_DIR_NAME, args.run)
         if existing_claim_path.exists() or existing_claim_path.is_symlink():
             existing = lr.read_json_file(existing_claim_path, required=True, label='provider switch claim')
