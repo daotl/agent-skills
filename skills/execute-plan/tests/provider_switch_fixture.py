@@ -478,3 +478,65 @@ class ProviderSwitchTestBase(unittest.TestCase):
             'r16_head': r16_head,
             'patch_sha': patch_sha,
         }
+
+    def _setup_u1_partial_code_review(self, roles, *, roster=None, ai_configuration=None):
+        """Implement U1, start code review, store partial-review, and return (runs, base, head, patch_sha)."""
+        env_root = self._init_parent_module()
+        with patch.dict(os.environ, env_root):
+            d.select()
+            Path('u1.txt').write_text('u1\n', encoding='utf-8')
+            d.git('add', 'u1.txt')
+            d.git('commit', '-qm', 'implement U1')
+            d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['ce-work']})
+            head = d.begin('code')
+            base = d.load('scope')['base']
+            patch_sha = pi.compute_authoritative_patch_digest(d, base, head)
+            d.store('partial-review', {
+                'schema_version': 1, 'kind': 'code', 'scope': 'U1',
+                'base': base, 'head': head, 'patch_sha256': patch_sha,
+                'roster': roster or [r['role'] for r in roles],
+                'roles': roles,
+            })
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='failed', first_node='modules.review_code.code_receipt',
+                error='insufficient_quota', ai_configuration=ai_configuration,
+            ),
+        }
+        return runs, base, head, patch_sha
+
+    def _exec_and_seed_switch(
+        self, runs, parent_id, child_id, provider, model, effort,
+        *, reason='chained switch', failed_node='modules.review_code.code_receipt',
+    ):
+        """Inspect, execute, seed, and mark failed a switched child run in the fake Archon fixture."""
+        ctx, _ = ps.inspect_switch(
+            d, parent_id, provider, model, effort, 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        args = ps.arguments('switch-provider', [
+            '--run', parent_id, '--context', ctx['token'], '--reason', reason,
+        ])
+        child_art = self.archon_root / 'artifacts' / 'runs' / child_id
+        res = ps.execute_switch(
+            d, args, archon_fn=self._fake_archon(runs),
+            run_fn=self._make_fake_dispatch(
+                runs, child_id, child_art, provider=provider, model=model, effort=effort,
+            ),
+            adapter_inspector=_agy_ready_adapter,
+            logs_fn=self._ok_logs(provider=provider, model=model, effort=effort),
+        )
+        sw_id = res['switch_id']
+        sw_rt = self.gitdir / ps.SWITCH_DIR_NAME / sw_id / 'runtime'
+        env_c = dict(
+            os.environ, ARTIFACTS_DIR=str(child_art), INPUTS_REV=self.approved_rev,
+            INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(sw_rt), INPUTS_SWITCH=sw_id,
+        )
+        with patch.dict(os.environ, env_c), patch.object(d, 'HOME', sw_rt):
+            d.init()
+        runs[child_id] = self._archon_run(
+            child_id, artifacts=child_art, home=sw_rt,
+            status='failed', first_node=failed_node, error='insufficient_quota', switch=sw_id,
+        )
+        return ctx, res, child_art, sw_rt

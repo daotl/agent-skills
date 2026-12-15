@@ -315,32 +315,11 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
         self.assertTrue(ctx_f2['peer_eligibility']['require_independent_peer'])
 
         # Execute switch #1, seed child, then perform chained switch #2 WITHOUT partial-review (#14)
-        args1 = ps.arguments('switch-provider', [
-            '--run', ROOT_RUN, '--context', ctx_f2['token'], '--reason', 'final r2 switch',
-        ])
-        child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
-        res1 = ps.execute_switch(
-            d, args1,
-            archon_fn=self._fake_archon(runs),
-            run_fn=self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child_art),
-            adapter_inspector=_agy_ready_adapter,
-            logs_fn=self._ok_logs(),
+        _, _, child_art, _ = self._exec_and_seed_switch(
+            runs, ROOT_RUN, SWITCH_CHILD_RUN, 'agy', 'gemini-4-neon-high', 'high',
+            reason='final r2 switch', failed_node='final_review.code_receipt',
         )
-        sw1_id = res1['switch_id']
-        sw1_rt = self.gitdir / ps.SWITCH_DIR_NAME / sw1_id / 'runtime'
-        env_c1 = dict(
-            os.environ, ARTIFACTS_DIR=str(child_art), INPUTS_REV=self.approved_rev,
-            INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(sw1_rt), INPUTS_SWITCH=sw1_id,
-        )
-        with patch.dict(os.environ, env_c1), patch.object(d, 'HOME', sw1_rt):
-            d.init()
-            # Child has no partial-review artifact; peer policy lives only in stored switch record!
-            self.assertFalse(d.file_for('partial-review').exists())
-        runs[SWITCH_CHILD_RUN] = self._archon_run(
-            SWITCH_CHILD_RUN, artifacts=child_art, home=sw1_rt,
-            status='failed', first_node='final_review.code_receipt', error='insufficient_quota',
-            switch=sw1_id,
-        )
+        self.assertFalse((child_art / 'execute-plan-partial-review.json').exists())
         ctx_chain, _ = ps.inspect_switch(
             d, SWITCH_CHILD_RUN, 'agy', 'gemini-4-neon-medium', 'medium', 'remaining',
             archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
@@ -976,6 +955,28 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
         with self.assertRaisesRegex(ValueError, 'waiting for switched child run .* failed with code 2'):
             ps.execute_switch(d, ps.arguments('switch-provider', ['--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'wait err']),
                               archon_fn=self._fake_archon(runs), run_fn=_wait_err_run, adapter_inspector=_agy_ready_adapter, logs_fn=self._ok_logs())
+
+    def test_chained_switch_preserves_partial_review_and_provenance(self):
+        orig_cfg = {'assistant': 'claude', 'assistants': {'claude': {'model': 'claude-opus-4-6', 'effort': 'high'}}}
+        roles = [
+            {'role': 'correctness', 'status': 'completed'},
+            {'role': 'adversarial-peer', 'status': 'completed', 'is_independent_peer': True, 'route': {'provider': 'agy', 'model': 'gemini-4-neon-high'}},
+            {'role': 'testing', 'status': 'running'},
+        ]
+        runs, _, _, _ = self._setup_u1_partial_code_review(roles, ai_configuration=orig_cfg)
+        ctx1, _, c1_art, _ = self._exec_and_seed_switch(runs, ROOT_RUN, SWITCH_CHILD_RUN, 'pi', 'openai/gpt-6.3-astra', 'medium', reason='hop1')
+        self.assertEqual([r['role'] for r in ctx1['evidence_reuse']['reusable_roles']], ['correctness', 'adversarial-peer'])
+        self.assertFalse((c1_art / 'execute-plan-partial-review.json').exists())
+        self.assertTrue((c1_art / 'execute-plan-switch-evidence.json').is_file())
+        ctx2, _, c2_art, _ = self._exec_and_seed_switch(runs, SWITCH_CHILD_RUN, SECOND_CHILD_RUN, 'agy', 'gemini-4-neon-high', 'high', reason='hop2')
+        self.assertEqual(ctx2['route']['old']['provider'], 'pi')
+        self.assertEqual(ctx2['evidence_reuse']['reusable_roles'][0]['role'], 'correctness')
+        self.assertEqual(ctx2['evidence_reuse']['reusable_roles'][0]['original_route'], {'provider': 'claude', 'model': 'claude-opus-4-6', 'effort': 'high'})
+        self.assertEqual({r['role']: r['reason'] for r in ctx2['evidence_reuse']['rerun_roles']}['adversarial-peer'], 'peer_coincides_with_new_primary_route')
+        c2_ev = json.loads((c2_art / 'execute-plan-switch-evidence.json').read_text(encoding='utf-8'))
+        self.assertEqual((c2_ev['old_route']['provider'], c2_ev['evidence_old_route']['provider']), ('pi', 'claude'))
+        ctx3, _ = ps.inspect_switch(d, SECOND_CHILD_RUN, 'pi', 'openai/gpt-6.3-astra', 'medium', 'remaining', archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter)
+        self.assertEqual({r['role']: r['original_route']['provider'] for r in ctx3['evidence_reuse']['reusable_roles']}, {'correctness': 'claude', 'adversarial-peer': 'agy'})
 
 if __name__ == '__main__':
     unittest.main()

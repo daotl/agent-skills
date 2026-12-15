@@ -668,8 +668,18 @@ def inspect_switch(
     stage_blocker_art = lr.read_artifact(artifacts, 'stage-blocker', required=False)
     recovery_art = lr.read_artifact(artifacts, 'recovery', required=False)
     partial_review_art = lr.read_artifact(artifacts, 'partial-review', required=False)
+    evidence_old_route = old_route
     if partial_review_art is None and isinstance(recovery_art, dict) and isinstance(recovery_art.get('partial_review'), dict):
         partial_review_art = recovery_art['partial_review']
+    if partial_review_art is None:
+        switch_ev_art = lr.read_artifact(artifacts, 'switch-evidence', required=False)
+        if isinstance(switch_ev_art, dict) and isinstance(switch_ev_art.get('partial_review'), dict):
+            partial_review_art = switch_ev_art['partial_review']
+            ev_old = switch_ev_art.get('evidence_old_route')
+            if not isinstance(ev_old, dict):
+                ev_old = switch_ev_art.get('old_route')
+            if isinstance(ev_old, dict):
+                evidence_old_route = ev_old
     acceptance_art = lr.read_artifact(artifacts, 'acceptance', required=False)
     acceptance_commit_art = lr.read_artifact(artifacts, 'acceptance-commit', required=False)
     plan_commit_art = lr.read_artifact(artifacts, 'plan-commit', required=False)
@@ -776,7 +786,7 @@ def inspect_switch(
         expected_base=stage_info['base_sha'],
         expected_head=head,
         expected_patch_sha256=patch_digest,
-        old_route=old_route,
+        old_route=evidence_old_route,
         new_route=requested_route,
     )
     context, attempt_binding, binding = _build_switch_preview(
@@ -796,7 +806,8 @@ def inspect_switch(
         'verified': verified, 'implemented': implemented, 'verification': verification,
         'modules_state': modules_state, 'has_modules_state': has_modules_state,
         'fix_receipt': preserved_fix_receipt, 'stage_resume': preserved_stage_resume,
-        'partial_review': partial_review_art, 'prior_resolved_count': prior_resolved_count,
+        'partial_review': partial_review_art, 'evidence_old_route': evidence_old_route,
+        'prior_resolved_count': prior_resolved_count,
         'reviewed_sha_for_sizing': reviewed_sha_for_sizing, 'attempt_binding': attempt_binding,
         'binding': binding, 'adapter': preflight.get('_adapter'),
     }

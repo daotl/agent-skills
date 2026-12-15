@@ -483,6 +483,7 @@ def _stage_and_claim_switch(d, root, gitdir, ctx, state, args, env, call_run):
             'modules_state': state['modules_state'], 'has_modules_state': state['has_modules_state'],
             'fix_receipt': state['fix_receipt'], 'stage_resume': state['stage_resume'],
             'partial_review': state['partial_review'], 'evidence_reuse': ctx['evidence_reuse'],
+            'evidence_old_route': state.get('evidence_old_route'),
             'peer_eligibility': ctx['peer_eligibility'],
         },
         build_claim_fn=lambda switch_id, created_at: {
@@ -962,6 +963,7 @@ def seed_switch(d, plan, rev, switch_id):
             d.store('switch-evidence', {
                 'switch_id': switch_id, 'parent_run_id': record['parent_run_id'],
                 'patch_sha256': record.get('patch_sha256'), 'old_route': record['old_route'],
+                'evidence_old_route': record['evidence_old_route'] if isinstance(record.get('evidence_old_route'), dict) else record['old_route'],
                 'resolved_route': record['resolved_route'], 'evidence_reuse': record['evidence_reuse'],
                 'peer_eligibility': record['peer_eligibility'], 'partial_review': record.get('partial_review'),
             })
