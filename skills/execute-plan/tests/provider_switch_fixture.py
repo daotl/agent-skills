@@ -713,3 +713,122 @@ class ProviderSwitchTestBase(unittest.TestCase):
                         ps.seed_switch(d, self.plan, approved_v2, sw_id)
                 self.assertFalse((sw_dir / 'claimed-run.json').exists())
                 self.assertFalse((child_art / 'execute-plan-switch.json').exists())
+
+    def _assert_stale_partial_review_cleanup_and_non_shadowing(self):
+        """Verify execute_plan unlinks partial-review across transitions and inspect_switch prevents shadowing/policy leaks."""
+        self.plan.write_text('### U1. First\n### U2. Second\n', encoding='utf-8')
+        d.git('add', str(self.plan))
+        d.git('commit', '-qm', 'two unit plan for partial-review cleanup')
+        self.approved_rev = d.head()
+        self.branch = d.branch(self.plan, self.approved_rev)
+        d.git('checkout', '-qb', self.branch)
+        env_root = dict(
+            os.environ, ARTIFACTS_DIR=str(self.parent_artifacts),
+            INPUTS_REV=self.approved_rev, INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(self.parent_home),
+        )
+        old_r = {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium'}
+        groups = [
+            {'refs': ['U1'], 'reason': 'first', 'acceptance': 'U1 ok'},
+            {'refs': ['U2'], 'reason': 'second', 'acceptance': 'U2 ok'},
+        ]
+        stale_policy = {'require_independent_peer': True, 'configured_peer': {'provider': 'antigravity'}}
+        with patch.dict(os.environ, env_root):
+            d.init()
+            p_sha = d.begin('plan')
+            p_rep = d.review_receipt('plan', p_sha, self._report())
+            d.store('partial-review', {'kind': 'plan', 'scope': 'plan', 'base': self.approved_rev, 'head': p_sha, 'review_policy': stale_policy, 'roles': []})
+            d.finish('plan', p_sha, p_rep)
+            self.assertFalse(d.file_for('partial-review').exists())
+            d.prepare({'modules': groups}, d.head())
+            d.select()
+            Path('u1.txt').write_text('u1\n', encoding='utf-8')
+            d.git('add', 'u1.txt')
+            d.git('commit', '-qm', 'impl U1')
+            d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['ce-work']})
+            u1_base = d.load('scope')['base']
+            c1 = d.begin('code')
+            u1_stale_patch = pi.compute_authoritative_patch_digest(d, u1_base, c1)
+            r1 = d.review_receipt('code', c1, self._report(findings=['fix u1']))
+            d.store('partial-review', {'kind': 'code', 'scope': 'U1', 'base': u1_base, 'head': c1, 'patch_sha256': u1_stale_patch, 'roles': []})
+            self.assertEqual(d.review_action(c1, r1), 'fix')
+            self.assertFalse(d.file_for('partial-review').exists())
+            Path('u1.txt').write_text('u1 fixed\n', encoding='utf-8')
+            d.store('partial-review', {'kind': 'code', 'scope': 'U1', 'base': u1_base, 'head': c1, 'patch_sha256': u1_stale_patch, 'roles': []})
+            self.assertEqual(d.finish('code', c1, r1, 'fixed u1'), 'again')
+            self.assertFalse(d.file_for('partial-review').exists())
+            c2 = d.begin('code')
+            r2 = d.review_receipt('code', c2, self._report())
+            self.assertEqual(d.review_action(c2, r2), 'clean')
+            d.store('partial-review', {'kind': 'code', 'scope': 'U1', 'base': u1_base, 'head': c2, 'roles': []})
+            self.assertEqual(d.advance('U1'), 'again')
+            self.assertFalse(d.file_for('partial-review').exists())
+            d.store('partial-review', {'kind': 'code', 'scope': 'U1', 'base': u1_base, 'head': c2, 'roles': []})
+            d.select()
+            self.assertFalse(d.file_for('partial-review').exists())
+            Path('u2.txt').write_text('u2\n', encoding='utf-8')
+            d.git('add', 'u2.txt')
+            d.git('commit', '-qm', 'impl U2')
+            d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['ce-work']})
+            c3 = d.begin('code')
+            r3 = d.review_receipt('code', c3, self._report())
+            self.assertEqual(d.review_action(c3, r3), 'clean')
+            self.assertEqual(d.advance('U2'), 'done')
+            d.store('partial-review', {'kind': 'code', 'scope': 'U2', 'base': u1_base, 'head': c3, 'roles': []})
+            self.assertEqual(d.final_scope(), 'required')
+            self.assertFalse(d.file_for('partial-review').exists())
+            f_head = d.begin('code')
+            f_base = d.load('scope')['base']
+            f_patch = pi.compute_authoritative_patch_digest(d, f_base, f_head)
+            stale_same_stage = {
+                'schema_version': 1, 'kind': 'code', 'scope': 'U1', 'base': u1_base, 'head': c1,
+                'patch_sha256': u1_stale_patch, 'review_policy': stale_policy,
+                'roster': ['stale-role'], 'roles': [{'role': 'stale-role', 'status': 'completed', 'route': old_r}],
+            }
+            fresh_partial = {
+                'schema_version': 1, 'kind': 'code', 'scope': 'final-plan', 'base': f_base, 'head': f_head,
+                'patch_sha256': f_patch, 'roster': ['correctness', 'testing'],
+                'roles': [{'role': 'correctness', 'status': 'completed', 'route': old_r}],
+            }
+            d.store('partial-review', stale_same_stage)
+            d.store('recovery', {'kind': 'code', 'sha': f_head, 'scope': d.load('scope'), 'reason': 'quota', 'partial_review': fresh_partial})
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='failed', first_node='final_review.code_receipt', error='insufficient_quota',
+            ),
+        }
+        ctx1, st1 = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        self.assertEqual([r['role'] for r in ctx1['evidence_reuse']['reusable_roles']], ['correctness'])
+        self.assertEqual(ctx1['peer_eligibility']['status'], 'not_configured')
+        self.assertEqual(st1['partial_review']['scope'], 'final-plan')
+
+        # Cross-stage kind=='plan' partial-review after partition is ignored (no shadowing, no policy leak)
+        with patch.dict(os.environ, env_root):
+            d.file_for('recovery').unlink(missing_ok=True)
+            d.store('partial-review', {
+                'schema_version': 1, 'kind': 'plan', 'scope': 'plan', 'base': self.approved_rev, 'head': self.approved_rev,
+                'review_policy': stale_policy, 'roster': ['plan-role'], 'roles': [{'role': 'plan-role', 'status': 'completed'}],
+            })
+        ctx2, st2 = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        self.assertFalse(ctx2['evidence_reuse']['has_partial_evidence'])
+        self.assertEqual(ctx2['peer_eligibility']['status'], 'not_configured')
+        self.assertIsNone(st2['partial_review'])
+
+        # Stale same-stage partial-review alone reports input_or_patch_mismatch without leaking policy or seeding state
+        with patch.dict(os.environ, env_root):
+            d.store('partial-review', stale_same_stage)
+        ctx3, st3 = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        self.assertTrue(ctx3['evidence_reuse']['has_partial_evidence'])
+        self.assertEqual(ctx3['evidence_reuse']['reuse_count'], 0)
+        self.assertEqual({r['role']: r['reason'] for r in ctx3['evidence_reuse']['rerun_roles']}, {'stale-role': 'input_or_patch_mismatch'})
+        self.assertEqual(ctx3['peer_eligibility']['status'], 'not_configured')
+        self.assertIsNone(st3['partial_review'])

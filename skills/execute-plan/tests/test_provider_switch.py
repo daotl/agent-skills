@@ -655,6 +655,10 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
                 d.review_receipt('code', c_sha, self._report(coverage_complete=False, blockers=['still blocked']))
             new_rec_token = d.recovery_context()
             self.assertNotEqual(new_rec_token, old_rec_token)
+            sw_orig = d.load('switch')
+            d.store('switch', {**sw_orig, 'resolved_route': {**sw_orig['resolved_route'], 'model': 'gemini-4-neon-medium'}})
+            self.assertNotEqual(d.recovery_context(), new_rec_token)
+            d.store('switch', sw_orig)
             # Supplying with old token fails; supplying with refreshed token succeeds
             with self.assertRaises(ValueError):
                 d.supply_review(old_rec_token, self._report())

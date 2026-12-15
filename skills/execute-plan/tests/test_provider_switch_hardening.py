@@ -979,6 +979,9 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
     def test_pre_partition_switch_rejects_rewound_or_divergent_head(self):
         self._assert_pre_partition_non_ancestor_head_rejected()
 
+    def test_stale_partial_review_cleaned_and_cannot_shadow_or_leak_policy(self):
+        self._assert_stale_partial_review_cleanup_and_non_shadowing()
+
 
 if __name__ == '__main__':
     unittest.main()

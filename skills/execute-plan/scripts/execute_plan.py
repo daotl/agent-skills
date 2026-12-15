@@ -535,6 +535,11 @@ def load(key):
     return json.loads(file_for(key).read_text())
 
 
+def _clear_review_evidence():
+    for key in ('switch-evidence', 'partial-review'):
+        file_for(key).unlink(missing_ok=True)
+
+
 def check_startup_plan(plan, rev):
     raw = subprocess.check_output(['git', 'cat-file', 'blob', f'{rev}:{plan}'])
     require(raw == plan.read_bytes() and git('ls-tree', rev, '--', str(plan)).startswith(plan_git_mode(plan) + ' '),
@@ -817,7 +822,7 @@ def select():
         retire_module_commit()
     file_for('stage-resume').unlink(missing_ok=True)
     file_for('fix-receipt').unlink(missing_ok=True)
-    file_for('switch-evidence').unlink(missing_ok=True)
+    _clear_review_evidence()
     ic.cleanup_module_plan(sys.modules[__name__])
     store('scope', ctx)
     return ctx
@@ -843,7 +848,7 @@ def advance(scope):
         store('completed', completed)
         file_for('stage-resume').unlink(missing_ok=True)
         file_for('fix-receipt').unlink(missing_ok=True)
-        file_for('switch-evidence').unlink(missing_ok=True)
+        _clear_review_evidence()
         ic.cleanup_module_plan(sys.modules[__name__])
     # A replay returns that module's original result even if later modules advanced.
     return 'done' if scope == scopes[-1] else 'again'
@@ -923,7 +928,7 @@ def final_scope():
         return 'skip'
     sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
     retire_module_commit()
-    file_for('switch-evidence').unlink(missing_ok=True)
+    _clear_review_evidence()
     ic.cleanup_module_plan(sys.modules[__name__])
     store('scope', ctx)
     return 'required'
@@ -1500,7 +1505,7 @@ def review_action(reviewed, report):
             require(not findings, 'pending clean code commit disagrees with current review findings')
             resume_code_commit()
             result = committed_code_result()
-            file_for('switch-evidence').unlink(missing_ok=True)
+            _clear_review_evidence()
             return result
     require(head() == reviewed and not dirty(), 'code review must be read-only; inspect the checkout')
     check_code_replacement(report)
@@ -1508,7 +1513,7 @@ def review_action(reviewed, report):
     if findings:
         ctx = load('scope')
         store('fix-receipt', {'scope': ctx['scope'], 'base': ctx['base'], 'sha': reviewed, 'report': report})
-        file_for('switch-evidence').unlink(missing_ok=True)
+        _clear_review_evidence()
         return 'fix'
     file_for('fix-receipt').unlink(missing_ok=True)
     return finish('code', reviewed, report)
@@ -1533,8 +1538,9 @@ def plan_route():
                                   'pending plan result or subject disagrees; inspect the checkout')
         resume_plan_prepare(intent)
     result = committed_plan_result()
-    for key in ('plan-start', 'recovery', 'replacement', 'switch-evidence'):
+    for key in ('plan-start', 'recovery', 'replacement'):
         file_for(key).unlink(missing_ok=True)
+    _clear_review_evidence()
     if exhausted_plan_round(result):
         return 'exhausted'  # Preserve the final committed receipt; never dispatch another reviewer.
     if result == 'again':
@@ -1628,7 +1634,7 @@ def _apply_plan_acceptance(reviewed):
                                       'accepted decision and pending commit disagree')
             resume_plan_prepare(intent)
         result = committed_plan_result()
-        file_for('switch-evidence').unlink(missing_ok=True)
+        _clear_review_evidence()
         return result
     require(acceptance_context(ctx['failure']) == ctx, 'decision context changed before commit; preserve edits outside the checkout, inspect the recorded decision and restore the exact accepted state before resuming')
     plan = plan_path(ctx['plan'])
@@ -1645,7 +1651,7 @@ def _apply_plan_acceptance(reviewed):
              + '    ' + json.dumps(decision, sort_keys=True, ensure_ascii=False) + '\n')
     commit_review(path, entry.encode(), ACCEPT_SUBJECT, ctx['head'], ACCEPTED, accepted=decision)
     sd.clear_active_blocker(sys.modules[__name__], resolution='accepted_by_human', expected_stages=('review_plan.',))
-    file_for('switch-evidence').unlink(missing_ok=True)
+    _clear_review_evidence()
     return committed_plan_result()
 
 
@@ -1791,12 +1797,12 @@ def finish(kind, reviewed, report, evidence=None):
         sd.clear_active_blocker(sys.modules[__name__], resolution='code_committed')
         file_for('stage-resume').unlink(missing_ok=True)
         file_for('fix-receipt').unlink(missing_ok=True)
-        file_for('switch-evidence').unlink(missing_ok=True)
+        _clear_review_evidence()
         return committed_code_result()
     if kind == 'plan':
         sd.clear_active_blocker(sys.modules[__name__], resolution='plan_committed')
         file_for('plan-start').unlink(missing_ok=True)
-        file_for('switch-evidence').unlink(missing_ok=True)
+        _clear_review_evidence()
     if '_recovery_token' in report:
         file_for('recovery').unlink()
         file_for('replacement').unlink()

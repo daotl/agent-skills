@@ -483,6 +483,86 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
     }
 
 
+def _partial_matches_stage_target(
+    partial, expected_kind, expected_scope, expected_base, expected_head, expected_patch_sha256,
+):
+    """Return True iff partial-review metadata targets the active review stage, scope, base, and head without patch conflict."""
+    if not isinstance(partial, dict) or partial.get('kind') not in (None, expected_kind):
+        return False
+    if (
+        partial.get('scope') != expected_scope
+        or partial.get('base') != expected_base
+        or partial.get('head') != expected_head
+    ):
+        return False
+    if expected_kind == 'code' and partial.get('patch_sha256') is not None:
+        valid_code_patch = isinstance(expected_patch_sha256, str) and bool(expected_patch_sha256)
+        return valid_code_patch and partial.get('patch_sha256') == expected_patch_sha256
+    return True
+
+
+def _partial_matches_binding(
+    partial, expected_kind, expected_scope, expected_base, expected_head, expected_patch_sha256,
+):
+    """Return True iff partial-review metadata matches the full active review binding including code patch digest."""
+    if not _partial_matches_stage_target(
+        partial, expected_kind, expected_scope, expected_base, expected_head, expected_patch_sha256,
+    ):
+        return False
+    if expected_kind == 'code':
+        valid_code_patch = isinstance(expected_patch_sha256, str) and bool(expected_patch_sha256)
+        return valid_code_patch and partial.get('patch_sha256') == expected_patch_sha256
+    return True
+
+
+def _select_partial_review(
+    artifacts, recovery_art, old_route, *,
+    partition, expected_kind, expected_scope, expected_base, expected_head, expected_patch_sha256,
+):
+    """Select the best non-stale partial-review candidate without cross-stage leakage or shadowing."""
+    candidates = []
+    direct = lr.read_artifact(artifacts, 'partial-review', required=False)
+    if isinstance(direct, dict):
+        candidates.append((direct, old_route))
+    if isinstance(recovery_art, dict) and isinstance(recovery_art.get('partial_review'), dict):
+        rec_kind = recovery_art.get('kind')
+        if not ((partition is not None and rec_kind == 'plan') or (partition is None and rec_kind == 'code')):
+            candidates.append((recovery_art['partial_review'], old_route))
+    switch_ev = lr.read_artifact(artifacts, 'switch-evidence', required=False)
+    if isinstance(switch_ev, dict) and isinstance(switch_ev.get('partial_review'), dict):
+        ev_old = switch_ev.get('evidence_old_route')
+        if not isinstance(ev_old, dict):
+            ev_old = switch_ev.get('old_route')
+        candidates.append((switch_ev['partial_review'], ev_old if isinstance(ev_old, dict) else old_route))
+
+    same_stage = []
+    target_match = None
+    for cand, cand_route in candidates:
+        if cand.get('kind') not in (None, expected_kind):
+            continue
+        if partition is not None and cand.get('scope') == 'plan':
+            continue
+        if partition is None and cand.get('scope') not in (None, 'plan'):
+            continue
+        same_stage.append((cand, cand_route))
+        if _partial_matches_binding(
+            cand, expected_kind, expected_scope, expected_base, expected_head, expected_patch_sha256,
+        ):
+            return cand, cand, cand, cand_route
+        if target_match is None and _partial_matches_stage_target(
+            cand, expected_kind, expected_scope, expected_base, expected_head, expected_patch_sha256,
+        ):
+            target_match = (cand, cand_route)
+
+    if target_match is not None:
+        cand, cand_route = target_match
+        return cand, cand, cand, cand_route
+    if same_stage:
+        cand, cand_route = same_stage[0]
+        return cand, None, None, cand_route
+    return None, None, None, old_route
+
+
 def token_for_binding(requested_route, binding):
     """Encode the single-use switch binding token from a canonical binding dictionary."""
     binding_digest = hashlib.sha256(json.dumps(binding, sort_keys=True).encode('utf-8')).hexdigest()
@@ -751,22 +831,20 @@ def inspect_switch(
             else:
                 os.environ[k] = v
 
+    expected_kind = 'plan' if stage_info['active_scope'] == 'plan' else 'code'
     is_review_stage = stage_info['first_unfinished_stage'].endswith(('.plan_review', '.code_review'))
-    partial_review_art = None
+    partial_for_evidence = partial_for_peer = partial_for_state = None
     evidence_old_route = old_route
     if is_review_stage:
-        partial_review_art = lr.read_artifact(artifacts, 'partial-review', required=False)
-        if partial_review_art is None and isinstance(recovery_art, dict) and isinstance(recovery_art.get('partial_review'), dict):
-            partial_review_art = recovery_art['partial_review']
-        if partial_review_art is None:
-            switch_ev_art = lr.read_artifact(artifacts, 'switch-evidence', required=False)
-            if isinstance(switch_ev_art, dict) and isinstance(switch_ev_art.get('partial_review'), dict):
-                partial_review_art = switch_ev_art['partial_review']
-                ev_old = switch_ev_art.get('evidence_old_route')
-                if not isinstance(ev_old, dict):
-                    ev_old = switch_ev_art.get('old_route')
-                if isinstance(ev_old, dict):
-                    evidence_old_route = ev_old
+        partial_for_evidence, partial_for_peer, partial_for_state, evidence_old_route = _select_partial_review(
+            artifacts, recovery_art, old_route,
+            partition=partition,
+            expected_kind=expected_kind,
+            expected_scope=stage_info['active_scope'],
+            expected_base=stage_info['base_sha'],
+            expected_head=head,
+            expected_patch_sha256=patch_digest,
+        )
 
     requested_route = {'provider': provider, 'model': model, 'effort': effort, 'scope': scope}
     preflight = preflight_route(
@@ -775,18 +853,24 @@ def inspect_switch(
     )
     recovery_for_peer = (
         None
-        if (partition is not None and isinstance(recovery_art, dict) and recovery_art.get('kind') == 'plan')
+        if (
+            isinstance(recovery_art, dict)
+            and (
+                (partition is not None and recovery_art.get('kind') == 'plan')
+                or (partition is None and recovery_art.get('kind') == 'code')
+            )
+        )
         else recovery_art
     )
     peer_eligibility = assess_peer_eligibility(
         requested_route,
-        partial_review=partial_review_art,
+        partial_review=partial_for_peer,
         recovery=recovery_for_peer,
         prior_peer_eligibility=prior_peer_eligibility,
     )
     evidence_reuse = evaluate_review_evidence(
-        partial_review_art,
-        expected_kind='plan' if stage_info['active_scope'] == 'plan' else 'code',
+        partial_for_evidence,
+        expected_kind=expected_kind,
         expected_scope=stage_info['active_scope'],
         expected_base=stage_info['base_sha'],
         expected_head=head,
@@ -811,7 +895,7 @@ def inspect_switch(
         'verified': verified, 'implemented': implemented, 'verification': verification,
         'modules_state': modules_state, 'has_modules_state': has_modules_state,
         'fix_receipt': preserved_fix_receipt, 'stage_resume': preserved_stage_resume,
-        'partial_review': partial_review_art, 'evidence_old_route': evidence_old_route,
+        'partial_review': partial_for_state, 'evidence_old_route': evidence_old_route,
         'prior_resolved_count': prior_resolved_count,
         'reviewed_sha_for_sizing': reviewed_sha_for_sizing, 'attempt_binding': attempt_binding,
         'binding': binding, 'adapter': preflight.get('_adapter'),
