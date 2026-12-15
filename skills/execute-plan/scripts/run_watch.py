@@ -8,6 +8,7 @@ import stat
 import subprocess
 
 from acceptance_cli import GIT_OVERRIDES, absolute, require, validate_run_uuid
+import linked_run as lr
 
 
 _MODULE_RESUME_STAGES = frozenset({
@@ -459,32 +460,12 @@ def _attention_recovery_options(run_id, status, attention):
     ]
 
 
-_QUOTA_ERROR_TERMS = (
-    'quota', 'usage_limit', 'usage limit', 'subscription limit', 'insufficient_quota', '额度耗尽', '配额',
-)
-
-
 def _is_quota_failure(node_error, *, recovery_active=None, stage_blocker_active=None):
-    texts = [node_error or '']
-    if isinstance(recovery_active, dict):
-        if isinstance(recovery_active.get('reason'), str):
-            texts.append(recovery_active['reason'])
-        report = recovery_active.get('report')
-        if isinstance(report, dict):
-            ext = report.get('external_review')
-            if isinstance(ext, dict):
-                if ext.get('failure_class') == 'quota_exhausted':
-                    return True
-                if isinstance(ext.get('failure_reason'), str):
-                    texts.append(ext['failure_reason'])
-            for key in ('blockers', 'missing_tasks'):
-                vals = report.get(key)
-                if isinstance(vals, list):
-                    texts.extend(v for v in vals if isinstance(v, str))
-    if isinstance(stage_blocker_active, dict) and isinstance(stage_blocker_active.get('reason'), str):
-        texts.append(stage_blocker_active['reason'])
-    combined = '\n'.join(texts).lower()
-    return any(term in combined for term in _QUOTA_ERROR_TERMS)
+    return lr.is_quota_failure(
+        node_error,
+        recovery=recovery_active,
+        stage_blocker=stage_blocker_active,
+    )
 
 
 def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,

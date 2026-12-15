@@ -40,6 +40,45 @@ IMMUTABLE_SWITCH_KEYS = (
 )
 ABANDON_TIMEOUT_SECONDS = 30
 COMMIT_INTENT_KEYS = ('partition-commit', 'plan-commit', 'acceptance-commit', 'code-commit', 'jump-commit')
+QUOTA_ERROR_RE = re.compile(
+    r'\b(quota(?:_|\s+)exhausted|insufficient[_ ]quota|usage[_ ]limit|usage\s+limit|'
+    r'subscription[_ ]limit|subscription\s+limit|credit(?:s)?\s+exhausted|'
+    r'billing[_ ]limit|out of quota|rate limit.*subscription|exceeded your current quota)\b|'
+    r'额度耗尽|配额耗尽|配额用尽|配额|订阅额度',
+    re.I,
+)
+
+
+def is_quota_failure(node_error='', *, attention=None, recovery=None, stage_blocker=None, extra_texts=()):
+    """Canonical quota-exhaustion classifier shared by run_watch and provider_switch."""
+    if isinstance(attention, dict) and attention.get('kind') == 'usage_limit':
+        return True
+    texts = [node_error] if isinstance(node_error, str) else []
+    if isinstance(attention, dict) and isinstance(attention.get('message'), str):
+        texts.append(attention['message'])
+    if isinstance(recovery, dict):
+        if isinstance(recovery.get('reason'), str):
+            texts.append(recovery['reason'])
+        report = recovery.get('report')
+        if isinstance(report, dict):
+            ext = report.get('external_review')
+            if isinstance(ext, dict):
+                if ext.get('failure_class') == 'quota_exhausted':
+                    return True
+                if isinstance(ext.get('failure_reason'), str):
+                    texts.append(ext['failure_reason'])
+            for key in ('blockers', 'missing_tasks'):
+                vals = report.get(key)
+                if isinstance(vals, list):
+                    texts.extend(v for v in vals if isinstance(v, str))
+    if isinstance(stage_blocker, dict) and stage_blocker.get('status') == 'blocked':
+        if isinstance(stage_blocker.get('reason'), str):
+            texts.append(stage_blocker['reason'])
+    for item in extra_texts:
+        if isinstance(item, str) and item.strip():
+            texts.append(item)
+    combined = '\n'.join(t for t in texts if isinstance(t, str) and t.strip())
+    return bool(QUOTA_ERROR_RE.search(combined))
 
 
 def check_no_pending_commit_intent(artifacts, head, *, action_label='operation'):
@@ -409,14 +448,15 @@ def _git_blob_oid(treeish, path_str):
     return oid
 
 
-def _find_committed_findings_tree(d, code_commit, active_scope, current_base, head, *, min_parent=None):
+def _find_committed_findings_tree(d, code_commit, active_scope, current_base, head, *, min_parent=None, scope_base=None):
     """Return code_commit['tree'] iff code_commit is a completed driver findings commit in current_base..head."""
     if not active_scope or not isinstance(code_commit, dict):
         return None
+    expected_scope_base = current_base if scope_base is None else scope_base
     subject = f'code review ({active_scope}): apply findings'
     if (code_commit.get('result') != 'again'
             or 'prepare' in code_commit
-            or (code_commit.get('scope'), code_commit.get('base')) != (active_scope, current_base)
+            or (code_commit.get('scope'), code_commit.get('base')) != (active_scope, expected_scope_base)
             or code_commit.get('subject') != subject):
         return None
     parent = code_commit.get('parent')
@@ -437,20 +477,21 @@ def _find_committed_findings_tree(d, code_commit, active_scope, current_base, he
     return None
 
 
-def trusted_code_log_blob(d, artifacts, plan, active_scope, current_base, head, *, stored_parent=None):
+def trusted_code_log_blob(d, artifacts, plan, active_scope, current_base, head, *, stored_parent=None, scope_base=None):
     """Determine the trusted driver-authored blob OID (or None) for <name>-code-review.md in current_base..head."""
     code_log = str(wc.plan_journal_paths(plan)[0])
+    expected_scope_base = current_base if scope_base is None else scope_base
     baseline_treeish = current_base
     if (active_scope
             and isinstance(stored_parent, dict)
             and (
                 (stored_parent.get('_kind') == 'continuation'
-                 and stored_parent.get('target_kind') == 'module'
+                 and stored_parent.get('target_kind') in ('module', 'final')
                  and stored_parent.get('scope') == active_scope
-                 and stored_parent.get('base') == current_base)
+                 and stored_parent.get('base') == expected_scope_base)
                 or (stored_parent.get('_kind') == 'switch'
                     and stored_parent.get('active_scope') == active_scope
-                    and stored_parent.get('base') == current_base)
+                    and stored_parent.get('base') == expected_scope_base)
             )):
         cont_head = stored_parent.get('head')
         if (isinstance(cont_head, str) and REV_RE.fullmatch(cont_head)
@@ -462,7 +503,8 @@ def trusted_code_log_blob(d, artifacts, plan, active_scope, current_base, head, 
 
     code_commit = read_artifact(artifacts, 'code-commit', required=False)
     findings_tree = _find_committed_findings_tree(
-        d, code_commit, active_scope, current_base, head, min_parent=baseline_treeish
+        d, code_commit, active_scope, current_base, head,
+        min_parent=baseline_treeish, scope_base=expected_scope_base,
     )
     if findings_tree is not None:
         baseline_treeish = findings_tree

@@ -162,8 +162,15 @@ def canonical_report(report):
             out.pop('external_review')
         elif isinstance(ext, dict):
             out['external_review'] = {k: v for k, v in ext.items() if k in ('status', 'usable_receipt') or v is not None}
-    if 'role_routes' in out and out['role_routes'] is None:
-        out.pop('role_routes')
+    if 'role_routes' in out:
+        rr = out['role_routes']
+        if rr is None:
+            out.pop('role_routes')
+        elif isinstance(rr, list):
+            out['role_routes'] = [
+                {k: v for k, v in e.items() if k == 'role' or v is not None} if isinstance(e, dict) else e
+                for e in rr
+            ]
     return out
 
 
@@ -932,6 +939,54 @@ def _has_pending_code_commit():
     return 'prepare' in intent or head() == intent.get('parent')
 
 
+def _has_switched_fix_shortcut(ctx, *, expected_resume_mode=None):
+    if not file_for('switch').exists():
+        return False
+    sw = load('switch')
+    if expected_resume_mode is not None and sw.get('resume_mode') != expected_resume_mode:
+        return False
+    return (
+        sw.get('first_unfinished_stage', '').endswith('.fix_code')
+        and sw.get('active_scope') == ctx['scope']
+        and sw.get('head') == head()
+        and file_for('fix-receipt').exists()
+        and not _has_pending_code_commit()
+    )
+
+
+def _preserved_pre_switch_fix_route_context(reviewed, report):
+    """Return historical (route, peer_elig, require_peer_id) iff report is an exact preserved pre-switch fix-receipt."""
+    if not (file_for('switch').exists() and file_for('fix-receipt').exists() and file_for('scope').exists()):
+        return None
+    sw = load('switch')
+    ctx = load('scope')
+    saved_fix = load('fix-receipt')
+    if not (isinstance(sw, dict) and isinstance(ctx, dict) and isinstance(saved_fix, dict)):
+        return None
+    if not (
+        sw.get('first_unfinished_stage', '').endswith('.fix_code')
+        and sw.get('active_scope') == ctx.get('scope')
+        and sw.get('head') == reviewed
+        and saved_fix.get('pre_switch_review') is True
+        and saved_fix.get('pre_switch_switch_id') == sw.get('switch_id')
+        and saved_fix.get('scope') == ctx.get('scope')
+        and saved_fix.get('base') == ctx.get('base')
+        and saved_fix.get('sha') == reviewed
+        and canonical_report(saved_fix.get('report')) == canonical_report(report)
+    ):
+        return None
+    review_route = saved_fix.get('review_route') if isinstance(saved_fix.get('review_route'), dict) else None
+    if review_route is not None and not (review_route.get('provider') or review_route.get('model')):
+        review_route = None
+    review_peer_elig = (
+        saved_fix.get('review_peer_eligibility')
+        if isinstance(saved_fix.get('review_peer_eligibility'), dict)
+        else {}
+    )
+    require_peer_id = bool(saved_fix.get('review_was_switched'))
+    return review_route, review_peer_elig, require_peer_id
+
+
 def final_scope():
     require_branch()
     partition = load('partition')
@@ -967,10 +1022,7 @@ def final_scope():
             and load('switch').get('resume_mode') == 'switch_final'
             and file_for('scope').exists() and load('scope') == ctx):
         sw = load('switch')
-        if (sw.get('first_unfinished_stage', '').endswith('.fix_code')
-                and sw.get('active_scope') == ctx['scope']
-                and sw.get('head') == head()
-                and file_for('fix-receipt').exists() and not _has_pending_code_commit()):
+        if _has_switched_fix_shortcut(ctx, expected_resume_mode='switch_final'):
             _matching_fix_receipt()
             git('merge-base', '--is-ancestor', last_boundary, 'HEAD')
             return 'required'
@@ -1165,15 +1217,9 @@ def code_route():
         if fix_cp is not None and not _has_pending_code_commit():
             _matching_fix_receipt()
             return 'fix'
-        if file_for('switch').exists():
-            sw = load('switch')
-            if (sw.get('first_unfinished_stage', '').endswith('.fix_code')
-                    and sw.get('active_scope') == ctx['scope']
-                    and sw.get('head') == head()
-                    and file_for('fix-receipt').exists()
-                    and not _has_pending_code_commit()):
-                _matching_fix_receipt()
-                return 'fix'
+        if _has_switched_fix_shortcut(ctx):
+            _matching_fix_receipt()
+            return 'fix'
     if file_for('code-commit').exists():
         resume_code_commit()
         if committed_code_result() == 'clean':
@@ -1538,7 +1584,7 @@ def review_receipt(kind, reviewed, report):
     return recovered or report
 
 
-def validate_report(report):
+def validate_report(report, *, route_context=None):
     require(isinstance(report, dict), 'invalid review receipt')
     ext = validate_external_review_shape(report['external_review']) if 'external_review' in report else None
     if 'role_routes' in report:
@@ -1546,7 +1592,11 @@ def validate_report(report):
     if ext is not None and ext['status'] == 'failed':
         detail = (ext.get('failure_reason') or '').strip() or ext.get('failure_class') or 'unknown reason'
         raise ValueError(f'external review failed without usable receipt: {detail}')
-    active_route, peer_elig, _ = _active_route_context()
+    if route_context is None:
+        active_route, peer_elig, _ = _active_route_context()
+        require_peer_id = True
+    else:
+        active_route, peer_elig, require_peer_id = route_context
     if active_route is not None or peer_elig:
         if peer_elig.get('require_independent_peer'):
             require(
@@ -1560,14 +1610,16 @@ def validate_report(report):
                 (isinstance(ext.get('provider'), str) and ext['provider'].strip())
                 or (isinstance(ext.get('route'), str) and ext['route'].strip())
             )
-            require(
-                has_peer_id,
-                'completed external_review during a switched run must identify peer provider or route to verify independence',
-            )
-            peer_desc = {'provider': ext.get('provider'), 'route': ext.get('route')}
-            require(not routes_coincide(active_route, peer_desc),
-                    'external review cannot be marked completed when peer coincides with active execution route; '
-                    'use a genuinely independent peer or record local_fallback/failed')
+            if require_peer_id:
+                require(
+                    has_peer_id,
+                    'completed external_review during a switched run must identify peer provider or route to verify independence',
+                )
+            if has_peer_id:
+                peer_desc = {'provider': ext.get('provider'), 'route': ext.get('route')}
+                require(not routes_coincide(active_route, peer_desc),
+                        'external review cannot be marked completed when peer coincides with active execution route; '
+                        'use a genuinely independent peer or record local_fallback/failed')
         elif ext is not None and ext['status'] == 'local_fallback':
             require(not peer_elig.get('require_independent_peer'),
                     'independent cross-model coverage is mandatory; local_fallback cannot satisfy strict peer policy')
@@ -1767,7 +1819,8 @@ def finish(kind, reviewed, report, evidence=None):
     if kind == 'plan' and (pending_review('plan') or '_recovery_token' in report):
         require(pending_review('plan') and report == recovered_report(),
                 'plan receipt differs from current recovery review')
-    items, summary = validate_report(report)
+    route_ctx = _preserved_pre_switch_fix_route_context(reviewed, report) if kind == 'code' else None
+    items, summary = validate_report(report, route_context=route_ctx)
     plan = Path(load('plan'))
     scope = 'plan' if kind == 'plan' else load('scope')['scope']
     path = plan.with_name(plan.stem + '-review.md') if kind == 'plan' else code_journal()
