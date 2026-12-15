@@ -39,6 +39,73 @@ IMMUTABLE_SWITCH_KEYS = (
     'requested_route', 'resolved_route',
 )
 ABANDON_TIMEOUT_SECONDS = 30
+COMMIT_INTENT_KEYS = ('partition-commit', 'plan-commit', 'acceptance-commit', 'code-commit', 'jump-commit')
+
+
+def check_no_pending_commit_intent(artifacts, head, *, action_label='operation'):
+    """Refuse linked-run transitions while the parent has a pending uncommitted journal intent."""
+    for intent_key in COMMIT_INTENT_KEYS:
+        intent = read_artifact(artifacts, intent_key, required=False)
+        if intent is not None:
+            require(isinstance(intent, dict), f'invalid parent {intent_key} artifact')
+            if 'prepare' in intent or head == intent.get('parent'):
+                raise ValueError(
+                    f'parent run has a pending uncommitted {intent_key}; '
+                    f'inspect git status and the commit outcome before {action_label}'
+                )
+
+
+def read_inherited_route_context(parent_home, stored_parent=None):
+    """Read an active execution route and peer-independence policy to preserve across linked child runs."""
+    wf_route = wc.read_pinned_route(parent_home / 'assets')
+    route = None
+    if wf_route.get('provider') and wf_route.get('model'):
+        route = {
+            'provider': wf_route['provider'],
+            'model': wf_route['model'],
+            'effort': wf_route.get('effort'),
+        }
+    peer_eligibility = None
+    route_lineage = None
+    if isinstance(stored_parent, dict):
+        if stored_parent.get('_kind') == 'switch':
+            peer_eligibility = stored_parent.get('peer_eligibility')
+            route_lineage = {
+                'switch_id': stored_parent.get('switch_id'),
+                'old_route': stored_parent.get('old_route'),
+                'authorization': stored_parent.get('authorization'),
+            }
+            if route is None:
+                res = stored_parent.get('resolved_route')
+                if isinstance(res, dict) and res.get('provider') and res.get('model'):
+                    route = {
+                        'provider': res['provider'],
+                        'model': res['model'],
+                        'effort': res.get('effort'),
+                    }
+        else:
+            peer_eligibility = stored_parent.get('inherited_peer_eligibility')
+            route_lineage = stored_parent.get('inherited_route_lineage')
+            if route is None and isinstance(stored_parent.get('inherited_route'), dict):
+                inh = stored_parent['inherited_route']
+                if inh.get('provider') and inh.get('model'):
+                    route = {
+                        'provider': inh['provider'],
+                        'model': inh['model'],
+                        'effort': inh.get('effort'),
+                    }
+    return route, peer_eligibility, route_lineage
+
+
+def inherited_route_fields(source):
+    """Return optional inherited route/peer fields to persist in linked records and artifacts."""
+    if not isinstance(source, dict) or source.get('inherited_route') is None:
+        return {}
+    return {
+        'inherited_route': source['inherited_route'],
+        'inherited_peer_eligibility': source.get('inherited_peer_eligibility'),
+        'inherited_route_lineage': source.get('inherited_route_lineage'),
+    }
 
 
 def no_symlink_components(root, rel):
@@ -460,6 +527,7 @@ def stage_and_dispatch_child_run(
     already_claimed_message,
     summary_fn,
     abandon_run_id_fn=None,
+    route_fn=None,
     ensure_ascii=False,
     run_fn=None,
 ):
@@ -481,12 +549,13 @@ def stage_and_dispatch_child_run(
         require(not child_dir.exists(), f'{kind_label} {child_id} already exists')
 
         render_limits, extra_nodes = limits_fn(ctx)
+        child_route = route_fn(ctx, state) if route_fn is not None else None
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             staged_dir = Path(tmp) / 'staged'
             staged_dir.mkdir()
             wc.build_pinned_runtime(
                 d.HOME, d.TEMPLATES, d.WORKFLOWS, staged_dir / 'runtime', render_limits,
-                extra_nodes=extra_nodes, rewrite=True, env=env, run_fn=run_fn,
+                extra_nodes=extra_nodes, route=child_route, rewrite=True, env=env, run_fn=run_fn,
             )
 
             created_at = datetime.now(timezone.utc).isoformat()

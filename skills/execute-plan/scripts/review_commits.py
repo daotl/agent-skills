@@ -280,8 +280,8 @@ def resume_plan_prepare(d, intent):
     accepted = intent['result'] == d.ACCEPTED
     if accepted:
         ctx = d.validate_accepted_intent(intent)['context']
-        from plan_acceptance import DOWNSTREAM
-        d.require(not any(d.file_for(key).exists() for key in DOWNSTREAM),
+        from plan_acceptance import has_downstream_artifacts
+        d.require(not has_downstream_artifacts(d),
                   'cannot apply a plan decision after downstream work')
     else:
         d.validate_plan_intent(intent)

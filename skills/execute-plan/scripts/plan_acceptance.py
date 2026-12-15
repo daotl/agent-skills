@@ -12,6 +12,26 @@ PENDING = ('run', 'plan', 'startup', 'plan-round', 'plan-attempt', 'plan-start',
 DOWNSTREAM = ('partition-commit', 'partition', 'modules-state', 'scope', 'completed', 'skipped', 'jump', 'jump-commit', 'switch', 'implemented', 'verified', 'verification', 'clean', 'code-commit')
 
 
+def has_downstream_artifacts(d, *, include_acceptance_commit=False):
+    """Return True if any post-plan-review artifact exists (allowing a normal plan-review provider switch)."""
+    keys = (*DOWNSTREAM, 'acceptance-commit') if include_acceptance_commit else DOWNSTREAM
+    for key in keys:
+        p = d.file_for(key)
+        if not (p.exists() or p.is_symlink()):
+            continue
+        if key == 'switch':
+            if p.is_symlink() or not p.is_file():
+                return True
+            try:
+                sw = json.loads(p.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                return True
+            if isinstance(sw, dict) and sw.get('resume_mode') == 'normal':
+                continue
+        return True
+    return False
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -93,7 +113,7 @@ def draft_diff(before, after, source, target):
 
 def context(d, failure=None):
     validate_git(d)
-    d.require(not any(d.file_for(k).exists() for k in (*DOWNSTREAM, 'acceptance-commit')), 'plan review is no longer active')
+    d.require(not has_downstream_artifacts(d, include_acceptance_commit=True), 'plan review is no longer active')
     artifacts, hashes = {}, {}
     for key in PENDING:
         p = d.file_for(key)
@@ -205,9 +225,18 @@ def context(d, failure=None):
                       isinstance(replacement.get('token'), str), 'malformed replacement review')
             d.recovered_report()  # A replacement reviewed a particular draft, not just HEAD.
     # No unrelated commit may slip in between intake/round selection and review start.
+    prior_used_rounds = 0
+    if not startup and d.file_for('switch').exists():
+        sw_path = d.file_for('switch')
+        d.require(not sw_path.is_symlink() and sw_path.is_file(), 'unsafe review artifact: switch')
+        sw_doc = json.loads(sw_path.read_text(encoding='utf-8'))
+        if isinstance(sw_doc, dict) and sw_doc.get('resume_mode') == 'normal':
+            prior_used = sw_doc.get('used_rounds', 0)
+            d.require(type(prior_used) is int and prior_used >= 0, 'invalid switched plan-review round count')
+            prior_used_rounds = prior_used
     rev = head
     journal_path = str(plan.with_name(plan.stem + '-review.md'))
-    committed_rounds = 0 if startup else round_['number'] - int(intent is None)
+    committed_rounds = 0 if startup else prior_used_rounds + round_['number'] - int(intent is None)
     for _ in range(committed_rounds):
         parent, subject = d.git('show', '--no-show-signature', '-s', '--format=%P%n%s', rev).split('\n', 1)
         d.require(len(parent.split()) == 1 and subject == 'plan review (plan): apply findings' and
@@ -251,7 +280,7 @@ def context(d, failure=None):
         receipt_diff = draft_diff(reviewed_text, text, f'receipt:{path}', path)
     evidence = dict(**identity, failure=failure, head=head, sha=head, raw_sha256=raw_sha256, mode=mode,
                     blob=blob, git_mode=git_mode, index=index, staged=staged, artifacts=artifacts, artifact_sha256=hashes,
-                    review_rounds=0 if startup else round_['number'],
+                    review_rounds=0 if startup else prior_used_rounds + round_['number'],
                     review=dict(origin=origin, reviewed_sha=None if startup else round_['sha'], report=report, snapshot=snapshot,
                                 draft_matches_receipt=matches, receipt_diff=receipt_diff, journal=journal), decisions=decisions,
                     diff=draft_diff(old.decode(), text, f'{head}:{path}', path),

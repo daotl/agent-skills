@@ -31,7 +31,6 @@ import workflow_config as wc
 
 JUMP_DIR_NAME = lr.JUMP_DIR_NAME
 SKIPPED_STATUS = pm.SKIPPED_STATUS
-_COMMIT_INTENT_KEYS = ('partition-commit', 'plan-commit', 'acceptance-commit', 'code-commit', 'jump-commit')
 
 
 def _clean_actor(raw, flag):
@@ -178,16 +177,7 @@ def inspect_jump(d, run_id, target_raw):
     if prior_skipped is None:
         prior_skipped = {}
     head = d.head()
-
-    for intent_key in _COMMIT_INTENT_KEYS:
-        intent = lr.read_artifact(artifacts, intent_key, required=False)
-        if intent is not None:
-            require(isinstance(intent, dict), f'invalid parent {intent_key} artifact')
-            if 'prepare' in intent or head == intent.get('parent'):
-                raise ValueError(
-                    f'parent run has a pending uncommitted {intent_key}; '
-                    'inspect git status and the commit outcome before jumping'
-                )
+    lr.check_no_pending_commit_intent(artifacts, head, action_label='jumping')
 
     groups, scopes, resolved, part_base = lr.validate_partition_and_progress(
         d, rev, partition, completed, prior_skipped, head
@@ -199,6 +189,9 @@ def inspect_jump(d, run_id, target_raw):
     lr.canonical_plan_matches(plan, partition['reviewed_sha'], head, action_label='jump')
     root_run_id, original_limits, stored_parent = lr.validate_parent_chain(
         gitdir, parent_home, artifacts, parent_kind, parent_child_id, run_id
+    )
+    inherited_route, inherited_peer_eligibility, inherited_route_lineage = lr.read_inherited_route_context(
+        parent_home, stored_parent
     )
 
     code_log, mod_log = wc.plan_journal_paths(plan)
@@ -305,6 +298,7 @@ def inspect_jump(d, run_id, target_raw):
         'prior_skipped': prior_skipped,
         'has_modules_state': has_modules_state,
         'modules_state': modules_state,
+        'inherited_route': inherited_route,
     }
     token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode('utf-8')).hexdigest()
 
@@ -358,6 +352,9 @@ def inspect_jump(d, run_id, target_raw):
         'code_log_blob': code_log_blob,
         'parent_evidence': parent_evidence,
         'prior_resolved_count': resolved_count + len(skipped_modules),
+        'inherited_route': inherited_route,
+        'inherited_peer_eligibility': inherited_peer_eligibility,
+        'inherited_route_lineage': inherited_route_lineage,
     }
     return context, state
 
@@ -406,6 +403,7 @@ def execute_jump(d, args):
             'has_modules_state': state['has_modules_state'],
             'parent_evidence': state['parent_evidence'],
             'prior_resolved_count': state['prior_resolved_count'],
+            **lr.inherited_route_fields(state),
         },
         build_claim_fn=lambda jump_id, ctx, created_at: {
             'jump_id': jump_id,
@@ -425,6 +423,7 @@ def execute_jump(d, args):
             f"Pinned runtime: {runtime}"
         ),
         abandon_run_id_fn=lambda ctx: ctx['run_id'] if ctx['parent_status'] == 'paused' else None,
+        route_fn=lambda _ctx, state: state.get('inherited_route'),
         ensure_ascii=False,
     )
 
@@ -649,6 +648,7 @@ def seed_jump(d, plan, rev, jump_id):
             'original_limits': record['original_limits'],
             'has_modules_state': record['has_modules_state'],
             'prior_resolved_count': record['prior_resolved_count'],
+            **lr.inherited_route_fields(record),
         })
     return str(plan)
 

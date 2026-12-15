@@ -459,9 +459,48 @@ def _attention_recovery_options(run_id, status, attention):
     ]
 
 
+_QUOTA_ERROR_TERMS = (
+    'quota', 'usage_limit', 'usage limit', 'subscription limit', 'insufficient_quota', '额度耗尽', '配额',
+)
+
+
+def _is_quota_failure(node_error, *, recovery_active=None, stage_blocker_active=None):
+    texts = [node_error or '']
+    if isinstance(recovery_active, dict):
+        if isinstance(recovery_active.get('reason'), str):
+            texts.append(recovery_active['reason'])
+        report = recovery_active.get('report')
+        if isinstance(report, dict):
+            ext = report.get('external_review')
+            if isinstance(ext, dict):
+                if ext.get('failure_class') == 'quota_exhausted':
+                    return True
+                if isinstance(ext.get('failure_reason'), str):
+                    texts.append(ext['failure_reason'])
+            for key in ('blockers', 'missing_tasks'):
+                vals = report.get(key)
+                if isinstance(vals, list):
+                    texts.extend(v for v in vals if isinstance(v, str))
+    if isinstance(stage_blocker_active, dict) and isinstance(stage_blocker_active.get('reason'), str):
+        texts.append(stage_blocker_active['reason'])
+    combined = '\n'.join(texts).lower()
+    return any(term in combined for term in _QUOTA_ERROR_TERMS)
+
+
 def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
                               recovery_active, stage_blocker_active, has_decisions):
     leaf = _leaf_node(stuck_node)
+    is_quota = _is_quota_failure(
+        node_error,
+        recovery_active=recovery_active,
+        stage_blocker_active=stage_blocker_active,
+    )
+    quota_switch_opt = (
+        f'With explicit human authorization, run `switch-context --run {run_id} '
+        '--provider <provider> --model <model> --effort <effort> --scope remaining` and '
+        f'`switch-provider --run {run_id} --context <token> ...` (then attach `watch-run` to the new child run-id).'
+    )
+
     if recovery_active is not None:
         kind = recovery_active.get('kind')
         if kind == 'plan':
@@ -469,6 +508,12 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
                 return [
                     'Ask the human the exact pending questions in decisions, record each answer in the plan draft as `Decision: <question> => <chosen behavior>`, then run recovery-context + supply-review (or acceptance-context + accept-plan with explicit human authorization).',
                     f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+                ]
+            if is_quota:
+                return [
+                    f'Provider quota appears exhausted during blocked plan review at `{stuck_node or "unknown"}`. Do not blindly retry the exhausted subscription or switch models without authorization.',
+                    quota_switch_opt,
+                    'Or once quota resets / alternative review evidence is gathered, inspect execute-plan-recovery.json and run recovery-context + supply-review (or acceptance-context + accept-plan with explicit human authorization).',
                 ]
             return [
                 'Inspect execute-plan-recovery.json, resolve prerequisites/missing review coverage, run recovery-context + supply-review (or acceptance-context + accept-plan if the human explicitly accepts the draft and risks).',
@@ -478,6 +523,12 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
             return [
                 'Ask the human the exact pending questions in decisions, apply any required changes, then run recovery-context + supply-review.',
                 f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+            ]
+        if is_quota:
+            return [
+                f'Provider quota appears exhausted during blocked review at `{stuck_node or "unknown"}`. Do not blindly retry the exhausted subscription or switch models without authorization.',
+                quota_switch_opt,
+                'Or once quota resets / alternative review evidence is gathered, inspect execute-plan-recovery.json and run recovery-context + supply-review.',
             ]
         return [
             'Inspect execute-plan-recovery.json, resolve prerequisites/missing review coverage, run recovery-context + supply-review.',
@@ -489,6 +540,11 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
             return [
                 'Inspect the worktree with `stage-status`, ask the human the exact questions in decisions, then run `resume-stage --note "<decision>"`.',
                 f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+            ]
+        if is_quota:
+            return [
+                f'Provider quota appears exhausted at `{stuck_node or "unknown"}`. Inspect the stopped worktree with `stage-status` (and `resume-stage` if dirty/unverified) without discarding work or blindly retrying the exhausted subscription.',
+                quota_switch_opt,
             ]
         return [
             'Inspect the stopped worktree with `stage-status`, satisfy the recorded unblock_condition without discarding work, then run `resume-stage`.',
@@ -511,14 +567,10 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
             f'Or inspect `git status` and the review journal before deciding next steps.',
         ]
 
-    is_quota = any(
-        term in (node_error or '').lower()
-        for term in ('quota', 'usage_limit', 'usage limit', 'subscription limit', 'insufficient_quota', '额度耗尽', '配额')
-    )
     if is_quota:
         return [
             f'Provider quota appears exhausted at `{stuck_node or "unknown"}`. Do not blindly retry the exhausted subscription or switch models without authorization.',
-            f'With explicit human authorization, run `switch-context --run {run_id} --provider <provider> --model <model> --effort <effort> --scope remaining` and `switch-provider --run {run_id} --context <token> ...` (then attach `watch-run` to the new child run-id).',
+            quota_switch_opt,
         ]
 
     return [

@@ -22,6 +22,11 @@ WORKFLOW_SUBPATH = Path('.archon') / 'workflows' / 'execute-plan.yaml'
 
 _TOP_ROUTE_KEY_RE = re.compile(r'^(provider|model|effort):\s*(.*?)\s*$')
 _SAFE_ROUTE_SCALAR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,199}$')
+_PROVIDER_WARNING_RE = re.compile(
+    r'WARNING\s+\[provider\]|Unknown provider:|No providers installed|'
+    r'Provider\s+[\'"]?[^\'"\s]+[\'"]?\s+is not installed|\bis not installed\b',
+    re.I,
+)
 
 _NODE_ID_RE = re.compile(r'^(\s*)-\s+id:\s*[\'"]?([A-Za-z0-9_-]+)[\'"]?(?:\s+#.*)?\s*$')
 _LOOP_GROUP_RE = re.compile(r'^(\s*)loop_group:(?:\s+&([^\s#]+))?(?:\s+#.*)?\s*$')
@@ -387,6 +392,11 @@ def render_workflow_yaml(text, limits, *, extra_nodes=None, route=None):
     return updated
 
 
+def has_provider_validation_warning(output):
+    """Return True when `archon validate workflows` output reports an unknown or uninstalled provider."""
+    return isinstance(output, str) and bool(_PROVIDER_WARNING_RE.search(output))
+
+
 def build_pinned_runtime(home, templates, workflows, snapshot, limits, *,
                          extra_nodes=None, route=None, rewrite=True, env=None, run_fn=subprocess.run):
     """Assemble a private runtime snapshot, optionally rewrite loop limits/route, and validate with Archon."""
@@ -406,6 +416,15 @@ def build_pinned_runtime(home, templates, workflows, snapshot, limits, *,
             ),
             encoding='utf-8',
         )
-    run_fn(['archon', 'validate', 'workflows', 'execute-plan', '--workflow-source', str(snapshot / 'assets')],
-           check=True, env=env)
+    cmd = ['archon', 'validate', 'workflows', 'execute-plan', '--workflow-source', str(snapshot / 'assets')]
+    if route is not None:
+        proc = run_fn(cmd, check=True, env=env, capture_output=True, text=True)
+        combined = (getattr(proc, 'stdout', None) or '') + '\n' + (getattr(proc, 'stderr', None) or '')
+        if has_provider_validation_warning(combined):
+            raise ValueError(
+                f"Archon workflow validation reported unavailable provider {route.get('provider')!r}: "
+                f'{combined.strip()}'
+            )
+    else:
+        run_fn(cmd, check=True, env=env)
     return snapshot

@@ -42,7 +42,7 @@ nodes:
           output_format: &review
             type: object
             additionalProperties: false
-            required: [coverage_complete, findings, blockers, missing_tasks, decisions, prerequisites, summary, skills, external_review]
+            required: [coverage_complete, findings, blockers, missing_tasks, decisions, prerequisites, summary, skills, external_review, role_routes]
             properties:
               coverage_complete: {type: boolean}
               findings: {type: array, items: {type: string}}
@@ -68,6 +68,18 @@ nodes:
                   message_chunks: {type: [integer, 'null'], minimum: 0}
                   permission_category: {type: [string, 'null']}
                   coverage_note: {type: [string, 'null']}
+              role_routes:
+                type: [array, 'null']
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [role, provider, model, effort, reused]
+                  properties:
+                    role: {type: string, minLength: 1}
+                    provider: {type: [string, 'null']}
+                    model: {type: [string, 'null']}
+                    effort: {type: [string, 'null']}
+                    reused: {type: [boolean, 'null']}
         - id: plan_receipt
           depends_on: [plan_review]
           bash: |

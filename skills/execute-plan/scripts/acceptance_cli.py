@@ -227,6 +227,13 @@ def resolve_failed_run(run_id, *, failed_message, missing_marker_message=UNSUPPO
 
 def resolve(run_id):
     def _check_runtime(gitdir, inputs, source):
+        if inputs.get('switch') is not None:
+            import linked_run as lr
+            home, parent_kind, _ = lr.resolve_parent_runtime(gitdir, inputs, source)
+            require(parent_kind == 'switch', 'run was not dispatched from a pinned switch runtime')
+            driver = home / 'scripts' / 'execute_plan.py'
+            require((home / 'scripts' / 'acceptance_cli.py').is_file() and driver.is_file(), UNSUPPORTED)
+            return home, driver
         home = gitdir / 'execute-plan-runtime'
         driver = home / 'scripts' / 'execute_plan.py'
         require((home / 'scripts' / 'acceptance_cli.py').is_file() and driver.is_file(), UNSUPPORTED)

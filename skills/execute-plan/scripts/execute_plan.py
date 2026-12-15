@@ -85,21 +85,45 @@ def used(receipt):
     return [' '.join(x.split()) for x in names if x.strip()]
 
 
+def _active_route_context():
+    """Return active switched/inherited (route, peer_eligibility, lineage) from run artifacts, or (None, {}, {})."""
+    if not os.environ.get('ARTIFACTS_DIR'):
+        return None, {}, {}
+    if file_for('switch').exists():
+        sw = load('switch')
+        res = sw.get('resolved_route') if isinstance(sw.get('resolved_route'), dict) else None
+        peer_elig = sw.get('peer_eligibility') if isinstance(sw.get('peer_eligibility'), dict) else {}
+        lineage = {
+            'switch_id': sw.get('switch_id'),
+            'old_route': sw.get('old_route') if isinstance(sw.get('old_route'), dict) else {},
+            'authorization': sw.get('authorization') if isinstance(sw.get('authorization'), dict) else {},
+        }
+        return res, peer_elig, lineage
+    for key in ('continuation', 'jump'):
+        if file_for(key).exists():
+            doc = load(key)
+            inh = doc.get('inherited_route') if isinstance(doc, dict) and isinstance(doc.get('inherited_route'), dict) else None
+            if inh is not None:
+                peer_elig = doc.get('inherited_peer_eligibility') if isinstance(doc.get('inherited_peer_eligibility'), dict) else {}
+                lineage = doc.get('inherited_route_lineage') if isinstance(doc.get('inherited_route_lineage'), dict) else {}
+                return inh, peer_elig, lineage
+    return None, {}, {}
+
+
 def versions(kind, scope, report):
     lines = [f'Versions: execute-plan {version()}', 'Review skills: ' + ('; '.join(used(report)) or 'none reported')]
     if kind == 'code' and file_for('implemented').exists() and load('implemented')[0] == scope:
         lines.append('Implementation skills: ' + ('; '.join(load('implemented')[1]) or 'none reported'))
-    if os.environ.get('ARTIFACTS_DIR') and file_for('switch').exists():
-        sw = load('switch')
-        res = sw.get('resolved_route') or {}
-        old = sw.get('old_route') or {}
-        auth = sw.get('authorization') or {}
+    res, _, lineage = _active_route_context()
+    if isinstance(res, dict) and (res.get('provider') or res.get('model')):
+        old = lineage.get('old_route') if isinstance(lineage.get('old_route'), dict) else {}
+        auth = lineage.get('authorization') if isinstance(lineage.get('authorization'), dict) else {}
         route_str = f"{res.get('provider') or 'unknown'}/{res.get('model') or 'unknown'}"
         details = []
         if res.get('effort'):
             details.append(f"effort={res['effort']}")
-        if sw.get('switch_id'):
-            details.append(f"switch_id={sw['switch_id']}")
+        if lineage.get('switch_id'):
+            details.append(f"switch_id={lineage['switch_id']}")
         if auth.get('authorized_by'):
             details.append(f"authorized_by={pm.collapse(auth['authorized_by'])}")
         if old.get('provider') or old.get('model'):
@@ -154,10 +178,14 @@ def validate_role_routes(role_routes):
         require(not extra, f'unexpected role_routes fields: {", ".join(sorted(extra))}')
         role = entry.get('role')
         require(isinstance(role, str) and bool(role.strip()), 'role_routes entry requires non-empty role')
+        require(not any(ord(ch) < 32 or ord(ch) == 127 for ch in role),
+                'role_routes.role cannot contain control characters or newlines')
         for k in ('provider', 'model', 'effort'):
             val = entry.get(k)
             if val is not None:
                 require(isinstance(val, str) and bool(val.strip()), f'role_routes.{k} must be a non-empty string')
+                require(not any(ord(ch) < 32 or ord(ch) == 127 for ch in val),
+                        f'role_routes.{k} cannot contain control characters or newlines')
         if 'reused' in entry and entry['reused'] is not None:
             require(type(entry['reused']) is bool, 'role_routes.reused must be a boolean')
         normalized.append({
@@ -178,9 +206,11 @@ def format_role_routes(report):
     for e in entries:
         if not isinstance(e, dict) or not e.get('role'):
             continue
-        route = f"{e.get('provider') or 'unknown'}/{e.get('model') or 'unknown'}"
-        if e.get('effort'):
-            route += f"@{e['effort']}"
+        prov = pm.collapse(e['provider']) if isinstance(e.get('provider'), str) and e['provider'].strip() else 'unknown'
+        model = pm.collapse(e['model']) if isinstance(e.get('model'), str) and e['model'].strip() else 'unknown'
+        route = f'{prov}/{model}'
+        if isinstance(e.get('effort'), str) and e['effort'].strip():
+            route += f"@{pm.collapse(e['effort'])}"
         if e.get('reused') is True:
             route += ' [reused]'
         parts.append(f"{pm.collapse(e['role'])}={route}")
@@ -863,6 +893,7 @@ def select():
         retire_module_commit()
     file_for('stage-resume').unlink(missing_ok=True)
     file_for('fix-receipt').unlink(missing_ok=True)
+    file_for('switch-evidence').unlink(missing_ok=True)
     ic.cleanup_module_plan(sys.modules[__name__])
     store('scope', ctx)
     return ctx
@@ -888,6 +919,7 @@ def advance(scope):
         store('completed', completed)
         file_for('stage-resume').unlink(missing_ok=True)
         file_for('fix-receipt').unlink(missing_ok=True)
+        file_for('switch-evidence').unlink(missing_ok=True)
         ic.cleanup_module_plan(sys.modules[__name__])
     # A replay returns that module's original result even if later modules advanced.
     return 'done' if scope == scopes[-1] else 'again'
@@ -936,12 +968,17 @@ def final_scope():
             and file_for('scope').exists() and load('scope') == ctx):
         sw = load('switch')
         if (sw.get('first_unfinished_stage', '').endswith('.fix_code')
+                and sw.get('active_scope') == ctx['scope']
+                and sw.get('head') == head()
                 and file_for('fix-receipt').exists() and not _has_pending_code_commit()):
             _matching_fix_receipt()
             git('merge-base', '--is-ancestor', last_boundary, 'HEAD')
             return 'required'
         require(not dirty() and head() == sw['head'],
                 'final switch checkout does not match authorized HEAD')
+        require(head() == last_boundary
+                or (file_for('verified').exists() and load('verified') == ['final-plan', ctx['base'], head()]),
+                'final switch checkout does not match verified HEAD')
         sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
         git('merge-base', '--is-ancestor', last_boundary, 'HEAD')
         return 'required'
@@ -950,6 +987,7 @@ def final_scope():
         return 'skip'
     sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
     retire_module_commit()
+    file_for('switch-evidence').unlink(missing_ok=True)
     ic.cleanup_module_plan(sys.modules[__name__])
     store('scope', ctx)
     return 'required'
@@ -1127,12 +1165,15 @@ def code_route():
         if fix_cp is not None and not _has_pending_code_commit():
             _matching_fix_receipt()
             return 'fix'
-        if (file_for('switch').exists()
-                and load('switch').get('first_unfinished_stage', '').endswith('.fix_code')
-                and file_for('fix-receipt').exists()
-                and not _has_pending_code_commit()):
-            _matching_fix_receipt()
-            return 'fix'
+        if file_for('switch').exists():
+            sw = load('switch')
+            if (sw.get('first_unfinished_stage', '').endswith('.fix_code')
+                    and sw.get('active_scope') == ctx['scope']
+                    and sw.get('head') == head()
+                    and file_for('fix-receipt').exists()
+                    and not _has_pending_code_commit()):
+                _matching_fix_receipt()
+                return 'fix'
     if file_for('code-commit').exists():
         resume_code_commit()
         if committed_code_result() == 'clean':
@@ -1291,22 +1332,30 @@ def recovery_context(action=None, *, allow_code_fixes=False):
             review_patch(scope['base'], record['sha'], write=True)
             return None
         context.append(review_patch(scope['base'], record['sha']))
-    if file_for('switch').exists():
-        context.append({'execution_route': load('switch').get('resolved_route')})
+    active_route, _, _ = _active_route_context()
+    if active_route is not None:
+        context.append({'execution_route': active_route})
     return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
 
 
 @contextmanager
-def exclusive_file_lock(path, mode='rb', *, lock_at_eof=False):
+def exclusive_file_lock(path, mode='rb', *, lock_at_eof=False, blocking=True):
     """Cross-platform exclusive file lock released on context exit or process death."""
     with path.open(mode) as stream:
         if os.name == 'nt':
             import msvcrt
             stream.seek(0, os.SEEK_END if lock_at_eof else os.SEEK_SET)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            lock_mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+            try:
+                msvcrt.locking(stream.fileno(), lock_mode, 1)
+            except OSError as exc:
+                if not blocking:
+                    raise BlockingIOError('file lock busy') from exc
+                raise
         else:
             import fcntl
-            fcntl.flock(stream, fcntl.LOCK_EX)
+            flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stream, flags)
         yield
 
 
@@ -1497,17 +1546,29 @@ def validate_report(report):
     if ext is not None and ext['status'] == 'failed':
         detail = (ext.get('failure_reason') or '').strip() or ext.get('failure_class') or 'unknown reason'
         raise ValueError(f'external review failed without usable receipt: {detail}')
-    if ext is not None and os.environ.get('ARTIFACTS_DIR') and file_for('switch').exists():
-        sw = load('switch')
-        active_route = sw.get('resolved_route')
-        if ext['status'] == 'completed' and isinstance(active_route, dict):
+    active_route, peer_elig, _ = _active_route_context()
+    if active_route is not None or peer_elig:
+        if peer_elig.get('require_independent_peer'):
+            require(
+                ext is not None and ext['status'] == 'completed',
+                'independent cross-model coverage is mandatory; external_review must complete with an independent peer '
+                '(omitted, not_run, and local_fallback cannot satisfy strict peer policy)',
+            )
+        if ext is not None and ext['status'] == 'completed' and isinstance(active_route, dict):
             from provider_switch import routes_coincide
-            peer_desc = {'provider': ext.get('provider') or ext.get('route'), 'route': ext.get('route')}
+            has_peer_id = bool(
+                (isinstance(ext.get('provider'), str) and ext['provider'].strip())
+                or (isinstance(ext.get('route'), str) and ext['route'].strip())
+            )
+            require(
+                has_peer_id,
+                'completed external_review during a switched run must identify peer provider or route to verify independence',
+            )
+            peer_desc = {'provider': ext.get('provider'), 'route': ext.get('route')}
             require(not routes_coincide(active_route, peer_desc),
                     'external review cannot be marked completed when peer coincides with active execution route; '
                     'use a genuinely independent peer or record local_fallback/failed')
-        elif ext['status'] == 'local_fallback':
-            peer_elig = sw.get('peer_eligibility') if isinstance(sw.get('peer_eligibility'), dict) else {}
+        elif ext is not None and ext['status'] == 'local_fallback':
             require(not peer_elig.get('require_independent_peer'),
                     'independent cross-model coverage is mandatory; local_fallback cannot satisfy strict peer policy')
     require(not any(report.get(k) for k in ('missing_tasks', 'decisions', 'prerequisites')),
@@ -1818,10 +1879,12 @@ def finish(kind, reviewed, report, evidence=None):
         sd.clear_active_blocker(sys.modules[__name__], resolution='code_committed')
         file_for('stage-resume').unlink(missing_ok=True)
         file_for('fix-receipt').unlink(missing_ok=True)
+        file_for('switch-evidence').unlink(missing_ok=True)
         return committed_code_result()
     if kind == 'plan':
         sd.clear_active_blocker(sys.modules[__name__], resolution='plan_committed')
         file_for('plan-start').unlink(missing_ok=True)
+        file_for('switch-evidence').unlink(missing_ok=True)
     if '_recovery_token' in report:
         file_for('recovery').unlink()
         file_for('replacement').unlink()

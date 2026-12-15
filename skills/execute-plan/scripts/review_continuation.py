@@ -230,6 +230,9 @@ def inspect_run(d, run_id, add_rounds):
     root_run_id, original_limits, stored_parent = lr.validate_parent_chain(
         gitdir, parent_home, artifacts, parent_kind, parent_child_id, run_id
     )
+    inherited_route, inherited_peer_eligibility, inherited_route_lineage = lr.read_inherited_route_context(
+        parent_home, stored_parent
+    )
     target_kind, prior_limit, failure = _exhausted_code_failure(
         run, record, parent_home, len(resolved_keys), stored_parent
     )
@@ -366,6 +369,7 @@ def inspect_run(d, run_id, add_rounds):
         'verification': verification,
         'has_modules_state': has_modules_state,
         'modules_state': modules_state,
+        'inherited_route': inherited_route,
     }
     token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode('utf-8')).hexdigest()
 
@@ -416,6 +420,9 @@ def inspect_run(d, run_id, add_rounds):
         'modules_state': modules_state,
         'has_modules_state': has_modules_state,
         'failure': failure,
+        'inherited_route': inherited_route,
+        'inherited_peer_eligibility': inherited_peer_eligibility,
+        'inherited_route_lineage': inherited_route_lineage,
     }
     return context, state
 
@@ -475,6 +482,7 @@ def continue_review(d, args):
             'modules_state': state['modules_state'],
             'has_modules_state': state['has_modules_state'],
             'failure': state['failure'],
+            **lr.inherited_route_fields(state),
         },
         build_claim_fn=lambda cont_id, ctx, created_at: {
             'continuation_id': cont_id,
@@ -490,6 +498,7 @@ def continue_review(d, args):
             f"Rounds: +{ctx['additional_rounds']} (used {ctx['used_rounds']} -> budget {ctx['new_total_budget']})\n"
             f"Pinned runtime: {runtime}"
         ),
+        route_fn=lambda _ctx, state: state.get('inherited_route'),
         ensure_ascii=True,
     )
 
@@ -555,6 +564,7 @@ def seed_continuation(d, plan, rev, cont_id):
             'new_total_budget': record['new_total_budget'],
             'original_limits': record['original_limits'],
             'has_modules_state': record['has_modules_state'],
+            **lr.inherited_route_fields(record),
         })
     return str(plan)
 

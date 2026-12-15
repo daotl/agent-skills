@@ -33,7 +33,6 @@ import workflow_config as wc
 SWITCH_DIR_NAME = lr.SWITCH_DIR_NAME
 VALID_SCOPES = ('remaining',)
 TOKEN_PREFIX = 'sw1.'
-_COMMIT_INTENT_KEYS = ('partition-commit', 'plan-commit', 'acceptance-commit', 'code-commit', 'jump-commit')
 _UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
 
 _QUOTA_RE = re.compile(
@@ -464,7 +463,7 @@ def _model_vendor_and_family(provider, model):
         model_family = 'openai'
     elif 'claude' in bare_model:
         model_family = 'claude'
-    elif vendor == 'antigravity':
+    elif vendor in ('antigravity', 'google'):
         model_family = 'gemini'
     elif vendor == 'anthropic':
         model_family = 'claude'
@@ -473,28 +472,61 @@ def _model_vendor_and_family(provider, model):
     return vendor, model_family, bare_model
 
 
+def _route_fingerprints(route_dict):
+    """Collect (vendors, families, bare_models) across provider, model, and route fields."""
+    vendors, families, bare_models = set(), set(), set()
+    prov = route_dict.get('provider')
+    model = route_dict.get('model')
+    route = route_dict.get('route')
+
+    pairs = []
+    if prov or model:
+        pairs.append((prov, model))
+    if isinstance(prov, str) and '/' in prov:
+        p_head, p_tail = prov.split('/', 1)
+        pairs.append((p_head, p_tail))
+    if isinstance(route, str) and route.strip():
+        r_clean = route.strip()
+        if '/' in r_clean:
+            r_head, r_tail = r_clean.split('/', 1)
+            pairs.append((r_head, r_clean))
+            pairs.append((r_head, r_tail))
+            if prov:
+                pairs.append((prov, r_clean))
+        else:
+            pairs.append((r_clean, None))
+            pairs.append((prov, r_clean))
+
+    for cand_prov, cand_model in pairs:
+        v, f, b = _model_vendor_and_family(cand_prov, cand_model)
+        if v:
+            vendors.add(v)
+        if f:
+            families.add(f)
+        if b:
+            bare_models.add(b)
+    return vendors, families, bare_models
+
+
 def routes_coincide(primary_route, peer_route):
     """Return True if primary execution route and independent review peer are not independent."""
     if not isinstance(primary_route, dict) or not isinstance(peer_route, dict):
         return False
-    p_prov = primary_route.get('provider')
-    p_model = primary_route.get('model')
-    q_prov = peer_route.get('provider') or peer_route.get('route')
-    q_model = peer_route.get('model')
-    if not (p_prov or p_model) or not (q_prov or q_model):
+    p_vendors, p_families, p_bare = _route_fingerprints(primary_route)
+    q_vendors, q_families, q_bare = _route_fingerprints(peer_route)
+    if not (p_vendors or p_families or p_bare) or not (q_vendors or q_families or q_bare):
         return False
 
-    p_vendor, p_family, p_bare = _model_vendor_and_family(p_prov, p_model)
-    q_vendor, q_family, q_bare = _model_vendor_and_family(q_prov, q_model)
-
     # Exact model match (e.g. google/gemini-4-neon-high vs gemini-4-neon-high).
-    if p_bare and q_bare and p_bare == q_bare:
+    if p_bare & q_bare:
         return True
     # Exact adapter/vendor match (e.g. agy vs antigravity, claude vs anthropic, codex vs openai).
-    if p_vendor and q_vendor and p_vendor == q_vendor and p_vendor not in ('pi', 'custom'):
+    non_generic_p = {v for v in p_vendors if v not in ('pi', 'custom')}
+    non_generic_q = {v for v in q_vendors if v not in ('pi', 'custom')}
+    if non_generic_p & non_generic_q:
         return True
     # Same underlying model family (e.g. agy/gemini-4-neon-high vs antigravity or google/gemini-*).
-    if p_family and q_family and p_family == q_family:
+    if p_families & q_families:
         return True
     return False
 
@@ -605,16 +637,6 @@ def assess_peer_eligibility(new_route, *, partial_review=None, recovery=None, ce
     }
 
 
-def _check_archon_resume_override(env, run_fn):
-    """Detect whether the installed Archon CLI supports run-scoped provider/model overrides on `workflow resume`."""
-    try:
-        proc = run_fn(['archon', 'workflow', 'resume', '--help'], capture_output=True, text=True, env=env, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    help_text = (proc.stdout or '') + '\n' + (proc.stderr or '')
-    return '--provider' in help_text or '--model' in help_text or '--config' in help_text
-
-
 def inspect_archon_adapters(provider, *, model=None, effort=None, env=None, run_fn=None, which_fn=None):
     """Inspect installed Archon workflow adapters and distinguish standalone CLI reachability from adapter availability."""
     call_run = subprocess.run if run_fn is None else run_fn
@@ -626,6 +648,7 @@ def inspect_archon_adapters(provider, *, model=None, effort=None, env=None, run_
     cli_reachable = bool(cli_path)
 
     installed_providers = []
+    providers_line_seen = False
     workflow_adapter_available = False
     authenticated = None
     auth_detail = None
@@ -647,8 +670,7 @@ def inspect_archon_adapters(provider, *, model=None, effort=None, env=None, run_
                 capture_output=True, text=True, env=call_env, timeout=20,
             )
             combined = (val.stdout or '') + '\n' + (val.stderr or '')
-            missing_marker = f"Provider '{provider}' is not installed" in combined or 'No providers installed' in combined
-            workflow_adapter_available = (val.returncode == 0) and not missing_marker
+            workflow_adapter_available = (val.returncode == 0) and not wc.has_provider_validation_warning(combined)
     except (OSError, subprocess.SubprocessError):
         workflow_adapter_available = False
 
@@ -656,27 +678,29 @@ def inspect_archon_adapters(provider, *, model=None, effort=None, env=None, run_
     try:
         default_proc = call_run(['archon', 'ai', 'default'], capture_output=True, text=True, env=call_env, timeout=15)
         default_out = (default_proc.stdout or '') + '\n' + (default_proc.stderr or '')
-        m = re.search(r'Providers:\s*(.+)', default_out)
+        m = re.search(r'Providers:[ \t]*(.*)', default_out)
         if m:
-            installed_providers = [p.strip() for p in re.split(r'[,\s]+', m[1].strip()) if p.strip()]
+            providers_line_seen = True
+            installed_providers = [
+                p.strip() for p in re.split(r'[,\s]+', m[1].strip())
+                if p.strip() and p.strip().lower() != 'none'
+            ]
     except (OSError, subprocess.SubprocessError):
         pass
 
-    if provider in installed_providers:
-        workflow_adapter_available = True
+    if providers_line_seen:
+        workflow_adapter_available = workflow_adapter_available and (provider in installed_providers)
 
     try:
         doc_proc = call_run(['archon', 'doctor'], capture_output=True, text=True, env=call_env, timeout=20)
         doc_out = (doc_proc.stdout or '') + '\n' + (doc_proc.stderr or '')
-        if 'AI credentials: none connected' in doc_out and not workflow_adapter_available:
+        if 'AI credentials: none connected' in doc_out:
             authenticated = False
             auth_detail = 'no AI credentials connected in Archon'
     except (OSError, subprocess.SubprocessError):
         pass
 
     paths = ['linked_snapshot']
-    if _check_archon_resume_override(call_env, call_run):
-        paths.insert(0, 'resume_override')
 
     return {
         'provider': provider,
@@ -701,19 +725,114 @@ def inspect_archon_adapters(provider, *, model=None, effort=None, env=None, run_
 
 
 def _default_live_probe(requested, adapter, *, env=None, run_fn=None):
-    """Synthetic live probe placeholder when no custom probe runner is registered for the adapter."""
-    return {
-        'probed': False,
-        'ok': False,
-        'provider': None,
-        'model': None,
-        'effort': None,
-        'structured_output': None,
-        'error': (
-            f"live probe is not supported directly by execute-plan for adapter {requested['provider']!r}; "
-            'verify routing via Archon dispatch or register an adapter probe hook'
-        ),
-    }
+    """Run a minimal synthetic one-node Archon workflow probe with no repository access or secrets."""
+    call_run = subprocess.run if run_fn is None else run_fn
+    call_env = dict(os.environ, ARCHON_TELEMETRY_DISABLED='1') if env is None else env
+    provider = requested['provider']
+    model = requested['model']
+    effort = requested.get('effort')
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_dir = Path(tmp) / '.archon' / 'workflows'
+            wf_dir.mkdir(parents=True)
+            lines = [
+                'name: preflight-live-probe',
+                'description: minimal synthetic route probe',
+                f'provider: {provider}',
+                f'model: {model}',
+            ]
+            if effort is not None:
+                lines.append(f'effort: {effort}')
+            lines.extend([
+                'nodes:',
+                '  - id: probe',
+                '    prompt: |',
+                '      Minimal synthetic probe. Do not inspect files or run commands. Return {"probe_ok": true}.',
+                '    output_format:',
+                '      type: object',
+                '      additionalProperties: false',
+                '      required: [probe_ok]',
+                '      properties:',
+                '        probe_ok: {type: boolean}',
+            ])
+            (wf_dir / 'preflight-live-probe.yaml').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+            proc = call_run(
+                [
+                    'archon', 'workflow', 'run', 'preflight-live-probe',
+                    '--workflow-source', tmp,
+                    '--cwd', tmp,
+                    '--folder',
+                    '--no-worktree',
+                    '--json',
+                ],
+                capture_output=True, text=True, env=call_env, timeout=60,
+            )
+            stdout_text = proc.stdout if isinstance(getattr(proc, 'stdout', None), str) else ''
+            stderr_text = proc.stderr if isinstance(getattr(proc, 'stderr', None), str) else ''
+            if proc.returncode != 0:
+                detail = (stderr_text or stdout_text).strip() or f'exit {proc.returncode}'
+                return {
+                    'probed': True,
+                    'ok': False,
+                    'provider': None,
+                    'model': None,
+                    'effort': None,
+                    'structured_output': False,
+                    'error': f'synthetic live probe failed ({detail})',
+                }
+            parsed = None
+            try:
+                parsed = json.loads(stdout_text) if stdout_text.strip() else None
+            except ValueError:
+                parsed = None
+            probe_run_id = None
+            structured_ok = False
+            obs_p = obs_m = obs_e = None
+            if isinstance(parsed, dict):
+                probe_run_id = parsed.get('runId') or parsed.get('run_id') or parsed.get('id')
+                obs_p = parsed.get('provider') or parsed.get('assistant')
+                obs_m = parsed.get('model')
+                obs_e = parsed.get('effort') or parsed.get('reasoning_effort')
+                output_obj = parsed.get('output') if isinstance(parsed.get('output'), dict) else parsed.get('result')
+                if isinstance(output_obj, dict) and output_obj.get('probe_ok') is True:
+                    structured_ok = True
+                elif parsed.get('probe_ok') is True:
+                    structured_ok = True
+            if isinstance(probe_run_id, str) and _UUID_RE.fullmatch(probe_run_id):
+                try:
+                    log_proc = call_run(
+                        ['archon', 'workflow', 'logs', probe_run_id, '--format', 'jsonl'],
+                        capture_output=True, text=True, env=call_env, timeout=20,
+                    )
+                    log_text = log_proc.stdout if log_proc.returncode == 0 and isinstance(log_proc.stdout, str) else ''
+                    events = _extract_provider_events_from_logs(log_text)
+                    if events:
+                        obs_p = events[0].get('provider') or obs_p
+                        obs_m = events[0].get('model') or obs_m
+                        obs_e = events[0].get('effort') if events[0].get('effort') is not None else obs_e
+                        if events[0].get('ok') is True and parsed is not None:
+                            structured_ok = structured_ok or (parsed.get('status') == 'completed')
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            return {
+                'probed': True,
+                'ok': bool(obs_p and obs_m and structured_ok),
+                'provider': obs_p,
+                'model': obs_m,
+                'effort': obs_e,
+                'structured_output': structured_ok,
+                'error': None if (obs_p and obs_m and structured_ok) else 'synthetic live probe did not observe matching provider event and structured output',
+            }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            'probed': True,
+            'ok': False,
+            'provider': None,
+            'model': None,
+            'effort': None,
+            'structured_output': False,
+            'error': f'synthetic live probe error: {exc}',
+        }
 
 
 def preflight_route(
@@ -789,12 +908,7 @@ def preflight_route(
 
     # 2. Supported Archon execution path
     exec_paths = list(adapter.get('supported_execution_paths') or [])
-    chosen_path = None
-    if adapter_ok:
-        if 'resume_override' in exec_paths:
-            chosen_path = 'resume_override'
-        elif 'linked_snapshot' in exec_paths:
-            chosen_path = 'linked_snapshot'
+    chosen_path = 'linked_snapshot' if (adapter_ok and 'linked_snapshot' in exec_paths) else None
     if adapter_ok and chosen_path is not None:
         checks.append({
             'name': 'execution_path',
@@ -1078,7 +1192,6 @@ def evaluate_review_evidence(
     expected_patch_sha256,
     old_route,
     new_route,
-    peer_eligibility,
 ):
     """Classify partial reviewer role results into reusable (preserving provenance) vs must-rerun."""
     if not isinstance(partial, dict):
@@ -1243,21 +1356,31 @@ def _count_committed_plan_rounds(d, rev, head_sha):
     return sum(1 for line in raw.splitlines() if line == expected_subject)
 
 
-def _check_no_pending_commit_intent(artifacts, head):
-    for intent_key in _COMMIT_INTENT_KEYS:
-        intent = lr.read_artifact(artifacts, intent_key, required=False)
-        if intent is not None:
-            require(isinstance(intent, dict), f'invalid parent {intent_key} artifact')
-            if 'prepare' in intent or head == intent.get('parent'):
-                raise ValueError(
-                    f'parent run has a pending uncommitted {intent_key}; '
-                    'inspect git status and the commit outcome before switching provider'
-                )
+def _preserve_fix_stage_state(d, observed_git, stage_blocker_art, stage_resume_art, scope_ctx):
+    """Validate parent fix-receipt (stripping stale _recovery_token) and preserve matching fix_code stage-resume."""
+    preserved_stage_resume = None
+    if observed_git['dirty'] and isinstance(stage_blocker_art, dict) and stage_blocker_art.get('status') == 'blocked':
+        cp = sd.matching_stage_resume(d, scope_ctx, 'fix_code')
+        require(cp is not None,
+                'dirty fix stage has an active blocker; inspect with stage-status and run resume-stage before switching provider')
+        preserved_stage_resume = cp
+    elif isinstance(stage_resume_art, dict):
+        cp = sd.matching_stage_resume(d, scope_ctx, 'fix_code')
+        if cp is not None:
+            preserved_stage_resume = cp
+    validated_fix = d._matching_fix_receipt()
+    preserved_fix_receipt = {
+        **validated_fix,
+        'report': d.canonical_report(validated_fix['report']),
+    }
+    return preserved_fix_receipt, preserved_stage_resume
 
 
 def _active_module_budget(parent_home, parent_kind, stored_parent, original_limits, target_kind, active_scope):
     """Determine the active scope's total round budget and already-used rounds before this switch."""
     if target_kind == 'plan':
+        if parent_kind == 'switch' and stored_parent.get('resume_mode') == 'normal':
+            return stored_parent['current_budget'], stored_parent['used_rounds']
         return wc.read_pinned_limit(parent_home / 'assets', 'review_plan'), 0
     if target_kind == 'final':
         pinned_final = wc.read_pinned_limit(parent_home / 'assets', 'final_review')
@@ -1316,7 +1439,7 @@ def inspect_switch(
     require(plan_art == str(plan), 'parent plan artifact disagrees with run inputs')
 
     head = d.head()
-    _check_no_pending_commit_intent(artifacts, head)
+    lr.check_no_pending_commit_intent(artifacts, head, action_label='switching provider')
 
     root_run_id, original_limits, stored_parent = lr.validate_parent_chain(
         gitdir, parent_home, artifacts, parent_kind, parent_child_id, run_id
@@ -1390,16 +1513,35 @@ def inspect_switch(
         if partition is None:
             # Either still in plan review OR plan review finished (clean/accepted_by_human) and sizing is next.
             plan_done = False
+            plan_journal = str(plan.with_name(plan.stem + '-review.md'))
+            allowed_plan_paths = {str(plan), plan_journal}
             if isinstance(acceptance_commit_art, dict) and acceptance_commit_art.get('result') == d.ACCEPTED and head != acceptance_commit_art.get('parent'):
+                require(d.committed_plan_result() == d.ACCEPTED,
+                        'committed plan acceptance disagrees with HEAD; inspect checkout before switching provider')
                 plan_done = True
                 plan_accepted_by_human = True
                 reviewed_sha_for_sizing = head
             elif isinstance(plan_commit_art, dict) and plan_commit_art.get('result') == 'clean' and head != plan_commit_art.get('parent'):
+                require(d.committed_plan_result() == 'clean',
+                        'committed clean plan review disagrees with HEAD; inspect checkout before switching provider')
                 plan_done = True
                 reviewed_sha_for_sizing = head
             elif isinstance(stored_parent, dict) and stored_parent.get('resume_mode') == 'switch_sizing':
                 plan_done = True
-                reviewed_sha_for_sizing = stored_parent.get('reviewed_sha') or head
+                reviewed_sha_for_sizing = stored_parent.get('reviewed_sha_for_sizing')
+                require(
+                    isinstance(reviewed_sha_for_sizing, str)
+                    and bool(REV_RE.fullmatch(reviewed_sha_for_sizing))
+                    and reviewed_sha_for_sizing == head,
+                    'chained switch_sizing HEAD no longer matches stored reviewed_sha_for_sizing; inspect checkout',
+                )
+
+            committed_plan_paths = d.git_paths('diff', '--no-renames', '--name-only', '-z', rev, head)
+            extra_committed = sorted(committed_plan_paths - allowed_plan_paths)
+            require(
+                not extra_committed,
+                f'unexpected committed changes outside plan/journal before sizing: {", ".join(extra_committed)}',
+            )
 
             if plan_done:
                 require(not observed_git['dirty'],
@@ -1415,10 +1557,21 @@ def inspect_switch(
                 required_stages = ['size_modules', 'implement', 'code_review', 'fix_code']
             else:
                 # Still in review_plan
-                require(not observed_git['protected_paths'] or set(observed_git['staged_paths'] + observed_git['unstaged_paths'] + observed_git['untracked_paths']) <= {str(plan)},
-                        'unexpected uncommitted changes outside plan file during plan review; inspect checkout')
-                current_budget, _ = _active_module_budget(parent_home, parent_kind, stored_parent, original_limits, 'plan', 'plan')
-                used_rounds = _count_committed_plan_rounds(d, rev, head)
+                uncommitted = set(
+                    observed_git['staged_paths'] + observed_git['unstaged_paths'] + observed_git['untracked_paths']
+                )
+                require(
+                    uncommitted <= {str(plan)},
+                    'unexpected uncommitted changes outside plan file during plan review; inspect checkout',
+                )
+                require(
+                    not observed_git['dirty'],
+                    'uncommitted plan draft changes during plan review; inspect draft or use acceptance-context / accept-plan before switching provider',
+                )
+                current_budget, carried_used = _active_module_budget(
+                    parent_home, parent_kind, stored_parent, original_limits, 'plan', 'plan'
+                )
+                used_rounds = max(carried_used, _count_committed_plan_rounds(d, rev, head))
                 remaining_rounds = current_budget - used_rounds
                 require(remaining_rounds >= 1,
                         'plan review round budget is exhausted; use acceptance-context / accept-plan instead of switching provider')
@@ -1444,6 +1597,7 @@ def inspect_switch(
                 require(len(groups) > 1, 'all modules are already completed; nothing left to switch')
                 active_scope = 'final-plan'
                 base_sha = part_base
+                last_boundary = resolved[scopes[-1]]
                 remaining_modules = []
                 expected_scope = {
                     'scope': 'final-plan',
@@ -1452,16 +1606,37 @@ def inspect_switch(
                     'review_plan': str(plan),
                 }
                 if scope_ctx is not None:
-                    require(scope_ctx == expected_scope, 'parent scope artifact disagrees with final-plan scope')
+                    if scope_ctx != expected_scope:
+                        require(
+                            isinstance(scope_ctx, dict)
+                            and scope_ctx.get('scope') == scopes[-1]
+                            and head == last_boundary,
+                            'parent scope artifact disagrees with final-plan scope',
+                        )
+                        scope_ctx = expected_scope
                 else:
                     scope_ctx = expected_scope
+                code_log_blob = lr.trusted_code_log_blob(
+                    d, artifacts, plan, 'final-plan', last_boundary, head, stored_parent=stored_parent
+                )
+                lr.validate_preserved_commits_and_config(
+                    d, plan, rev, part_base, last_boundary, head, expected_code_log_blob=code_log_blob
+                )
+                require(
+                    head == last_boundary or verified == ['final-plan', base_sha, head],
+                    'unverified commits beyond last completed module at final-plan review; inspect checkout before switching provider',
+                )
+                require(
+                    not observed_git['protected_paths'],
+                    f'protected paths modified in worktree: {", ".join(observed_git["protected_paths"])}',
+                )
                 clean_art = lr.read_artifact(artifacts, 'clean', required=False)
                 require(clean_art != ['final-plan', base_sha, head],
                         'final-plan review already has a clean receipt at HEAD; resume to finish')
                 current_budget, carried_used = _active_module_budget(
                     parent_home, parent_kind, stored_parent, original_limits, 'final', 'final-plan'
                 )
-                committed_rounds = _count_committed_code_findings_rounds(d, 'final-plan', resolved[scopes[-1]], head)
+                committed_rounds = _count_committed_code_findings_rounds(d, 'final-plan', last_boundary, head)
                 used_rounds = max(carried_used, committed_rounds)
                 remaining_rounds = current_budget - used_rounds
                 require(remaining_rounds >= 1,
@@ -1475,16 +1650,9 @@ def inspect_switch(
                     and isinstance(fix_receipt_art.get('report'), dict)
                 )
                 if fix_ready:
-                    require(not observed_git['protected_paths'],
-                            f'protected paths modified in worktree: {", ".join(observed_git["protected_paths"])}')
-                    if observed_git['dirty']:
-                        # Preserve fix edits safely (if blocker active without resume, require stage recovery check first).
-                        if isinstance(stage_blocker_art, dict) and stage_blocker_art.get('status') == 'blocked':
-                            cp = sd.matching_stage_resume(d, scope_ctx, 'fix_code')
-                            require(cp is not None,
-                                    'dirty fix stage has an active blocker; inspect with stage-status and run resume-stage before switching provider')
-                            preserved_stage_resume = cp
-                    preserved_fix_receipt = fix_receipt_art
+                    preserved_fix_receipt, preserved_stage_resume = _preserve_fix_stage_state(
+                        d, observed_git, stage_blocker_art, stage_resume_art, scope_ctx
+                    )
                     resume_mode = 'switch_final'
                     first_unfinished_stage = 'final_review.fix_code'
                     required_stages = ['fix_code', 'code_review']
@@ -1546,16 +1714,9 @@ def inspect_switch(
                     if fix_ready:
                         require(not observed_git['protected_paths'],
                                 f'protected paths modified in worktree: {", ".join(observed_git["protected_paths"])}')
-                        if observed_git['dirty'] and isinstance(stage_blocker_art, dict) and stage_blocker_art.get('status') == 'blocked':
-                            cp = sd.matching_stage_resume(d, scope_ctx, 'fix_code')
-                            require(cp is not None,
-                                    'dirty fix stage has an active blocker; inspect with stage-status and run resume-stage before switching provider')
-                            preserved_stage_resume = cp
-                        elif isinstance(stage_resume_art, dict):
-                            cp = sd.matching_stage_resume(d, scope_ctx, 'fix_code')
-                            if cp is not None:
-                                preserved_stage_resume = cp
-                        preserved_fix_receipt = fix_receipt_art
+                        preserved_fix_receipt, preserved_stage_resume = _preserve_fix_stage_state(
+                            d, observed_git, stage_blocker_art, stage_resume_art, scope_ctx
+                        )
                         resume_mode = 'switch_module_review'
                         first_unfinished_stage = (
                             'continued_module_review.fix_code'
@@ -1593,6 +1754,11 @@ def inspect_switch(
                     resume_mode = 'switch_module_implement'
                     first_unfinished_stage = 'modules.implement'
                     required_stages = ['implement', 'code_review', 'fix_code']
+
+        # Recompute observed git state and worktree digest with the resolved stage base_sha
+        # so seed_switch() computes the exact same digest across every resume mode.
+        observed_git = sd.observe_git_state(d, base=base_sha)
+        wt_digest = sd.worktree_digest(d, observed_git)
     finally:
         for k, v in saved_env.items():
             if v is None:
@@ -1632,7 +1798,6 @@ def inspect_switch(
         expected_patch_sha256=patch_digest,
         old_route=old_route,
         new_route=requested_route,
-        peer_eligibility=peer_eligibility,
     )
 
     parent_status = run['status']
@@ -1756,7 +1921,6 @@ def inspect_switch(
             'skipped_modules': list(skipped),
             'remaining_modules': remaining_modules,
             'plan_accepted_by_human': plan_accepted_by_human,
-            'pinned_exceptions': [],
         },
         'evidence_reuse': evidence_reuse,
         'peer_eligibility': peer_eligibility,
@@ -1794,29 +1958,14 @@ def inspect_switch(
 
 
 @contextmanager
-def _try_launch_lock(lock_path):
+def _try_launch_lock(d, lock_path):
     """Non-blocking exclusive flock guarding one in-flight switch launch across processes."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    stream = lock_path.open('a+b')
     try:
-        if os.name == 'nt':
-            import msvcrt
-            try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError:
-                raise BlockingIOError('switch launch already in progress') from None
-        else:
-            import fcntl
-            try:
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise BlockingIOError('switch launch already in progress') from None
-        yield
-    finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
+        with d.exclusive_file_lock(lock_path, 'a+b', blocking=False):
+            yield
+    except BlockingIOError:
+        raise BlockingIOError('switch launch already in progress') from None
 
 
 def _switch_limits(ctx):
@@ -1833,8 +1982,9 @@ def _switch_limits(ctx):
     return limits, extra
 
 
-def _locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdout_text=''):
-    """Locate the child Archon run ID for switch_id from claimed-run.json, launch.json, stdout, or Archon runs."""
+def _locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdout_text='',
+                      runs_dir=None, before_runs=None):
+    """Locate the child Archon run ID for switch_id from claimed-run.json, launch.json, stdout, artifacts, or Archon runs."""
     for fname in ('claimed-run.json', 'launch.json'):
         p = switch_dir / fname
         if p.is_file() and not p.is_symlink():
@@ -1854,12 +2004,31 @@ def _locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdo
                     return cid
         except ValueError:
             pass
+        m = re.search(r'(?:run[_\s-]*id|runId)\s*[:=]\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})',
+                      stdout_text, re.I)
+        if m:
+            return m[1]
+    if runs_dir is not None and Path(runs_dir).is_dir():
+        prior = before_runs if before_runs is not None else set()
+        for entry in Path(runs_dir).iterdir():
+            if entry.name in prior or not entry.is_dir() or not _UUID_RE.fullmatch(entry.name):
+                continue
+            sw_file = entry / 'execute-plan-switch.json'
+            if sw_file.is_file() and not sw_file.is_symlink():
+                try:
+                    sw_doc = json.loads(sw_file.read_text(encoding='utf-8'))
+                    if isinstance(sw_doc, dict) and sw_doc.get('switch_id') == switch_id:
+                        return entry.name
+                except (OSError, ValueError):
+                    pass
     call_archon = archon if archon_fn is None else archon_fn
     try:
-        runs_doc = call_archon('workflow', 'runs', '--project', project_id, '--limit', '50')
+        runs_doc = call_archon('workflow', 'runs', '--limit', '50')
         runs_list = runs_doc.get('runs') if isinstance(runs_doc, dict) else (runs_doc if isinstance(runs_doc, list) else [])
         for item in runs_list:
             if not isinstance(item, dict):
+                continue
+            if project_id and item.get('codebase_id') not in (None, project_id):
                 continue
             meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
             inps = meta.get('inputs') if isinstance(meta.get('inputs'), dict) else {}
@@ -1902,6 +2071,23 @@ def _extract_provider_events_from_logs(log_text):
     return events
 
 
+def _event_route_mismatches(event, expected_route):
+    exp_p = expected_route.get('provider')
+    exp_m = expected_route.get('model')
+    exp_e = expected_route.get('effort')
+    obs_p = event.get('provider')
+    obs_m = event.get('model')
+    obs_e = event.get('effort')
+    mismatches = []
+    if obs_p and exp_p and obs_p != exp_p:
+        mismatches.append(f'provider observed={obs_p!r} expected={exp_p!r}')
+    if obs_m and exp_m and obs_m != exp_m:
+        mismatches.append(f'model observed={obs_m!r} expected={exp_m!r}')
+    if obs_e and exp_e and obs_e != exp_e:
+        mismatches.append(f'effort observed={obs_e!r} expected={exp_e!r}')
+    return mismatches
+
+
 def verify_switch_routing(
     child_run_id,
     expected_route,
@@ -1912,7 +2098,7 @@ def verify_switch_routing(
     run_fn=None,
     env=None,
 ):
-    """Verify the child run actually executed on the requested route; cancel and fail on misrouting."""
+    """Verify every observed provider event matches the requested route; cancel and fail on misrouting."""
     call_archon = archon if archon_fn is None else archon_fn
     call_run = subprocess.run if run_fn is None else run_fn
     call_env = dict(os.environ, ARCHON_TELEMETRY_DISABLED='1') if env is None else env
@@ -1933,11 +2119,30 @@ def verify_switch_routing(
         except (OSError, subprocess.SubprocessError):
             log_text = ''
 
-    events = _extract_provider_events_from_logs(log_text)
-    observed_event = events[0] if events else None
+    exp_p = expected_route.get('provider')
+    exp_m = expected_route.get('model')
+    exp_e = expected_route.get('effort')
 
-    if observed_event is None:
-        # Fall back to run metadata ai_configuration if logs have no provider row yet.
+    def _cancel_and_raise(obs_event, mismatches):
+        if child_run.get('status') in ('running', 'pending', 'queued', 'paused'):
+            try:
+                call_run(['archon', 'workflow', 'cancel', child_run_id], capture_output=True, text=True, env=call_env, timeout=15)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        obs_p = obs_event.get('provider')
+        obs_m = obs_event.get('model')
+        obs_e = obs_event.get('effort')
+        node_note = f" at node {obs_event['node_id']}" if obs_event.get('node_id') else ''
+        old_desc = f"{old_route.get('provider')}/{old_route.get('model')}"
+        raise ValueError(
+            f"routing error: child run {child_run_id}{node_note} routed to {obs_p}/{obs_m} (effort={obs_e}) "
+            f"instead of requested {exp_p}/{exp_m} (effort={exp_e}) [{'; '.join(mismatches)}]; "
+            f'stopped child run rather than consuming quota on {old_desc}'
+        )
+
+    events = _extract_provider_events_from_logs(log_text)
+    if not events:
+        # Static metadata can prove immediate misrouting, never positive provider-event execution.
         meta = child_run.get('metadata') if isinstance(child_run.get('metadata'), dict) else {}
         ai_cfg = meta.get('ai_configuration') if isinstance(meta.get('ai_configuration'), dict) else {}
         obs_provider = ai_cfg.get('assistant') or ai_cfg.get('provider')
@@ -1948,21 +2153,30 @@ def verify_switch_routing(
             obs_model = obs_model or assistants[obs_provider].get('model')
             obs_effort = obs_effort or assistants[obs_provider].get('effort')
         if obs_provider or obs_model:
-            observed_event = {
+            meta_event = {
                 'node_id': None,
                 'provider': obs_provider,
                 'model': obs_model,
                 'effort': obs_effort,
                 'type': 'run_metadata',
                 'timestamp': child_run.get('started_at') or child_run.get('created_at'),
-                'ok': True,
             }
-
-    exp_p = expected_route.get('provider')
-    exp_m = expected_route.get('model')
-    exp_e = expected_route.get('effort')
-
-    if observed_event is None:
+            mismatches = _event_route_mismatches(meta_event, expected_route)
+            if mismatches:
+                _cancel_and_raise(meta_event, mismatches)
+            return {
+                'verified': False,
+                'status': 'metadata_only_pending_provider_event',
+                'child_run_id': child_run_id,
+                'child_status': child_run.get('status'),
+                'first_provider_event': None,
+                'metadata_route': {
+                    'provider': obs_provider,
+                    'model': obs_model,
+                    'effort': obs_effort,
+                },
+                'observed_route': None,
+            }
         return {
             'verified': False,
             'status': 'unverified_no_provider_event',
@@ -1972,43 +2186,38 @@ def verify_switch_routing(
             'observed_route': None,
         }
 
-    obs_p = observed_event.get('provider')
-    obs_m = observed_event.get('model')
-    obs_e = observed_event.get('effort')
+    # Check ALL provider events so a misrouting on any subsequent node is caught and cancelled.
+    for ev in events:
+        mismatches = _event_route_mismatches(ev, expected_route)
+        if mismatches:
+            _cancel_and_raise(ev, mismatches)
 
-    mismatches = []
-    if obs_p and exp_p and obs_p != exp_p:
-        mismatches.append(f'provider observed={obs_p!r} expected={exp_p!r}')
-    if obs_m and exp_m and obs_m != exp_m:
-        mismatches.append(f'model observed={obs_m!r} expected={exp_m!r}')
-    if obs_e and exp_e and obs_e != exp_e:
-        mismatches.append(f'effort observed={obs_e!r} expected={exp_e!r}')
+    first_event = events[0]
+    obs_p = first_event.get('provider')
+    obs_m = first_event.get('model')
+    obs_e = first_event.get('effort')
 
-    if mismatches:
-        if child_run.get('status') in ('running', 'pending', 'queued', 'paused'):
-            try:
-                call_run(['archon', 'workflow', 'cancel', child_run_id], capture_output=True, text=True, env=call_env, timeout=15)
-            except (OSError, subprocess.SubprocessError):
-                pass
-        old_desc = f"{old_route.get('provider')}/{old_route.get('model')}"
-        raise ValueError(
-            f"routing error: child run {child_run_id} routed to {obs_p}/{obs_m} (effort={obs_e}) "
-            f"instead of requested {exp_p}/{exp_m} (effort={exp_e}) [{'; '.join(mismatches)}]; "
-            f'stopped child run rather than consuming quota on {old_desc}'
-        )
+    all_ok = all(ev.get('ok', True) is True for ev in events)
+    all_match_effort = exp_e is None or all(ev.get('effort') == exp_e for ev in events)
+    all_match_route = all(ev.get('provider') == exp_p and ev.get('model') == exp_m for ev in events)
+    verified = all_ok and all_match_route and all_match_effort
 
-    verified = (
-        obs_p == exp_p
-        and obs_m == exp_m
-        and (exp_e is None or obs_e in (None, exp_e))
-        and observed_event.get('ok', True) is True
-    )
+    if verified:
+        status = 'verified'
+    elif not all_match_effort:
+        status = 'effort_unverified'
+    elif not all_ok:
+        status = 'provider_event_failed'
+    else:
+        status = 'pending'
+
     return {
         'verified': verified,
-        'status': 'verified' if verified else 'pending',
+        'status': status,
         'child_run_id': child_run_id,
         'child_status': child_run.get('status'),
-        'first_provider_event': observed_event,
+        'first_provider_event': first_event,
+        'events_checked': len(events),
         'observed_route': {
             'provider': obs_p,
             'model': obs_m,
@@ -2023,6 +2232,114 @@ def _write_json_atomic(path, payload):
     tmp.replace(path)
 
 
+def _verify_abandoned_pause_recovery(switch_dir, stored_rec, ctx, state):
+    """Allow pending-claim recovery across our own paused->cancelled abandon when all live bindings still match."""
+    marker = lr.read_json_file(switch_dir / 'abandoned-parent.json', required=False, label='abandoned parent marker')
+    if not isinstance(marker, dict) or marker.get('parent_run_id') != ctx['run_id']:
+        return False
+    if stored_rec.get('parent_status') != 'paused' or ctx.get('parent_status') != 'cancelled':
+        return False
+    stored_att = stored_rec.get('attempt_binding') if isinstance(stored_rec.get('attempt_binding'), dict) else {}
+    live_att = state.get('attempt_binding') if isinstance(state.get('attempt_binding'), dict) else {}
+    return (
+        ctx['run_id'] == stored_rec.get('parent_run_id')
+        and ctx['root_run_id'] == stored_rec.get('root_run_id')
+        and ctx['plan'] == stored_rec.get('plan')
+        and ctx['rev'] == stored_rec.get('rev')
+        and ctx['branch'] == stored_rec.get('branch')
+        and ctx['head'] == stored_rec.get('head')
+        and ctx['base'] == stored_rec.get('base')
+        and ctx['patch_sha256'] == stored_rec.get('patch_sha256')
+        and ctx['worktree_state']['worktree_digest'] == stored_rec.get('worktree_digest')
+        and ctx['resume_plan']['resume_mode'] == stored_rec.get('resume_mode')
+        and ctx['resume_plan']['first_unfinished_stage'] == stored_rec.get('first_unfinished_stage')
+        and ctx['resume_plan']['active_scope'] == stored_rec.get('active_scope')
+        and ctx['resume_plan']['remaining_rounds'] == stored_rec.get('remaining_rounds')
+        and ctx['resume_plan']['original_limits'] == stored_rec.get('original_limits')
+        and ctx['route']['requested'] == stored_rec.get('requested_route')
+        and ctx['route']['resolved'] == stored_rec.get('resolved_route')
+        and ctx['evidence_reuse'] == stored_rec.get('evidence_reuse')
+        and ctx['peer_eligibility'] == stored_rec.get('peer_eligibility')
+        and live_att.get('recovery_generation') == stored_att.get('recovery_generation')
+        and live_att.get('blocker_attempt') == stored_att.get('blocker_attempt')
+    )
+
+
+def _inspect_and_verify_switch_token(
+    d,
+    args,
+    *,
+    ignore_switch_id=None,
+    switch_dir=None,
+    stored_rec=None,
+    archon_fn=None,
+    adapter_inspector=None,
+    probe_fn=None,
+    which_fn=None,
+    run_fn=None,
+):
+    ctx, state = inspect_switch(
+        d, args.run, args.provider, args.model, args.effort, args.scope,
+        probe=args.probe,
+        ignore_switch_id=ignore_switch_id,
+        archon_fn=archon_fn,
+        adapter_inspector=adapter_inspector,
+        probe_fn=probe_fn,
+        which_fn=which_fn,
+        run_fn=run_fn,
+    )
+    if not ctx['eligible']:
+        reasons = '; '.join(ctx['actionable_instructions']) or 'preflight failed'
+        raise ValueError(f'provider switch preflight failed: {reasons}')
+    if ctx['token'] != args.context:
+        if not (
+            switch_dir is not None
+            and isinstance(stored_rec, dict)
+            and _verify_abandoned_pause_recovery(switch_dir, stored_rec, ctx, state)
+        ):
+            raise ValueError('switch context changed since inspection; re-run switch-context and confirm again')
+    return ctx, state
+
+
+def _rollback_switch_claim(d, gitdir, claim_path, switch_dir, *, expected_head=None,
+                           expected_wt_digest=None, base_sha=None, artifacts_dir=None):
+    """Remove claim_path and switch_dir when no child run mutated the checkout."""
+    if expected_head is not None and expected_wt_digest is not None:
+        saved_art = os.environ.get('ARTIFACTS_DIR')
+        try:
+            if artifacts_dir is not None:
+                os.environ['ARTIFACTS_DIR'] = str(artifacts_dir)
+            if d.head() != expected_head:
+                return False
+            obs = sd.observe_git_state(d, base=base_sha)
+            if sd.worktree_digest(d, obs) != expected_wt_digest:
+                return False
+        except (KeyError, ValueError, OSError, subprocess.SubprocessError):
+            return False
+        finally:
+            if artifacts_dir is not None:
+                if saved_art is None:
+                    os.environ.pop('ARTIFACTS_DIR', None)
+                else:
+                    os.environ['ARTIFACTS_DIR'] = saved_art
+    with lr.child_run_lock(d, gitdir):
+        claim_path.unlink(missing_ok=True)
+        shutil.rmtree(switch_dir, ignore_errors=True)
+    return True
+
+
+def _trim_proc_output(stdout_text, stderr_text, limit=800):
+    parts = []
+    if stderr_text and stderr_text.strip():
+        parts.append('stderr: ' + stderr_text.strip())
+    if stdout_text and stdout_text.strip():
+        parts.append('stdout: ' + stdout_text.strip())
+    joined = ' | '.join(parts)
+    if len(joined) > limit:
+        return joined[:limit - 3] + '...'
+    return joined
+
+
 def execute_switch(
     d,
     args,
@@ -2033,14 +2350,12 @@ def execute_switch(
     probe_fn=None,
     which_fn=None,
     logs_fn=None,
-    after_claim_hook=None,
 ):
     """Validate, atomically claim, recover pending claims on retry, launch child run, and verify routing."""
     call_run = subprocess.run if run_fn is None else run_fn
     call_archon = archon if archon_fn is None else archon_fn
     env = {**os.environ, 'ARCHON_TELEMETRY_DISABLED': '1'}
 
-    # First check if a pending/existing switch claim already exists for this exact token (crash recovery!).
     # Resolve worktree gitdir safely before acquiring shared lock.
     require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
     validate_git(d)
@@ -2052,7 +2367,6 @@ def execute_switch(
     ctx = None
     state = None
     recovering_pending = False
-    existing_child_id = None
     launch_lock_cm = None
 
     with lr.child_run_lock(d, gitdir, SWITCH_DIR_NAME) as root:
@@ -2069,7 +2383,7 @@ def execute_switch(
             switch_id = existing_id
             switch_dir = lr.no_symlink_components(gitdir, Path(SWITCH_DIR_NAME) / switch_id)
             claim_path = existing_claim_path
-            launch_lock_cm = _try_launch_lock(switch_dir / 'launch.lock')
+            launch_lock_cm = _try_launch_lock(d, switch_dir / 'launch.lock')
             try:
                 launch_lock_cm.__enter__()
             except BlockingIOError:
@@ -2083,73 +2397,78 @@ def execute_switch(
                     switch_dir, switch_id, stored_rec['project_id'], archon_fn=call_archon
                 )
                 if existing_child_id is not None:
-                    # Already launched by an earlier process; locate and prove without launching a second child!
-                    proof = verify_switch_routing(
-                        existing_child_id,
-                        stored_rec['resolved_route'],
-                        stored_rec['old_route'],
-                        archon_fn=call_archon,
-                        logs_fn=logs_fn,
-                        run_fn=call_run,
-                        env=env,
-                    )
-                    _write_json_atomic(switch_dir / 'launch.json', {
-                        'switch_id': switch_id,
-                        'parent_run_id': args.run,
-                        'child_run_id': existing_child_id,
-                        'recovered': True,
-                    })
-                    _write_json_atomic(switch_dir / 'proof.json', proof)
-                    return {
-                        'switch_id': switch_id,
-                        'parent_run_id': args.run,
-                        'child_run_id': existing_child_id,
-                        'recovered_existing_child': True,
-                        'route': {
-                            'old': stored_rec['old_route'],
-                            'requested': stored_rec['requested_route'],
-                            'resolved': stored_rec['resolved_route'],
-                            'observed': proof.get('observed_route'),
-                        },
-                        'proof': proof,
-                        'watcher_reattach': f'watch-run --run {existing_child_id}',
-                    }
-                # No child run exists yet -> recover this exact pending transition!
-                ctx, state = inspect_switch(
-                    d, args.run, args.provider, args.model, args.effort, args.scope,
-                    probe=args.probe,
+                    try:
+                        # Already launched by an earlier process; locate and prove without launching a second child.
+                        proof = verify_switch_routing(
+                            existing_child_id,
+                            stored_rec['resolved_route'],
+                            stored_rec['old_route'],
+                            archon_fn=call_archon,
+                            logs_fn=logs_fn,
+                            run_fn=call_run,
+                            env=env,
+                        )
+                        detached_retry = bool(getattr(args, 'detach', False))
+                        pending_retry_ok = (
+                            detached_retry
+                            and proof.get('status') in ('metadata_only_pending_provider_event', 'unverified_no_provider_event')
+                            and proof.get('child_status') in ('running', 'pending', 'queued')
+                        )
+                        if not proof.get('verified') and not pending_retry_ok:
+                            raise ValueError(
+                                f"routing verification failed for existing child run {existing_child_id} "
+                                f"(status={proof.get('status')})"
+                            )
+                        _write_json_atomic(switch_dir / 'launch.json', {
+                            'switch_id': switch_id,
+                            'parent_run_id': args.run,
+                            'child_run_id': existing_child_id,
+                            'recovered': True,
+                        })
+                        _write_json_atomic(switch_dir / 'proof.json', proof)
+                        return {
+                            'switch_id': switch_id,
+                            'parent_run_id': args.run,
+                            'child_run_id': existing_child_id,
+                            'status': 'verified' if proof.get('verified') else 'pending_routing_verification',
+                            'recovered_existing_child': True,
+                            'route': {
+                                'old': stored_rec['old_route'],
+                                'requested': stored_rec['requested_route'],
+                                'resolved': stored_rec['resolved_route'],
+                                'observed': proof.get('observed_route'),
+                            },
+                            'proof': proof,
+                            'watcher_reattach': f'watch-run --run {existing_child_id}',
+                        }
+                    finally:
+                        launch_lock_cm.__exit__(None, None, None)
+                # No child run exists yet -> recover this exact pending transition.
+                ctx, state = _inspect_and_verify_switch_token(
+                    d, args,
                     ignore_switch_id=switch_id,
+                    switch_dir=switch_dir,
+                    stored_rec=stored_rec,
                     archon_fn=call_archon,
                     adapter_inspector=adapter_inspector,
                     probe_fn=probe_fn,
                     which_fn=which_fn,
                     run_fn=call_run,
                 )
-                if not ctx['eligible']:
-                    reasons = '; '.join(ctx['actionable_instructions']) or 'preflight failed'
-                    raise ValueError(f'provider switch preflight failed: {reasons}')
-                require(ctx['token'] == args.context,
-                        'switch context changed since inspection; re-run switch-context and confirm again')
                 recovering_pending = True
             except BaseException:
                 launch_lock_cm.__exit__(None, None, None)
                 raise
         else:
             # Fresh claim path
-            ctx, state = inspect_switch(
-                d, args.run, args.provider, args.model, args.effort, args.scope,
-                probe=args.probe,
+            ctx, state = _inspect_and_verify_switch_token(
+                d, args,
                 archon_fn=call_archon,
                 adapter_inspector=adapter_inspector,
                 probe_fn=probe_fn,
                 which_fn=which_fn,
                 run_fn=call_run,
             )
-            if not ctx['eligible']:
-                reasons = '; '.join(ctx['actionable_instructions']) or 'preflight failed'
-                raise ValueError(f'provider switch preflight failed: {reasons}')
-            require(ctx['token'] == args.context,
-                    'switch context changed since inspection; re-run switch-context and confirm again')
 
             id_seed = f"{ctx['token']}:{args.reason}:{args.authorized_by}:{args.executed_by}"
             switch_id = hashlib.sha256(id_seed.encode('utf-8')).hexdigest()[:24]
@@ -2174,6 +2493,8 @@ def execute_switch(
                     'switch_id': switch_id,
                     'parent_run_id': ctx['run_id'],
                     'root_run_id': ctx['root_run_id'],
+                    'parent_status': ctx['parent_status'],
+                    'attempt_binding': state['attempt_binding'],
                     'project_id': state['project_id'],
                     'token': ctx['token'],
                     'created_at': created_at,
@@ -2254,15 +2575,15 @@ def execute_switch(
                     shutil.rmtree(switch_dir, ignore_errors=True)
                     raise
 
-            launch_lock_cm = _try_launch_lock(switch_dir / 'launch.lock')
+            launch_lock_cm = _try_launch_lock(d, switch_dir / 'launch.lock')
             launch_lock_cm.__enter__()
 
     # Launch phase outside child_run_lock, with per-switch launch.lock held.
     runtime = switch_dir / 'runtime'
+    runs_dir = state['runs_dir']
+    before_runs = {p.name for p in runs_dir.iterdir()} if runs_dir.is_dir() else set()
+    detached = bool(getattr(args, 'detach', False))
     try:
-        if after_claim_hook is not None:
-            after_claim_hook(switch_id, switch_dir)
-
         summary = (
             f"Switch: {switch_id}\n"
             f"Parent run: {ctx['run_id']} ({ctx['parent_status']})\n"
@@ -2278,10 +2599,19 @@ def execute_switch(
         print(summary, flush=True)
 
         if ctx['parent_status'] == 'paused':
-            call_run(
-                ['archon', 'workflow', 'abandon', ctx['run_id']],
-                check=True, env=env, timeout=lr.ABANDON_TIMEOUT_SECONDS,
-            )
+            _write_json_atomic(switch_dir / 'abandoned-parent.json', {
+                'parent_run_id': ctx['run_id'],
+                'prior_status': 'paused',
+                'abandoned_at': datetime.now(timezone.utc).isoformat(),
+            })
+            try:
+                call_run(
+                    ['archon', 'workflow', 'abandon', ctx['run_id']],
+                    check=True, env=env, timeout=lr.ABANDON_TIMEOUT_SECONDS,
+                )
+            except (OSError, subprocess.SubprocessError):
+                _rollback_switch_claim(d, gitdir, claim_path, switch_dir)
+                raise
 
         run_cmd = [
             'archon', 'workflow', 'run', 'execute-plan',
@@ -2294,24 +2624,37 @@ def execute_switch(
             '--input', f'home={runtime}',
             '--input', f'switch={switch_id}',
         ]
-        if getattr(args, 'detach', False):
-            run_cmd.append('--detach')
+        if detached:
+            run_cmd.extend(['--detach', '--json'])
 
-        proc = call_run(run_cmd, check=True, env=env, capture_output=True, text=True)
+        try:
+            proc = call_run(run_cmd, check=False, env=env, capture_output=True, text=True)
+        except OSError:
+            _rollback_switch_claim(d, gitdir, claim_path, switch_dir)
+            raise
+
         stdout_text = proc.stdout if isinstance(getattr(proc, 'stdout', None), str) else ''
+        stderr_text = proc.stderr if isinstance(getattr(proc, 'stderr', None), str) else ''
+        returncode = getattr(proc, 'returncode', 0)
+
         child_run_id = _locate_child_run(
-            switch_dir, switch_id, state['project_id'], archon_fn=call_archon, stdout_text=stdout_text
+            switch_dir, switch_id, state['project_id'],
+            archon_fn=call_archon, stdout_text=stdout_text,
+            runs_dir=runs_dir, before_runs=before_runs,
         )
 
-        proof = None
-        if child_run_id is not None:
-            _write_json_atomic(switch_dir / 'launch.json', {
-                'switch_id': switch_id,
-                'parent_run_id': ctx['run_id'],
-                'child_run_id': child_run_id,
-                'recovered': recovering_pending,
-                'launched_at': datetime.now(timezone.utc).isoformat(),
-            })
+        if child_run_id is None:
+            claimed = (switch_dir / 'claimed-run.json').exists()
+            after_runs = {p.name for p in runs_dir.iterdir()} if runs_dir.is_dir() else set()
+            if not claimed and after_runs <= before_runs:
+                _rollback_switch_claim(d, gitdir, claim_path, switch_dir)
+            detail = _trim_proc_output(stdout_text, stderr_text)
+            raise ValueError(
+                f'provider switch launch failed to start or locate a child Archon run (exit {returncode})'
+                + (f': {detail}' if detail else '')
+            )
+
+        try:
             proof = verify_switch_routing(
                 child_run_id,
                 ctx['route']['resolved'],
@@ -2321,14 +2664,65 @@ def execute_switch(
                 run_fn=call_run,
                 env=env,
             )
-            _write_json_atomic(switch_dir / 'proof.json', proof)
-            print(f'Child run: {child_run_id}', flush=True)
-            print(f'Watcher re-attach: watch-run --run {child_run_id}', flush=True)
+        except ValueError:
+            _rollback_switch_claim(
+                d, gitdir, claim_path, switch_dir,
+                expected_head=ctx['head'],
+                expected_wt_digest=ctx['worktree_state']['worktree_digest'],
+                base_sha=ctx['base'],
+                artifacts_dir=state['parent_artifacts'],
+            )
+            raise
+
+        pending_detach_ok = (
+            detached
+            and proof.get('status') in ('metadata_only_pending_provider_event', 'unverified_no_provider_event')
+            and proof.get('child_status') in ('running', 'pending', 'queued')
+        )
+        if not proof.get('verified') and not pending_detach_ok:
+            if proof.get('child_status') in ('running', 'pending', 'queued', 'paused'):
+                try:
+                    call_run(['archon', 'workflow', 'cancel', child_run_id], capture_output=True, text=True, env=env, timeout=15)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            _rollback_switch_claim(
+                d, gitdir, claim_path, switch_dir,
+                expected_head=ctx['head'],
+                expected_wt_digest=ctx['worktree_state']['worktree_digest'],
+                base_sha=ctx['base'],
+                artifacts_dir=state['parent_artifacts'],
+            )
+            detail = _trim_proc_output(stdout_text, stderr_text)
+            raise ValueError(
+                f"routing verification failed for child run {child_run_id} (status={proof.get('status')}); "
+                'cannot report verified provider switch without matching provider execution event'
+                + (f' [{detail}]' if detail else '')
+            )
+
+        _write_json_atomic(switch_dir / 'launch.json', {
+            'switch_id': switch_id,
+            'parent_run_id': ctx['run_id'],
+            'child_run_id': child_run_id,
+            'recovered': recovering_pending,
+            'launched_at': datetime.now(timezone.utc).isoformat(),
+        })
+        _write_json_atomic(switch_dir / 'proof.json', proof)
+        print(f'Child run: {child_run_id}', flush=True)
+        print(f'Watcher re-attach: watch-run --run {child_run_id}', flush=True)
+
+        if returncode != 0:
+            detail = _trim_proc_output(stdout_text, stderr_text)
+            raise ValueError(
+                f'switched child run {child_run_id} exited with code {returncode} '
+                f'(routing proof: {proof.get("status")})'
+                + (f'; {detail}' if detail else '')
+            )
 
         return {
             'switch_id': switch_id,
             'parent_run_id': ctx['run_id'],
             'child_run_id': child_run_id,
+            'status': 'verified' if proof.get('verified') else 'pending_routing_verification',
             'recovered_pending_claim': recovering_pending,
             'route': {
                 'old': ctx['route']['old'],
@@ -2340,7 +2734,7 @@ def execute_switch(
             'evidence_reuse': ctx['evidence_reuse'],
             'peer_eligibility': ctx['peer_eligibility'],
             'proof': proof,
-            'watcher_reattach': f'watch-run --run {child_run_id}' if child_run_id else None,
+            'watcher_reattach': f'watch-run --run {child_run_id}',
         }
     finally:
         if launch_lock_cm is not None:
@@ -2405,24 +2799,18 @@ def seed_switch(d, plan, rev, switch_id):
         if record.get('verification') is not None:
             d.store('verification', record['verification'])
         if record.get('fix_receipt') is not None:
-            d.store('fix-receipt', record['fix_receipt'])
+            fix_rec = record['fix_receipt']
+            if isinstance(fix_rec, dict) and isinstance(fix_rec.get('report'), dict):
+                fix_rec = {**fix_rec, 'report': d.canonical_report(fix_rec['report'])}
+            d.store('fix-receipt', fix_rec)
         if record.get('stage_resume') is not None:
             d.store('stage-resume', record['stage_resume'])
-        if record.get('resume_mode') == 'normal':
-            if record.get('plan_round') is not None:
-                d.store('plan-round', record['plan_round'])
-            if record.get('plan_start') is not None:
-                d.store('plan-start', record['plan_start'])
 
         # Preserve authoritative journal-free patch and evidence reuse manifest for code review.
         if record.get('patch_sha256') is not None and record.get('base') is not None:
-            digest, raw = compute_authoritative_patch_digest(d, record['base'], record['head'])
+            digest = d.review_patch(record['base'], record['head'], write=True)
             require(digest == record['patch_sha256'],
                     'authoritative review patch changed after provider switch authorization')
-            patch_dest = d.file_for('scope').parent / 'execute-plan-review.diff'
-            tmp_patch = patch_dest.with_suffix('.diff.tmp')
-            tmp_patch.write_bytes(raw)
-            tmp_patch.replace(patch_dest)
 
         if record.get('partial_review') is not None or (record.get('evidence_reuse') or {}).get('has_partial_evidence'):
             d.store('switch-evidence', {
@@ -2486,7 +2874,21 @@ def stage_switch_note(d, stage_name):
     ]
     if stage_name in ('code_review', 'plan_review'):
         ev = sw.get('evidence_reuse') or {}
-        if ev.get('has_partial_evidence'):
+        scope_matches = (
+            (stage_name == 'plan_review' and sw.get('active_scope') == 'plan')
+            or (
+                stage_name == 'code_review'
+                and d.file_for('scope').exists()
+                and d.load('scope').get('scope') == sw.get('active_scope')
+            )
+        )
+        if (
+            d.file_for('switch-evidence').exists()
+            and ev.get('has_partial_evidence')
+            and bool(ev.get('reusable_roles'))
+            and scope_matches
+            and d.head() == sw.get('head')
+        ):
             reusable_names = [r['role'] for r in (ev.get('reusable_roles') or [])]
             rerun_names = [r['role'] for r in (ev.get('rerun_roles') or [])]
             parts.append(
