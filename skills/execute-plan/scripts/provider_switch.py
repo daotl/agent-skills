@@ -39,6 +39,7 @@ import workflow_config as wc
 
 SWITCH_DIR_NAME = lr.SWITCH_DIR_NAME
 _ACTIVE_CHILD_STATUSES = frozenset({'running', 'pending', 'queued'})
+_NON_TERMINAL_CHILD_STATUSES = frozenset({'running', 'pending', 'queued', 'paused'})
 _PENDING_VERIFICATION_STATUSES = frozenset({
     'metadata_only_pending_provider_event',
     'unverified_no_provider_event',
@@ -334,11 +335,40 @@ def _rollback_or_mark_launch(
     return False
 
 
+def _parse_wait_event(wait_stdout):
+    if not isinstance(wait_stdout, str) or not wait_stdout.strip():
+        return None
+    try:
+        parsed = json.loads(wait_stdout)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _non_terminal_wait_state(wait_event, child_status):
+    """Classify a zero-exit foreground wait/poll on a healthy non-terminal child (matching run_watch)."""
+    if child_status not in _NON_TERMINAL_CHILD_STATUSES:
+        return None, None
+    wait_res = wait_event.get('result') if isinstance(wait_event, dict) else None
+    if wait_res in ('owner_lost', 'aborted'):
+        return None, None
+    attention = wait_event.get('attention') if isinstance(wait_event, dict) else None
+    has_non_terminal_attention = (
+        isinstance(attention, dict) and attention.get('kind') not in (None, 'terminal')
+    )
+    if wait_res == 'attention' and has_non_terminal_attention:
+        return 'attention', attention
+    if child_status == 'paused':
+        return ('attention', attention) if has_non_terminal_attention else ('paused', None)
+    return None, None
+
+
 def _finalize_child_verification(
     d, *, gitdir, claim_path, switch_dir, switch_id, parent_run_id, child_run_id,
     expected_route, old_route, expected_head, expected_wt_digest, base_sha, plan_str, rev,
     artifacts_dir=None, detached=False, recovered=False, stdout_text='', stderr_text='',
     archon_fn=None, logs_fn=None, run_fn=None, env=None, precomputed_proof=None,
+    wait_event=None, wait_ok=False,
 ):
     """Verify child routing; preserve claimed runtimes on non-mismatch failures and active recovered starts."""
     call_archon = archon if archon_fn is None else archon_fn
@@ -366,6 +396,8 @@ def _finalize_child_verification(
                 logs_fn=logs_fn,
                 run_fn=call_run,
                 env=env,
+                switch_id=switch_id,
+                parent_run_id=parent_run_id,
             )
         except RoutingMismatchError as exc:
             _try_safe_rollback(exc.child_terminal, allow_claimed_rollback=True)
@@ -374,10 +406,17 @@ def _finalize_child_verification(
             _persist_launch_marker(switch_dir, switch_id, parent_run_id, child_run_id, recovered=recovered)
             raise
 
+    non_terminal_state, _ = (
+        _non_terminal_wait_state(wait_event, proof.get('child_status'))
+        if wait_ok
+        else (None, None)
+    )
     pending_ok = (
-        (detached or recovered)
-        and proof.get('status') in _PENDING_VERIFICATION_STATUSES
-        and proof.get('child_status') in _ACTIVE_CHILD_STATUSES
+        proof.get('status') in _PENDING_VERIFICATION_STATUSES
+        and (
+            ((detached or recovered) and proof.get('child_status') in _ACTIVE_CHILD_STATUSES)
+            or non_terminal_state is not None
+        )
     )
     if not proof.get('verified') and not pending_ok:
         child_terminal = ensure_child_terminal(
@@ -552,6 +591,7 @@ def _launch_and_verify_switch(
                 located_id = locate_child_run(
                     switch_dir, switch_id, state['project_id'],
                     archon_fn=call_archon, runs_dir=runs_dir, before_runs=before_runs,
+                    parent_run_id=ctx['run_id'],
                 )
             except (ValueError, OSError, subprocess.SubprocessError):
                 lookup_failed = True
@@ -569,6 +609,7 @@ def _launch_and_verify_switch(
         switch_dir, switch_id, state['project_id'],
         archon_fn=call_archon, stdout_text=stdout_text, stderr_text=stderr_text,
         runs_dir=runs_dir, before_runs=before_runs,
+        parent_run_id=ctx['run_id'], verify_parsed=True,
     )
     if child_run_id is None:
         claimed = (switch_dir / 'claimed-run.json').exists()
@@ -595,6 +636,7 @@ def _launch_and_verify_switch(
             return verify_switch_routing(
                 child_run_id, expected_route, old_route,
                 archon_fn=call_archon, logs_fn=logs_fn, run_fn=call_run, env=env,
+                switch_id=switch_id, parent_run_id=ctx['run_id'],
             )
         except RoutingMismatchError as exc:
             _rollback_or_mark_launch(
@@ -659,6 +701,8 @@ def _launch_and_verify_switch(
 
     comb_stdout = wait_stdout or stdout_text
     comb_stderr = wait_stderr or stderr_text
+    wait_event = _parse_wait_event(wait_stdout)
+    wait_ok = not detached and returncode == 0 and wait_returncode in (None, 0)
     proof = _finalize_child_verification(
         d, gitdir=gitdir, claim_path=claim_path, switch_dir=switch_dir, switch_id=switch_id,
         parent_run_id=ctx['run_id'], child_run_id=child_run_id,
@@ -668,7 +712,7 @@ def _launch_and_verify_switch(
         artifacts_dir=artifacts_dir, detached=detached, recovered=recovering_pending,
         stdout_text=comb_stdout, stderr_text=comb_stderr,
         archon_fn=call_archon, logs_fn=logs_fn, run_fn=call_run, env=env,
-        precomputed_proof=precomputed_proof,
+        precomputed_proof=precomputed_proof, wait_event=wait_event, wait_ok=wait_ok,
     )
     print(f'Child run: {child_run_id}', flush=True)
     print(f'Watcher re-attach: watch-run --run {child_run_id}', flush=True)
@@ -695,9 +739,19 @@ def _launch_and_verify_switch(
             + (f'; {detail}' if detail else '')
         )
 
-    return {
+    wait_state, wait_attention = (
+        _non_terminal_wait_state(wait_event, proof.get('child_status'))
+        if wait_ok
+        else (None, None)
+    )
+    result_status = (
+        wait_state
+        if wait_state is not None
+        else ('verified' if proof.get('verified') else 'pending_routing_verification')
+    )
+    result = {
         'switch_id': switch_id, 'parent_run_id': ctx['run_id'], 'child_run_id': child_run_id,
-        'status': 'verified' if proof.get('verified') else 'pending_routing_verification',
+        'status': result_status,
         'recovered_pending_claim': recovering_pending,
         'route': {
             'old': ctx['route']['old'], 'requested': ctx['route']['requested'],
@@ -710,6 +764,11 @@ def _launch_and_verify_switch(
         'proof': proof,
         'watcher_reattach': f'watch-run --run {child_run_id}',
     }
+    if wait_state is not None and wait_event is not None:
+        result['wait'] = wait_event
+    if wait_attention is not None:
+        result['attention'] = wait_attention
+    return result
 
 
 def execute_switch(
@@ -763,6 +822,7 @@ def execute_switch(
                 existing_child_id = locate_child_run(
                     switch_dir, switch_id, stored_rec['project_id'],
                     archon_fn=call_archon, runs_dir=rec_runs_dir,
+                    parent_run_id=args.run,
                 )
                 if existing_child_id is None:
                     ctx, state = _inspect_and_verify_switch_token(
@@ -775,15 +835,24 @@ def execute_switch(
                 launch_lock_cm.__exit__(None, None, None)
                 raise
         else:
-            ctx, state = _inspect_and_verify_switch_token(
-                d, args, archon_fn=call_archon, adapter_inspector=adapter_inspector,
-                probe_fn=probe_fn, which_fn=which_fn, run_fn=call_run,
-            )
-            switch_id, switch_dir, claim_path = _stage_and_claim_switch(
-                d, root, gitdir, ctx, state, args, env, call_run
-            )
             launch_lock_cm = _try_launch_lock(d, launch_lock_path)
-            launch_lock_cm.__enter__()
+            try:
+                launch_lock_cm.__enter__()
+            except BlockingIOError:
+                raise ValueError(
+                    f'provider switch for run {args.run} is already launching in another process'
+                ) from None
+            try:
+                ctx, state = _inspect_and_verify_switch_token(
+                    d, args, archon_fn=call_archon, adapter_inspector=adapter_inspector,
+                    probe_fn=probe_fn, which_fn=which_fn, run_fn=call_run,
+                )
+                switch_id, switch_dir, claim_path = _stage_and_claim_switch(
+                    d, root, gitdir, ctx, state, args, env, call_run
+                )
+            except BaseException:
+                launch_lock_cm.__exit__(None, None, None)
+                raise
 
     detached = bool(getattr(args, 'detach', False))
     try:

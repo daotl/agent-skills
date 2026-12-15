@@ -565,42 +565,22 @@ def _check_switched_run_routing(run_id, run, switch_doc, *, logs_fn=None, logs_r
     expected = switch_doc.get('resolved_route')
     if not isinstance(expected, dict) or not (expected.get('provider') or expected.get('model')):
         return None, None
-    from provider_route import extract_ai_configuration_route
-    from provider_routing import (
-        event_route_mismatches,
-        extract_provider_events_from_logs,
-        fetch_workflow_logs,
-        summarize_route_events,
-    )
+    from provider_routing import evaluate_run_routing, fetch_workflow_logs
 
     log_text = (
         logs_fn(run_id)
         if logs_fn is not None
         else fetch_workflow_logs(run_id, run_fn=logs_run_fn, env=_archon_env())
     )
-    events = extract_provider_events_from_logs(log_text)
-    if not events:
-        obs_p, obs_m, obs_e = extract_ai_configuration_route(run)
-        if obs_p or obs_m:
-            meta_ev = {'node_id': None, 'provider': obs_p, 'model': obs_m, 'effort': obs_e, 'type': 'run_metadata'}
-            mismatches = event_route_mismatches(meta_ev, expected)
-            if mismatches:
-                return False, {
-                    'expected_route': expected,
-                    'observed_event': meta_ev,
-                    'mismatches': mismatches,
-                }
-        return False, None
-
-    summary = summarize_route_events(events, expected)
-    if summary['mismatch'] is not None:
-        bad_ev, mismatches = summary['mismatch']
+    evaluation = evaluate_run_routing(run, log_text, expected)
+    if evaluation['mismatch'] is not None:
+        bad_ev, mismatches = evaluation['mismatch']
         return False, {
             'expected_route': expected,
             'observed_event': bad_ev,
             'mismatches': mismatches,
         }
-    return summary['verified'], None
+    return evaluation['verified'], None
 
 
 def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_run_fn=None):

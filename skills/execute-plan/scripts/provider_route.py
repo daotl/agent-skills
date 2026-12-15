@@ -616,6 +616,33 @@ def preserved_pre_switch_fix_route_context(d, reviewed, report):
     return review_route, review_peer_elig, require_peer_id
 
 
+PEER_POLICY_STRICT_REQUIRED = (
+    'independent cross-model coverage is mandatory; external_review must complete with an independent peer '
+    '(omitted, not_run, and local_fallback cannot satisfy strict peer policy)'
+)
+PEER_POLICY_MISSING_ID = (
+    'completed external_review during a switched run must identify peer provider or route to verify independence'
+)
+PEER_POLICY_GENERIC_ROUTER = (
+    'completed external_review using generic router (pi/custom) must identify the underlying vendor '
+    'or model in route to verify independence'
+)
+PEER_POLICY_COINCIDES = (
+    'external review cannot be marked completed when peer coincides with active execution route; '
+    'use a genuinely independent peer or record local_fallback/failed'
+)
+PEER_POLICY_STRICT_LOCAL_FALLBACK = (
+    'independent cross-model coverage is mandatory; local_fallback cannot satisfy strict peer policy'
+)
+PEER_POLICY_REJECTION_REASONS = (
+    PEER_POLICY_STRICT_REQUIRED,
+    PEER_POLICY_MISSING_ID,
+    PEER_POLICY_GENERIC_ROUTER,
+    PEER_POLICY_COINCIDES,
+    PEER_POLICY_STRICT_LOCAL_FALLBACK,
+)
+
+
 def validate_switched_external_review(d, ext, *, route_context=None):
     """Enforce switched/inherited peer-independence and strict-peer rules on a review receipt's external_review."""
     if route_context is None:
@@ -628,8 +655,7 @@ def validate_switched_external_review(d, ext, *, route_context=None):
     if peer_elig.get('require_independent_peer'):
         _require(
             ext is not None and ext['status'] == 'completed',
-            'independent cross-model coverage is mandatory; external_review must complete with an independent peer '
-            '(omitted, not_run, and local_fallback cannot satisfy strict peer policy)',
+            PEER_POLICY_STRICT_REQUIRED,
         )
     if ext is not None and ext['status'] == 'completed' and (isinstance(active_route, dict) or peer_elig.get('require_independent_peer')):
         has_peer_id = bool(
@@ -637,28 +663,14 @@ def validate_switched_external_review(d, ext, *, route_context=None):
             or (isinstance(ext.get('route'), str) and ext['route'].strip())
         )
         if require_peer_id:
-            _require(
-                has_peer_id,
-                'completed external_review during a switched run must identify peer provider or route to verify independence',
-            )
+            _require(has_peer_id, PEER_POLICY_MISSING_ID)
         if has_peer_id:
             peer_desc = {'provider': ext.get('provider'), 'route': ext.get('route')}
-            _require(
-                not is_underspecified_generic_router(peer_desc),
-                'completed external_review using generic router (pi/custom) must identify the underlying vendor '
-                'or model in route to verify independence',
-            )
+            _require(not is_underspecified_generic_router(peer_desc), PEER_POLICY_GENERIC_ROUTER)
             if isinstance(active_route, dict):
-                _require(
-                    not routes_coincide(active_route, peer_desc),
-                    'external review cannot be marked completed when peer coincides with active execution route; '
-                    'use a genuinely independent peer or record local_fallback/failed',
-                )
+                _require(not routes_coincide(active_route, peer_desc), PEER_POLICY_COINCIDES)
     elif ext is not None and ext['status'] == 'local_fallback':
-        _require(
-            not peer_elig.get('require_independent_peer'),
-            'independent cross-model coverage is mandatory; local_fallback cannot satisfy strict peer policy',
-        )
+        _require(not peer_elig.get('require_independent_peer'), PEER_POLICY_STRICT_LOCAL_FALLBACK)
 
 
 def _peer_independence_alert():

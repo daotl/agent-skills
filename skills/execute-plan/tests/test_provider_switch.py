@@ -795,5 +795,195 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
         self.assertTrue(any('switch-context' in opt for opt in triaged_att['recovery_options']))
         self.assertTrue(any('switch-provider' in opt for opt in triaged_att['recovery_options']))
 
+    def test_peer_policy_plan_stop_allows_accept_plan_recovery(self):
+        # Verify #1: switched plan-review stop caused by peer-policy rejection stays eligible for acceptance-context / accept-plan
+        env_root = dict(
+            os.environ, ARTIFACTS_DIR=str(self.parent_artifacts), INPUTS_REV=self.approved_rev,
+            INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(self.parent_home),
+        )
+        with patch.dict(os.environ, env_root):
+            d.init()
+            p_sha = d.begin('plan')
+            d.store('partial-review', {
+                'schema_version': 1, 'kind': 'plan', 'scope': 'plan', 'base': self.approved_rev, 'head': p_sha,
+                'review_policy': {'require_independent_peer': True, 'configured_peer': {'provider': 'antigravity'}},
+                'roster': ['correctness'], 'roles': [],
+            })
+            with self.assertRaises(ValueError):
+                d.review_receipt('plan', p_sha, self._report(coverage_complete=False, blockers=['quota']))
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='failed', first_node='review_plan.plan_receipt', error='insufficient_quota',
+            )
+        }
+        ctx, _ = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        args = ps.arguments('switch-provider', ['--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'switch plan'])
+        child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+        res = ps.execute_switch(
+            d, args, archon_fn=self._fake_archon(runs),
+            run_fn=self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child_art),
+            adapter_inspector=_agy_ready_adapter, logs_fn=self._ok_logs(),
+        )
+        sw_id = res['switch_id']
+        sw_rt = self.gitdir / ps.SWITCH_DIR_NAME / sw_id / 'runtime'
+        env_child = dict(
+            os.environ, ARTIFACTS_DIR=str(child_art), INPUTS_REV=self.approved_rev,
+            INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(sw_rt), INPUTS_SWITCH=sw_id,
+        )
+        with patch.dict(os.environ, env_child), patch.object(d, 'HOME', sw_rt):
+            d.init()
+            self.assertEqual(d.plan_route(), 'review')
+            c_sha = d.begin('plan')
+            coinciding_rep = self._report(
+                findings=['peer coincides'],
+                external_review={
+                    'status': 'local_fallback', 'provider': 'antigravity',
+                    'usable_receipt': False, 'failure_reason': 'peer coincides with primary',
+                },
+            )
+            with self.assertRaisesRegex(ValueError, 'independent cross-model coverage is mandatory'):
+                d.review_receipt('plan', c_sha, coinciding_rep)
+            acc_ctx = d.acceptance_context()
+            self.assertEqual(acc_ctx['review']['origin'], 'stopped plan review receipt')
+            d.accept_plan(acc_ctx['token'], 'Accept plan despite peer policy stop', 'Nex', 'Pi assistant')
+            self.assertEqual(d.plan_route(), 'accepted_by_human')
+
+    def test_foreground_switch_preserves_healthy_child_on_non_terminal_attention_and_pause(self):
+        # Verify #3: foreground wait exit 0 on non-terminal attention / operator pause keeps child alive without cancel
+        env_root = self._init_parent_module()
+        with patch.dict(os.environ, env_root):
+            d.select()
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='failed', first_node='modules.implement', error='insufficient_quota',
+            )
+        }
+        ctx, _ = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        started_log = json.dumps({
+            'type': 'node_start',
+            'execution': {
+                'node': {'id': 'modules.implement'},
+                'binding': {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+                'lifecycle': {'status': 'started'},
+            },
+        }) + '\n'
+        for label, wait_payload, post_status, expected_status in (
+            (
+                'attention',
+                {'ok': True, 'action': 'wait', 'runId': SWITCH_CHILD_RUN, 'result': 'attention',
+                 'attention': {'kind': 'permission_request', 'message': 'approve tool'}},
+                'running', 'attention',
+            ),
+            (
+                'paused',
+                {'ok': True, 'action': 'wait', 'runId': SWITCH_CHILD_RUN, 'result': 'paused'},
+                'paused', 'paused',
+            ),
+        ):
+            with self.subTest(label=label):
+                runs.pop(SWITCH_CHILD_RUN, None)
+                claim_p = self.gitdir / ps.SWITCH_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.json'
+                if claim_p.exists():
+                    sw_old = json.loads(claim_p.read_text())['switch_id']
+                    claim_p.unlink()
+                    shutil.rmtree(self.gitdir / ps.SWITCH_DIR_NAME / sw_old, ignore_errors=True)
+                child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+                stop_cmds = []
+
+                def _wait_non_terminal(cmd, **kw):
+                    if cmd[:3] in (['archon', 'workflow', 'cancel'], ['archon', 'workflow', 'abandon']):
+                        stop_cmds.append(cmd)
+                        raise AssertionError(f'must not stop healthy child: {cmd}')
+                    if cmd[:3] == ['archon', 'workflow', 'wait']:
+                        runs[SWITCH_CHILD_RUN] = {**runs[SWITCH_CHILD_RUN], 'status': post_status}
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(wait_payload), stderr='')
+                    return self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child_art, status='running')(cmd, **kw)
+
+                args = ps.arguments('switch-provider', [
+                    '--run', ROOT_RUN, '--context', ctx['token'], '--reason', f'fg {label}',
+                ])
+                res = ps.execute_switch(
+                    d, args, archon_fn=self._fake_archon(runs), run_fn=_wait_non_terminal,
+                    adapter_inspector=_agy_ready_adapter, logs_fn=lambda _id: started_log, fg_wait_step=1,
+                )
+                self.assertEqual(res['status'], expected_status)
+                self.assertEqual(runs[SWITCH_CHILD_RUN]['status'], post_status)
+                self.assertEqual(stop_cmds, [])
+                sw_dir = self.gitdir / ps.SWITCH_DIR_NAME / res['switch_id']
+                self.assertTrue((sw_dir / 'launch.json').is_file())
+                self.assertTrue((sw_dir / 'proof.json').is_file())
+
+    def test_chained_fix_preserves_unknown_route_and_plan_prose_does_not_set_accepted(self):
+        # Verify #14: accepted_by_human in plan-review prose must NOT set plan_accepted_by_human=True
+        env_root = dict(
+            os.environ, ARTIFACTS_DIR=str(self.parent_artifacts), INPUTS_REV=self.approved_rev,
+            INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(self.parent_home),
+        )
+        with patch.dict(os.environ, env_root):
+            d.init()
+            p_sha = d.begin('plan')
+            rep = d.review_receipt('plan', p_sha, self._report(summary='Mentions accepted_by_human in review prose'))
+            self.assertEqual(d.finish('plan', p_sha, rep), 'clean')
+            d.prepare({'modules': [{'refs': ['U1'], 'reason': 'u1', 'acceptance': 'ok'},
+                                   {'refs': ['U5', 'U2'], 'reason': 'rest', 'acceptance': 'ok'}]}, d.head())
+            d.select()
+            Path('u1.txt').write_text('u1\n', encoding='utf-8')
+            d.git('add', 'u1.txt')
+            d.git('commit', '-qm', 'impl u1')
+            d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['ce-work']})
+            c_sha = d.begin('code')
+            fix_rep = d.review_receipt('code', c_sha, self._report(
+                findings=['fix u1'], external_review={'status': 'completed', 'provider': 'agy', 'usable_receipt': True},
+            ))
+            self.assertEqual(d.review_action(c_sha, fix_rep), 'fix')
+        # Unknown original route metadata (empty ai_configuration) -> first switch records review_route=None
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='failed', first_node='modules.review_code.fix_code', error='quota',
+                ai_configuration={},
+            )
+        }
+        ctx1, st1 = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        self.assertFalse(ctx1['resume_plan']['plan_accepted_by_human'])
+        self.assertIsNone(st1['fix_receipt']['review_route'])
+        args1 = ps.arguments('switch-provider', ['--run', ROOT_RUN, '--context', ctx1['token'], '--reason', 'sw1'])
+        child1_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+        res1 = ps.execute_switch(
+            d, args1, archon_fn=self._fake_archon(runs),
+            run_fn=self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child1_art),
+            adapter_inspector=_agy_ready_adapter, logs_fn=self._ok_logs(),
+        )
+        sw1_rt = self.gitdir / ps.SWITCH_DIR_NAME / res1['switch_id'] / 'runtime'
+        env_c1 = dict(
+            os.environ, ARTIFACTS_DIR=str(child1_art), INPUTS_REV=self.approved_rev,
+            INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(sw1_rt), INPUTS_SWITCH=res1['switch_id'],
+        )
+        with patch.dict(os.environ, env_c1), patch.object(d, 'HOME', sw1_rt):
+            d.init()
+        # Verify #6: second fix-stage switch must keep review_route=None (not overwrite with intermediate agy route!)
+        runs[SWITCH_CHILD_RUN] = self._archon_run(
+            SWITCH_CHILD_RUN, artifacts=child1_art, home=sw1_rt, status='failed',
+            first_node='modules.review_code.fix_code', error='quota', switch=res1['switch_id'],
+            ai_configuration={'assistant': 'agy', 'assistants': {'agy': {'model': 'gemini-4-neon-high', 'effort': 'high'}}},
+        )
+        _, st2 = ps.inspect_switch(
+            d, SWITCH_CHILD_RUN, 'pi', 'openai/gpt-6.3-astra', 'medium', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        self.assertTrue(st2['fix_receipt']['pre_switch_review'])
+        self.assertIsNone(st2['fix_receipt']['review_route'])
+
 if __name__ == '__main__':
     unittest.main()

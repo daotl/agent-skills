@@ -108,13 +108,16 @@ def _preserve_fix_stage_state(
         if cp is not None:
             preserved_stage_resume = cp
     validated_fix = d._matching_fix_receipt()
-    prior_route = validated_fix.get('review_route') if validated_fix.get('pre_switch_review') is True else None
-    if prior_route is None and isinstance(review_route, dict) and (review_route.get('provider') or review_route.get('model')):
+    if validated_fix.get('pre_switch_review') is True:
+        prior_route = validated_fix.get('review_route')
+    elif isinstance(review_route, dict) and (review_route.get('provider') or review_route.get('model')):
         prior_route = {
             'provider': review_route.get('provider'),
             'model': review_route.get('model'),
             'effort': review_route.get('effort'),
         }
+    else:
+        prior_route = None
     prior_peer_elig = (
         validated_fix.get('review_peer_eligibility')
         if validated_fix.get('pre_switch_review') is True and isinstance(validated_fix.get('review_peer_eligibility'), dict)
@@ -687,7 +690,7 @@ def inspect_switch(
             plan_log = plan.with_name(plan.stem + '-review.md')
             if plan_log.is_file() and not plan_log.is_symlink():
                 try:
-                    if d.ACCEPTED in plan_log.read_text(encoding='utf-8'):
+                    if re.search(rf'^## plan @ [0-9a-f]+ — {re.escape(d.ACCEPTED)}$', plan_log.read_text(encoding='utf-8'), re.M):
                         plan_accepted_by_human = True
                 except OSError:
                     pass

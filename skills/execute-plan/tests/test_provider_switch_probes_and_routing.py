@@ -697,30 +697,57 @@ class ProviderSwitchProbesAndRoutingTests(ProviderSwitchTestBase):
         if shutil.which('archon') is None:
             self.skipTest('archon CLI not on PATH')
         caller_archon_home = self.root / 'caller_archon_home'
-        caller_archon_home.mkdir()
-        # Mirror real user's plugins dir if present so Archon sees installed plugins inside probe_archon_home (#4)
-        real_plugins = Path.home() / '.archon' / 'plugins'
-        if real_plugins.is_dir():
-            shutil.copytree(real_plugins, caller_archon_home / 'plugins')
+        fake_home = self.root / 'fake_home'
+        (caller_archon_home / 'plugins' / 'synthetic-offline-plugin').mkdir(parents=True)
+        (caller_archon_home / 'plugins' / 'synthetic-offline-plugin' / 'marker.txt').write_text('ok\n', encoding='utf-8')
+        (caller_archon_home / 'config.json').write_text('{"synthetic": true}\n', encoding='utf-8')
+        fake_home.mkdir()
         before_entries = sorted(p.name for p in caller_archon_home.iterdir())
-        env = {
-            **os.environ,
+        strip_keys = {
+            k for k in os.environ
+            if k.endswith('_API_KEY') or k.endswith('_API_TOKEN') or k in (
+                'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY',
+                'XAI_API_KEY', 'OPENROUTER_API_KEY', 'AZURE_OPENAI_API_KEY',
+            )
+        }
+        env = {k: v for k, v in os.environ.items() if k not in strip_keys}
+        env.update({
+            'HOME': str(fake_home),
             'ARCHON_HOME': str(caller_archon_home),
             'ARCHON_TELEMETRY_DISABLED': '1',
             'DATABASE_URL': 'postgres://invalid-must-be-cleared/db',
-        }
-        # Running default_live_probe against real Archon CLI must NEVER create archon.db or mutate caller_archon_home!
+        })
+        observed_probe_state = {}
+
+        def _spy_run(cmd, **kw):
+            p_env = kw.get('env') or {}
+            p_home = Path(p_env['ARCHON_HOME'])
+            observed_probe_state['archon_home'] = p_home
+            observed_probe_state['database_url'] = p_env.get('DATABASE_URL')
+            observed_probe_state['plugins_symlink'] = (p_home / 'plugins').is_symlink()
+            observed_probe_state['plugins_target'] = (p_home / 'plugins').resolve()
+            observed_probe_state['plugin_marker'] = (p_home / 'plugins' / 'synthetic-offline-plugin' / 'marker.txt').is_file()
+            observed_probe_state['config_copied'] = (p_home / 'config.json').is_file()
+            return subprocess.run(cmd, **kw)
+
+        # Running default_live_probe against real Archon CLI with synthetic offline provider & fixture must NEVER
+        # make a live network request, create archon.db, or mutate caller_archon_home, and must forward plugins/.
         res = pp.default_live_probe(
-            {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium'},
+            {'provider': 'synthetic-offline-probe', 'model': 'synthetic/offline-model', 'effort': 'medium'},
             {},
             env=env,
+            run_fn=_spy_run,
         )
         self.assertTrue(res['probed'])
+        self.assertFalse(res['ok'])
+        self.assertNotEqual(observed_probe_state['archon_home'], caller_archon_home)
+        self.assertEqual(observed_probe_state['database_url'], '')
+        self.assertTrue(observed_probe_state['plugins_symlink'])
+        self.assertEqual(observed_probe_state['plugins_target'], (caller_archon_home / 'plugins').resolve())
+        self.assertTrue(observed_probe_state['plugin_marker'])
+        self.assertTrue(observed_probe_state['config_copied'])
         self.assertFalse((caller_archon_home / 'archon.db').exists())
         self.assertEqual(sorted(p.name for p in caller_archon_home.iterdir()), before_entries)
-        if real_plugins.is_dir() and not res['ok']:
-            # If real plugins existed, failure must NOT be because plugins/ were omitted!
-            self.assertNotIn('No providers installed', res.get('error') or '')
 
     def test_early_foreground_misroute_abort_detached_partial_events_and_run_watch_mismatch(self):
         env_root = self._init_parent_module()
@@ -867,6 +894,90 @@ class ProviderSwitchProbesAndRoutingTests(ProviderSwitchTestBase):
         self.assertEqual(triaged_ok['notification_kind'], 'running')
         self.assertTrue(triaged_ok['technical_details']['provider_switch']['routing_verified'])
         self.assertNotIn('routing_mismatch', triaged_ok['technical_details']['provider_switch'])
+
+    def test_non_completed_jsonl_lifecycle_statuses_never_verify_routing(self):
+        expected = {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'}
+        for lc_status in ('cancelled', 'abandoned', 'skipped', 'paused', 'waiting', 'pending', 'queued', 'timed_out'):
+            row = json.dumps({
+                'type': 'node_event',
+                'execution': {
+                    'node': {'id': 'modules.implement'},
+                    'binding': dict(expected),
+                    'lifecycle': {'status': lc_status},
+                },
+            }) + '\n'
+            events = prout.extract_provider_events_from_logs(row)
+            self.assertEqual(len(events), 1)
+            self.assertFalse(events[0]['ok'], f'lifecycle={lc_status} must not be ok')
+            summary = prout.summarize_route_events(events, expected)
+            self.assertFalse(summary['verified'], f'lifecycle={lc_status} must not verify')
+        for rtype in ('node_cancelled', 'node_skipped', 'node_paused', 'workflow_start'):
+            row = json.dumps({'type': rtype, **expected, 'ok': True}) + '\n'
+            events = prout.extract_provider_events_from_logs(row)
+            self.assertFalse(events[0]['ok'], f'type={rtype} must not be ok')
+            self.assertFalse(prout.summarize_route_events(events, expected)['verified'])
+
+    def test_failed_dispatch_unrelated_uuid_is_never_identified_or_cancelled(self):
+        # 1. parse_run_id_from_output returns None immediately when JSON payload has ok=False
+        other_uuid = '99999999-9999-4999-8999-999999999999'
+        err_json = json.dumps({'ok': False, 'error': f'checkout held by runId: {other_uuid}'})
+        self.assertIsNone(prout.parse_run_id_from_output(err_json, f'/logs/{other_uuid}.jsonl'))
+
+        # 2. Non-JSON error citing an unrelated active run's UUID must NOT match switch_id or cancel that run
+        env_root = self._init_parent_module()
+        with patch.dict(os.environ, env_root):
+            d.select()
+        unrelated_art = self.archon_root / 'artifacts' / 'runs' / other_uuid
+        unrelated_art.mkdir(parents=True, exist_ok=True)
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='failed', first_node='modules.implement', error='insufficient_quota',
+            ),
+            other_uuid: self._archon_run(
+                other_uuid, artifacts=unrelated_art, home=self.parent_home, status='running',
+                ai_configuration={'assistant': 'pi', 'assistants': {'pi': {'model': 'openai/gpt-6.3-astra', 'effort': 'medium'}}},
+            ),
+        }
+        ctx, _ = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        cancelled = []
+
+        def _fail_with_other_uuid(cmd, **kw):
+            if cmd[:3] == ['archon', 'validate', 'workflows']:
+                return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout=f'Error: branch locked by runId: {other_uuid}\n', stderr='',
+                )
+            if cmd[:3] in (['archon', 'workflow', 'cancel'], ['archon', 'workflow', 'abandon']):
+                cancelled.append(cmd[3])
+                return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+            raise AssertionError(cmd)
+
+        args = ps.arguments('switch-provider', [
+            '--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'failed dispatch unrelated uuid',
+        ])
+        with self.assertRaisesRegex(ValueError, 'failed to start or locate a child Archon run'):
+            ps.execute_switch(
+                d, args,
+                archon_fn=self._fake_archon(runs),
+                run_fn=_fail_with_other_uuid,
+                adapter_inspector=_agy_ready_adapter,
+            )
+        self.assertEqual(cancelled, [])
+        self.assertEqual(runs[other_uuid]['status'], 'running')
+        # 3. Direct verify_switch_routing rejects mismatched switch_id before ever cancelling
+        with self.assertRaisesRegex(ValueError, 'does not match switch'):
+            prout.verify_switch_routing(
+                other_uuid, {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+                {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium'},
+                archon_fn=self._fake_archon(runs), run_fn=_fail_with_other_uuid,
+                switch_id='a' * 24, parent_run_id=ROOT_RUN,
+            )
+        self.assertEqual(cancelled, [])
 
 
 if __name__ == '__main__':

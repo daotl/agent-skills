@@ -15,6 +15,13 @@ TRANSCRIPT_UUID_RE = re.compile(
     re.I,
 )
 TERMINAL_RUN_STATUSES = frozenset({'completed', 'failed', 'cancelled'})
+_NON_OK_LIFECYCLE_STATUSES = frozenset({
+    'cancelled', 'abandoned', 'skipped', 'paused', 'waiting', 'pending', 'queued', 'timed_out',
+})
+_NON_OK_ROW_TYPES = frozenset({
+    'node_cancelled', 'node_skipped', 'node_paused', 'workflow_start',
+})
+_OK_ROW_TYPES = frozenset({'node_complete', 'provider_call', 'provider_response'})
 
 
 class RoutingMismatchError(ValueError):
@@ -33,6 +40,8 @@ def parse_run_id_from_output(stdout_text='', stderr_text=''):
         except ValueError:
             parsed = None
         if isinstance(parsed, dict):
+            if parsed.get('ok') is False:
+                return None
             cid = parsed.get('runId') or parsed.get('run_id') or parsed.get('id')
             if isinstance(cid, str) and UUID_RE.fullmatch(cid):
                 return cid
@@ -98,30 +107,56 @@ def stop_archon_run(run_id, *, status=None, run_fn=None, env=None):
     return False
 
 
+def _run_matches_switch(run_doc, switch_id, *, parent_run_id=None):
+    """Return True iff run_doc is a distinct child run whose metadata.inputs.switch equals switch_id."""
+    if not isinstance(run_doc, dict):
+        return False
+    if parent_run_id is not None and run_doc.get('id') == parent_run_id:
+        return False
+    meta = run_doc.get('metadata') if isinstance(run_doc.get('metadata'), dict) else {}
+    inps = meta.get('inputs') if isinstance(meta.get('inputs'), dict) else {}
+    return inps.get('switch') == switch_id
+
+
 def locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdout_text='',
-                     stderr_text='', runs_dir=None, before_runs=None):
+                     stderr_text='', runs_dir=None, before_runs=None,
+                     parent_run_id=None, verify_parsed=False):
     """Locate the child Archon run ID for switch_id from local markers, stdout, artifacts, or Archon runs.
 
     Propagates Archon lookup errors (`ValueError`, `OSError`, `subprocess.SubprocessError`) rather than
     returning `None` so callers never launch a duplicate child or roll back a live claim on transient errors.
     """
+    call_archon = archon if archon_fn is None else archon_fn
     for fname in ('claimed-run.json', 'launch.json'):
         p = switch_dir / fname
         if p.is_file() and not p.is_symlink():
             try:
                 doc = json.loads(p.read_text(encoding='utf-8'))
                 cid = doc.get('run_id') or doc.get('child_run_id')
-                if isinstance(cid, str) and UUID_RE.fullmatch(cid):
+                if isinstance(cid, str) and UUID_RE.fullmatch(cid) and cid != parent_run_id:
                     return cid
             except (OSError, ValueError):
                 pass
     parsed_id = parse_run_id_from_output(stdout_text, stderr_text)
-    if parsed_id is not None:
-        return parsed_id
+    if parsed_id is not None and parsed_id != parent_run_id:
+        if not verify_parsed:
+            return parsed_id
+        try:
+            cand_run = call_archon('workflow', 'get', parsed_id, '--verbose')
+        except ValueError:
+            cand_run = None
+        if (
+            isinstance(cand_run, dict)
+            and cand_run.get('id') == parsed_id
+            and _run_matches_switch(cand_run, switch_id, parent_run_id=parent_run_id)
+        ):
+            return parsed_id
     if runs_dir is not None and Path(runs_dir).is_dir():
         prior = before_runs if before_runs is not None else set()
         for entry in Path(runs_dir).iterdir():
             if entry.name in prior or not entry.is_dir() or not UUID_RE.fullmatch(entry.name):
+                continue
+            if entry.name == parent_run_id:
                 continue
             sw_file = entry / 'execute-plan-switch.json'
             if sw_file.is_file() and not sw_file.is_symlink():
@@ -131,7 +166,6 @@ def locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdou
                         return entry.name
                 except (OSError, ValueError):
                     pass
-    call_archon = archon if archon_fn is None else archon_fn
     runs_doc = call_archon('workflow', 'runs', '--limit', '50')
     runs_list = runs_doc.get('runs') if isinstance(runs_doc, dict) else (runs_doc if isinstance(runs_doc, list) else [])
     for item in runs_list:
@@ -139,9 +173,7 @@ def locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdou
             continue
         if project_id and item.get('codebase_id') not in (None, project_id):
             continue
-        meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
-        inps = meta.get('inputs') if isinstance(meta.get('inputs'), dict) else {}
-        if inps.get('switch') == switch_id and isinstance(item.get('id'), str):
+        if _run_matches_switch(item, switch_id, parent_run_id=parent_run_id) and isinstance(item.get('id'), str):
             return item['id']
     return None
 
@@ -202,7 +234,22 @@ def extract_provider_events_from_logs(log_text):
                 not failed
                 and (row_type == 'node_start' or lifecycle_status == 'started')
             )
-            ok_flag = not failed and not started
+            non_ok = (
+                lifecycle_status in _NON_OK_LIFECYCLE_STATUSES
+                or row_type in _NON_OK_ROW_TYPES
+            )
+            ok_flag = (
+                not failed
+                and not started
+                and not non_ok
+                and (
+                    lifecycle_status == 'completed'
+                    or (
+                        lifecycle_status is None
+                        and (row.get('ok') is True or row_type in _OK_ROW_TYPES)
+                    )
+                )
+            )
             events.append({
                 'node_id': node_id,
                 'provider': provider,
@@ -318,6 +365,68 @@ def ensure_child_terminal(child_run_id, child_status, *, archon_fn, run_fn, env)
     )
 
 
+def evaluate_run_routing(run_doc, log_text, expected_route):
+    """Evaluate JSONL provider events (or static run metadata fallback) against expected_route."""
+    events = extract_provider_events_from_logs(log_text)
+    if not events:
+        # Static metadata can prove immediate misrouting, never positive provider-event execution.
+        obs_provider, obs_model, obs_effort = extract_ai_configuration_route(run_doc)
+        if obs_provider or obs_model:
+            meta_event = {
+                'node_id': None,
+                'provider': obs_provider,
+                'model': obs_model,
+                'effort': obs_effort,
+                'type': 'run_metadata',
+                'timestamp': (
+                    run_doc.get('started_at') or run_doc.get('created_at')
+                    if isinstance(run_doc, dict)
+                    else None
+                ),
+            }
+            mismatches = event_route_mismatches(meta_event, expected_route)
+            if mismatches:
+                return {
+                    'mismatch': (meta_event, mismatches),
+                    'verified': False,
+                    'status': 'routing_mismatch',
+                    'first_event': meta_event,
+                    'metadata_route': None,
+                    'observed_route': None,
+                    'events_checked': 0,
+                }
+            return {
+                'mismatch': None,
+                'verified': False,
+                'status': 'metadata_only_pending_provider_event',
+                'first_event': None,
+                'metadata_route': {
+                    'provider': obs_provider,
+                    'model': obs_model,
+                    'effort': obs_effort,
+                },
+                'observed_route': None,
+                'events_checked': 0,
+            }
+        return {
+            'mismatch': None,
+            'verified': False,
+            'status': 'unverified_no_provider_event',
+            'first_event': None,
+            'metadata_route': None,
+            'observed_route': None,
+            'events_checked': 0,
+        }
+
+    # Check ALL provider events (including node_start and failed events) via canonical route-event summary.
+    summary = summarize_route_events(events, expected_route)
+    return {
+        **summary,
+        'metadata_route': None,
+        'events_checked': len(events),
+    }
+
+
 def verify_switch_routing(
     child_run_id,
     expected_route,
@@ -327,15 +436,28 @@ def verify_switch_routing(
     logs_fn=None,
     run_fn=None,
     env=None,
+    switch_id=None,
+    parent_run_id=None,
 ):
     """Verify zero provider-route mismatches across all events and at least one successful target-route event."""
     call_archon = archon if archon_fn is None else archon_fn
     call_run = subprocess.run if run_fn is None else run_fn
     call_env = dict(os.environ, ARCHON_TELEMETRY_DISABLED='1') if env is None else env
 
+    if parent_run_id is not None:
+        require(
+            child_run_id != parent_run_id,
+            f'refusing to verify or cancel parent run {parent_run_id} as switched child',
+        )
     child_run = call_archon('workflow', 'get', child_run_id, '--verbose')
     require(isinstance(child_run, dict) and child_run.get('id') == child_run_id,
             f'unable to verify switched child run {child_run_id}')
+    if switch_id is not None:
+        require(
+            _run_matches_switch(child_run, switch_id, parent_run_id=parent_run_id),
+            f'candidate child run {child_run_id} does not match switch {switch_id}; '
+            'refusing to verify or cancel unrelated run',
+        )
     child_status = child_run.get('status')
 
     if logs_fn is not None:
@@ -377,56 +499,21 @@ def verify_switch_routing(
             child_terminal=terminal,
         )
 
-    events = extract_provider_events_from_logs(log_text)
-    if not events:
-        # Static metadata can prove immediate misrouting, never positive provider-event execution.
-        obs_provider, obs_model, obs_effort = extract_ai_configuration_route(child_run)
-        if obs_provider or obs_model:
-            meta_event = {
-                'node_id': None,
-                'provider': obs_provider,
-                'model': obs_model,
-                'effort': obs_effort,
-                'type': 'run_metadata',
-                'timestamp': child_run.get('started_at') or child_run.get('created_at'),
-            }
-            mismatches = event_route_mismatches(meta_event, expected_route)
-            if mismatches:
-                _cancel_and_raise(meta_event, mismatches)
-            return {
-                'verified': False,
-                'status': 'metadata_only_pending_provider_event',
-                'child_run_id': child_run_id,
-                'child_status': child_status,
-                'first_provider_event': None,
-                'metadata_route': {
-                    'provider': obs_provider,
-                    'model': obs_model,
-                    'effort': obs_effort,
-                },
-                'observed_route': None,
-            }
-        return {
-            'verified': False,
-            'status': 'unverified_no_provider_event',
-            'child_run_id': child_run_id,
-            'child_status': child_status,
-            'first_provider_event': None,
-            'observed_route': None,
-        }
-
-    # Check ALL provider events (including node_start and failed events) via canonical route-event summary.
-    summary = summarize_route_events(events, expected_route)
-    if summary['mismatch'] is not None:
-        bad_ev, mismatches = summary['mismatch']
+    evaluation = evaluate_run_routing(child_run, log_text, expected_route)
+    if evaluation['mismatch'] is not None:
+        bad_ev, mismatches = evaluation['mismatch']
         _cancel_and_raise(bad_ev, mismatches)
 
-    return {
-        'verified': summary['verified'],
-        'status': summary['status'],
+    proof = {
+        'verified': evaluation['verified'],
+        'status': evaluation['status'],
         'child_run_id': child_run_id,
         'child_status': child_status,
-        'first_provider_event': summary['first_event'],
-        'events_checked': len(events),
-        'observed_route': summary['observed_route'],
+        'first_provider_event': evaluation['first_event'],
+        'observed_route': evaluation['observed_route'],
     }
+    if evaluation['metadata_route'] is not None:
+        proof['metadata_route'] = evaluation['metadata_route']
+    if evaluation['events_checked']:
+        proof['events_checked'] = evaluation['events_checked']
+    return proof

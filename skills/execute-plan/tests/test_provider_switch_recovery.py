@@ -926,5 +926,58 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
         self.assertFalse((sw_dir / 'launch.lock').exists())
         self.assertTrue((sw_dir / 'launch.json').is_file())
 
+    def test_launch_lock_race_detached_polling_post_wait_fail_and_claim_mutual_exclusion(self):
+        # 1. Verify #11: launch lock blocks fresh switch cleanly before claim or billable probe
+        env_root = self._init_parent_module()
+        with patch.dict(os.environ, env_root):
+            d.select()
+        runs = {ROOT_RUN: self._archon_run(ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home, status='failed', first_node='modules.implement', error='quota')}
+        ctx, _ = ps.inspect_switch(d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining', archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter)
+        args = ps.arguments('switch-provider', ['--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'lock race', '--probe'])
+        probes = []
+        with ps._try_launch_lock(d, ps._parent_launch_lock_path(self.gitdir, ROOT_RUN)):
+            with self.assertRaisesRegex(ValueError, 'already launching in another process'):
+                ps.execute_switch(d, args, archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+                                  probe_fn=lambda *a, **kw: probes.append(1) or {'probed': True, 'ok': True})
+        self.assertEqual(probes, [])
+        self.assertFalse((self.gitdir / ps.SWITCH_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.json').exists())
+
+        # 2. Detached multi-iteration polling transitions pending -> verified on second poll
+        child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+        polls = {'n': 0}
+        def _two_poll_logs(_id):
+            polls['n'] += 1
+            return '' if polls['n'] == 1 else self._ok_logs()(_id)
+        det_args = ps.arguments('switch-provider', ['--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'poll', '--detach'])
+        res_det = ps.execute_switch(
+            d, det_args, archon_fn=self._fake_archon(runs),
+            run_fn=self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child_art, status='running'),
+            adapter_inspector=_agy_ready_adapter, logs_fn=_two_poll_logs, poll_timeout=1.0, poll_interval=0.0,
+        )
+        self.assertEqual(polls['n'], 2)
+        self.assertEqual(res_det['status'], 'verified')
+
+        # 3. Cross-claim exclusion (mismatched token + require_unclaimed) & linked-mode mutual exclusion
+        bad_tok = pi.encode_token({'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'scope': 'remaining'}, 'f' * 64)
+        with self.assertRaisesRegex(ValueError, 'already has a provider switch'):
+            ps.execute_switch(d, ps.arguments('switch-provider', ['--run', ROOT_RUN, '--context', bad_tok, '--reason', 'dup']), archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter)
+        with self.assertRaisesRegex(ValueError, 'already has a provider switch'):
+            lr.require_unclaimed(self.gitdir, ROOT_RUN)
+        with patch.dict(os.environ, {**env_root, 'INPUTS_SWITCH': 'a' * 24, 'INPUTS_JUMP': 'b' * 24}):
+            with self.assertRaisesRegex(ValueError, 'cannot be combined'):
+                d.init()
+
+        # 4. Foreground post-wait non-zero exit raises ValueError while preserving claim
+        claim_p = self.gitdir / ps.SWITCH_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.json'
+        shutil.rmtree(self.gitdir / ps.SWITCH_DIR_NAME / json.loads(claim_p.read_text())['switch_id'], ignore_errors=True)
+        claim_p.unlink()
+        def _wait_err_run(cmd, **kw):
+            if cmd[:3] == ['archon', 'workflow', 'wait']:
+                return subprocess.CompletedProcess(cmd, 2, stdout='', stderr='wait failed')
+            return self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child_art, status='running')(cmd, **kw)
+        with self.assertRaisesRegex(ValueError, 'waiting for switched child run .* failed with code 2'):
+            ps.execute_switch(d, ps.arguments('switch-provider', ['--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'wait err']),
+                              archon_fn=self._fake_archon(runs), run_fn=_wait_err_run, adapter_inspector=_agy_ready_adapter, logs_fn=self._ok_logs())
+
 if __name__ == '__main__':
     unittest.main()

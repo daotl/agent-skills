@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import subprocess
 
+from provider_route import PEER_POLICY_REJECTION_REASONS
+
 
 PENDING = ('run', 'plan', 'startup', 'plan-round', 'plan-attempt', 'plan-start', 'recovery', 'replacement', 'plan-commit')
 DOWNSTREAM = ('partition-commit', 'partition', 'modules-state', 'scope', 'completed', 'skipped', 'jump', 'jump-commit', 'switch', 'implemented', 'verified', 'verification', 'clean', 'code-commit')
@@ -214,7 +216,8 @@ def context(d, failure=None):
                 semantic_report(d, report)
                 reason = recovery.get('reason')
                 d.require((reason in ('review incomplete or blocked',
-                          'review incomplete or blocked; inspect Archon output', 'outstanding plan findings; no changes applied')
+                          'review incomplete or blocked; inspect Archon output', 'outstanding plan findings; no changes applied',
+                          *PEER_POLICY_REJECTION_REASONS)
                           or (isinstance(reason, str) and reason.startswith('external review failed without usable receipt:')))
                           and isinstance(snapshot, dict) and 'decision_lines' in snapshot, 'not a semantic review stop')
                 origin = 'stopped plan review receipt'
