@@ -206,6 +206,41 @@ def require_unclaimed(gitdir, parent_run_id, *, ignore_switch_id=None):
             )
 
 
+def _clean_actor(raw, flag):
+    require(isinstance(raw, str), f'{flag} must be a string')
+    require(not any(ord(ch) < 32 or ord(ch) == 127 for ch in raw),
+            f'{flag} cannot contain control characters or newlines')
+    return pm.collapse(raw)
+
+
+def jump_actors(args):
+    """Validate linked-transition attribution: direct human (omitted or --authorized-by alone) or distinct on-behalf pair."""
+    auth, exec_by = args.authorized_by, args.executed_by
+    if auth is None and exec_by is None:
+        args.authorized_by = 'direct-human'
+        args.executed_by = 'direct-human'
+        args.execution = 'direct-human'
+        return
+    if auth is not None and exec_by is None:
+        clean_auth = _clean_actor(auth, '--authorized-by')
+        require(clean_auth and clean_auth != 'direct-human',
+                '--authorized-by must be a nonempty human name (omit it for anonymous direct-human)')
+        args.authorized_by = clean_auth
+        args.executed_by = clean_auth
+        args.execution = 'direct-human'
+        return
+    if auth is None and exec_by is not None:
+        raise ValueError('--executed-by requires --authorized-by HUMAN')
+    clean_auth = _clean_actor(auth, '--authorized-by')
+    clean_exec = _clean_actor(exec_by, '--executed-by')
+    require(clean_auth and clean_exec and clean_auth != clean_exec
+            and 'direct-human' not in (clean_auth, clean_exec),
+            'on-behalf execution requires distinct --authorized-by HUMAN and --executed-by AGENT')
+    args.authorized_by = clean_auth
+    args.executed_by = clean_exec
+    args.execution = 'on-behalf'
+
+
 def publish_claim(claim_path, claim_bytes, *, already_claimed_message):
     """Atomically create a parent-run claim without leaving a truncated file on crash."""
     with tempfile.TemporaryDirectory(dir=claim_path.parent) as tmp:
@@ -553,6 +588,59 @@ def validate_preserved_commits_and_config(d, plan, rev, part_base, current_base,
             f'preserved commits modify protected workflow/plan artifacts: {code_log}')
 
 
+def stage_and_claim_child_run(
+    d,
+    *,
+    root,
+    gitdir,
+    dir_name,
+    kind_label,
+    id_seed,
+    render_limits,
+    extra_nodes,
+    route,
+    parent_run_id,
+    build_record_fn,
+    build_claim_fn,
+    already_claimed_message,
+    env,
+    run_fn,
+    ensure_ascii=False,
+):
+    """Stage a pinned runtime, write record.json, rename into dir_name/<child_id>, and atomically publish the parent claim."""
+    child_id = hashlib.sha256(id_seed.encode('utf-8')).hexdigest()[:24]
+    child_dir = no_symlink_components(gitdir, Path(dir_name) / child_id)
+    require(not child_dir.exists(), f'{kind_label} {child_id} already exists')
+
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        staged_dir = Path(tmp) / 'staged'
+        staged_dir.mkdir()
+        wc.build_pinned_runtime(
+            d.HOME, d.TEMPLATES, d.WORKFLOWS, staged_dir / 'runtime', render_limits,
+            extra_nodes=extra_nodes, route=route, rewrite=True, env=env, run_fn=run_fn,
+        )
+
+        created_at = datetime.now(timezone.utc).isoformat()
+        record = build_record_fn(child_id, created_at)
+        (staged_dir / 'record.json').write_text(
+            json.dumps(record, indent=2, ensure_ascii=ensure_ascii),
+            encoding='utf-8',
+        )
+
+        claim_dir = no_symlink_components(gitdir, Path(dir_name) / 'by-parent')
+        claim_dir.mkdir(parents=True, exist_ok=True)
+        claim_path = claim_dir / f'{parent_run_id}.json'
+        claim_bytes = json.dumps(build_claim_fn(child_id, created_at)).encode('utf-8')
+
+        staged_dir.rename(child_dir)
+        try:
+            publish_claim(claim_path, claim_bytes, already_claimed_message=already_claimed_message)
+        except BaseException:
+            shutil.rmtree(child_dir, ignore_errors=True)
+            raise
+    return child_id, child_dir, claim_path
+
+
 def stage_and_dispatch_child_run(
     d,
     *,
@@ -586,38 +674,26 @@ def stage_and_dispatch_child_run(
             require(ctx['token'] == expected_context, context_mismatch_message)
 
         env = {**os.environ, 'ARCHON_TELEMETRY_DISABLED': '1'}
-        child_id = hashlib.sha256(id_seed_fn(ctx).encode('utf-8')).hexdigest()[:24]
-        child_dir = no_symlink_components(gitdir, Path(dir_name) / child_id)
-        require(not child_dir.exists(), f'{kind_label} {child_id} already exists')
-
         render_limits, extra_nodes = limits_fn(ctx)
         child_route = route_fn(ctx, state) if route_fn is not None else None
-        with tempfile.TemporaryDirectory(dir=root) as tmp:
-            staged_dir = Path(tmp) / 'staged'
-            staged_dir.mkdir()
-            wc.build_pinned_runtime(
-                d.HOME, d.TEMPLATES, d.WORKFLOWS, staged_dir / 'runtime', render_limits,
-                extra_nodes=extra_nodes, route=child_route, rewrite=True, env=env, run_fn=run_fn,
-            )
-
-            created_at = datetime.now(timezone.utc).isoformat()
-            record = build_record_fn(child_id, ctx, state, created_at)
-            (staged_dir / 'record.json').write_text(
-                json.dumps(record, indent=2, ensure_ascii=ensure_ascii),
-                encoding='utf-8',
-            )
-
-            claim_dir = no_symlink_components(gitdir, Path(dir_name) / 'by-parent')
-            claim_dir.mkdir(parents=True, exist_ok=True)
-            claim_path = claim_dir / f"{ctx['run_id']}.json"
-            claim_bytes = json.dumps(build_claim_fn(child_id, ctx, created_at)).encode('utf-8')
-
-            staged_dir.rename(child_dir)
-            try:
-                publish_claim(claim_path, claim_bytes, already_claimed_message=already_claimed_message)
-            except BaseException:
-                shutil.rmtree(child_dir, ignore_errors=True)
-                raise
+        child_id, child_dir, claim_path = stage_and_claim_child_run(
+            d,
+            root=root,
+            gitdir=gitdir,
+            dir_name=dir_name,
+            kind_label=kind_label,
+            id_seed=id_seed_fn(ctx),
+            render_limits=render_limits,
+            extra_nodes=extra_nodes,
+            route=child_route,
+            parent_run_id=ctx['run_id'],
+            build_record_fn=lambda cid, created_at: build_record_fn(cid, ctx, state, created_at),
+            build_claim_fn=lambda cid, created_at: build_claim_fn(cid, ctx, created_at),
+            already_claimed_message=already_claimed_message,
+            env=env,
+            run_fn=run_fn,
+            ensure_ascii=ensure_ascii,
+        )
 
         runtime = child_dir / 'runtime'
         runs_dir = state['runs_dir']

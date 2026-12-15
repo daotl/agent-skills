@@ -211,8 +211,8 @@ def _inspect_pre_partition_stage(d, pctx, *, plan_accepted_by_human):
             'first_unfinished_stage': 'size_modules',
             'active_scope': 'partition',
             'base_sha': reviewed_sha_for_sizing,
-            'current_budget': original_limits['plan_review'],
-            'used_rounds': _count_committed_plan_rounds(d, rev, head),
+            'current_budget': original_limits['code_review'],
+            'used_rounds': 0,
             'remaining_rounds': original_limits['code_review'],
             'required_stages': ['size_modules', 'implement', 'code_review', 'fix_code'],
             'reviewed_sha_for_sizing': reviewed_sha_for_sizing,
@@ -460,7 +460,7 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
         require(resume_cp is not None,
                 'dirty or uncertain implementation checkout; inspect with stage-status and run resume-stage before switching provider')
         preserved_stage_resume = resume_cp
-    elif isinstance(arts['stage-blocker'], dict) and arts['stage-blocker'].get('status') == 'blocked' and resume_cp is not None:
+    elif resume_cp is not None:
         preserved_stage_resume = resume_cp
     current_budget = pctx['original_limits']['code_review']
     return {

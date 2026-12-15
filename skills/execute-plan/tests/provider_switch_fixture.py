@@ -258,7 +258,8 @@ class ProviderSwitchTestBase(unittest.TestCase):
         return _call
 
     def _make_fake_dispatch(self, runs, child_run_id, child_artifacts, *, provider='agy', model='gemini-4-neon-high',
-                            effort='high', status='running', returncode=0, stdout_override=None, stderr_text=''):
+                            effort='high', status='running', returncode=0, stdout_override=None, stderr_text='',
+                            ai_configuration=None):
         def _fake_run(cmd, **kw):
             if cmd[:3] == ['archon', 'validate', 'workflows']:
                 return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
@@ -289,13 +290,14 @@ class ProviderSwitchTestBase(unittest.TestCase):
                 sw_id = next(v.split('=', 1)[1] for v in cmd if v.startswith('switch='))
                 sw_home = next(v.split('=', 1)[1] for v in cmd if v.startswith('home='))
                 child_artifacts.mkdir(parents=True, exist_ok=True)
+                # Preserve parent's unmutated global ai_configuration by default (matching Archon v0.19.0).
                 runs[child_run_id] = self._archon_run(
                     child_run_id,
                     artifacts=child_artifacts,
                     home=Path(sw_home),
                     status=status,
                     switch=sw_id,
-                    ai_configuration={'assistant': provider, 'assistants': {provider: {'model': model, 'effort': effort}}},
+                    ai_configuration=ai_configuration,
                 )
                 if stdout_override is not None:
                     out = stdout_override

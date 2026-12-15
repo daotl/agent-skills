@@ -205,8 +205,11 @@ def extract_provider_events_from_logs(log_text):
         model = row.get('model') or binding.get('model') or data.get('model')
         effort = (
             row.get('effort') or row.get('reasoning_effort') or row.get('model_reasoning_effort')
+            or row.get('reasoningEffort') or row.get('modelReasoningEffort')
             or binding.get('effort') or binding.get('reasoning_effort') or binding.get('model_reasoning_effort')
+            or binding.get('reasoningEffort') or binding.get('modelReasoningEffort')
             or data.get('effort') or data.get('reasoning_effort') or data.get('model_reasoning_effort')
+            or data.get('reasoningEffort') or data.get('modelReasoningEffort')
         )
         node_id = (
             row.get('node_id') or row.get('nodeId')
@@ -366,45 +369,26 @@ def ensure_child_terminal(child_run_id, child_status, *, archon_fn, run_fn, env)
 
 
 def evaluate_run_routing(run_doc, log_text, expected_route):
-    """Evaluate JSONL provider events (or static run metadata fallback) against expected_route."""
+    """Evaluate JSONL provider events (with diagnostic-only static run metadata) against expected_route."""
     events = extract_provider_events_from_logs(log_text)
     if not events:
-        # Static metadata can prove immediate misrouting, never positive provider-event execution.
+        # Archon v0.19.0 does not mirror workflow-YAML route overrides into metadata.ai_configuration;
+        # treat static metadata as diagnostic only and wait for actual JSONL provider execution events.
         obs_provider, obs_model, obs_effort = extract_ai_configuration_route(run_doc)
         if obs_provider or obs_model:
-            meta_event = {
-                'node_id': None,
+            meta_route = {
                 'provider': obs_provider,
                 'model': obs_model,
                 'effort': obs_effort,
-                'type': 'run_metadata',
-                'timestamp': (
-                    run_doc.get('started_at') or run_doc.get('created_at')
-                    if isinstance(run_doc, dict)
-                    else None
-                ),
             }
-            mismatches = event_route_mismatches(meta_event, expected_route)
-            if mismatches:
-                return {
-                    'mismatch': (meta_event, mismatches),
-                    'verified': False,
-                    'status': 'routing_mismatch',
-                    'first_event': meta_event,
-                    'metadata_route': None,
-                    'observed_route': None,
-                    'events_checked': 0,
-                }
+            meta_mismatches = event_route_mismatches(meta_route, expected_route)
             return {
                 'mismatch': None,
                 'verified': False,
                 'status': 'metadata_only_pending_provider_event',
                 'first_event': None,
-                'metadata_route': {
-                    'provider': obs_provider,
-                    'model': obs_model,
-                    'effort': obs_effort,
-                },
+                'metadata_route': meta_route,
+                'metadata_differs_from_expected': bool(meta_mismatches),
                 'observed_route': None,
                 'events_checked': 0,
             }
@@ -414,6 +398,7 @@ def evaluate_run_routing(run_doc, log_text, expected_route):
             'status': 'unverified_no_provider_event',
             'first_event': None,
             'metadata_route': None,
+            'metadata_differs_from_expected': False,
             'observed_route': None,
             'events_checked': 0,
         }
@@ -514,6 +499,8 @@ def verify_switch_routing(
     }
     if evaluation['metadata_route'] is not None:
         proof['metadata_route'] = evaluation['metadata_route']
+        if evaluation.get('metadata_differs_from_expected'):
+            proof['metadata_differs_from_expected'] = True
     if evaluation['events_checked']:
         proof['events_checked'] = evaluation['events_checked']
     return proof

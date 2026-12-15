@@ -460,7 +460,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             )
         self.assertTrue(claim_path.exists())
 
-        # 5. Crash-recovery retry on paused unverified child calls abandon, re-verifies terminal, and rolls back claim cleanly (#6 + #16)
+        # 5. Crash-recovery retry on paused child preserves zero-mismatch pause; mismatch calls abandon & rolls back
         runs[SWITCH_CHILD_RUN] = {**runs[SWITCH_CHILD_RUN], 'status': 'paused'}
         abandoned = []
 
@@ -471,16 +471,18 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
                 return subprocess.CompletedProcess(cmd, 0)
             raise AssertionError(f'unexpected cmd for paused child: {cmd}')
 
-        with self.assertRaisesRegex(ValueError, 'routing verification failed'):
+        res_paused = ps.execute_switch(
+            d, args_a, archon_fn=self._fake_archon(runs), run_fn=_abandon_ok_run,
+            adapter_inspector=_agy_ready_adapter, logs_fn=lambda _id: '',
+        )
+        self.assertEqual((res_paused['status'], abandoned, claim_path.exists()), ('paused', [], True))
+        with self.assertRaisesRegex(ValueError, 'routing error'):
             ps.execute_switch(
-                d, args_a,
-                archon_fn=self._fake_archon(runs),
-                run_fn=_abandon_ok_run,
+                d, args_a, archon_fn=self._fake_archon(runs), run_fn=_abandon_ok_run,
                 adapter_inspector=_agy_ready_adapter,
-                logs_fn=lambda _id: '',
+                logs_fn=self._ok_logs(provider='pi', model='openai/gpt-6.3-astra', effort='medium'),
             )
-        self.assertEqual(abandoned, [SWITCH_CHILD_RUN])
-        self.assertFalse(claim_path.exists())
+        self.assertEqual((abandoned, claim_path.exists()), ([SWITCH_CHILD_RUN], False))
 
         # 6. Fresh detached launch with metadata_only_pending_provider_event succeeds as pending_routing_verification (#8)
         runs.pop(SWITCH_CHILD_RUN, None)
@@ -609,22 +611,18 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             '2026-12-16T04:05:06Z',
         )
 
-        # 4. Shared extract_ai_configuration_route handles default_assistant, single-assistant, and model_reasoning_effort (#15)
+        # 4. Shared extract_ai_configuration_route parses static metadata diagnostically; real JSONL mismatch cancels
         meta_run = {
             'id': SWITCH_CHILD_RUN, 'status': 'cancelled',
-            'metadata': {
-                'ai_configuration': {
-                    'assistants': {'pi': {'model': 'openai/gpt-6.3-astra', 'model_reasoning_effort': 'medium'}},
-                },
-            },
+            'metadata': {'ai_configuration': {'assistants': {'pi': {'model': 'openai/gpt-6.3-astra', 'model_reasoning_effort': 'medium'}}}},
         }
         self.assertEqual(pr.extract_ai_configuration_route(meta_run), ('pi', 'openai/gpt-6.3-astra', 'medium'))
+        meta_proof = prout.verify_switch_routing(SWITCH_CHILD_RUN, new_r, old_r, archon_fn=lambda *a: meta_run, logs_fn=lambda _id: '')
+        self.assertEqual((meta_proof['verified'], meta_proof['status'], meta_proof['metadata_differs_from_expected']),
+                         (False, 'metadata_only_pending_provider_event', True))
         with self.assertRaisesRegex(ValueError, 'routing error'):
-            prout.verify_switch_routing(
-                SWITCH_CHILD_RUN, new_r, old_r,
-                archon_fn=lambda *a: meta_run,
-                logs_fn=lambda _id: '',
-            )
+            prout.verify_switch_routing(SWITCH_CHILD_RUN, new_r, old_r, archon_fn=lambda *a: meta_run,
+                                        logs_fn=self._ok_logs(provider='pi', model='openai/gpt-6.3-astra', effort='medium'))
 
         # 5. locate_child_run non-JSON fallbacks and nested JSONL parser (#21)
         sw_dir = self.root / 'locate_sw'

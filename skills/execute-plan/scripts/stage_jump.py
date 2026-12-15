@@ -31,41 +31,8 @@ import workflow_config as wc
 
 JUMP_DIR_NAME = lr.JUMP_DIR_NAME
 SKIPPED_STATUS = pm.SKIPPED_STATUS
-
-
-def _clean_actor(raw, flag):
-    require(isinstance(raw, str), f'{flag} must be a string')
-    require(not any(ord(ch) < 32 or ord(ch) == 127 for ch in raw),
-            f'{flag} cannot contain control characters or newlines')
-    return pm.collapse(raw)
-
-
-def jump_actors(args):
-    """Validate jump attribution: direct human (omitted or --authorized-by alone) or distinct on-behalf pair."""
-    auth, exec_by = args.authorized_by, args.executed_by
-    if auth is None and exec_by is None:
-        args.authorized_by = 'direct-human'
-        args.executed_by = 'direct-human'
-        args.execution = 'direct-human'
-        return
-    if auth is not None and exec_by is None:
-        clean_auth = _clean_actor(auth, '--authorized-by')
-        require(clean_auth and clean_auth != 'direct-human',
-                '--authorized-by must be a nonempty human name (omit it for anonymous direct-human)')
-        args.authorized_by = clean_auth
-        args.executed_by = clean_auth
-        args.execution = 'direct-human'
-        return
-    if auth is None and exec_by is not None:
-        raise ValueError('--executed-by requires --authorized-by HUMAN')
-    clean_auth = _clean_actor(auth, '--authorized-by')
-    clean_exec = _clean_actor(exec_by, '--executed-by')
-    require(clean_auth and clean_exec and clean_auth != clean_exec
-            and 'direct-human' not in (clean_auth, clean_exec),
-            'on-behalf execution requires distinct --authorized-by HUMAN and --executed-by AGENT')
-    args.authorized_by = clean_auth
-    args.executed_by = clean_exec
-    args.execution = 'on-behalf'
+_clean_actor = lr._clean_actor
+jump_actors = lr.jump_actors
 
 
 def arguments(command, argv):
