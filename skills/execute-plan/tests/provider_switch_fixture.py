@@ -624,3 +624,92 @@ class ProviderSwitchTestBase(unittest.TestCase):
             status='failed', first_node=failed_node, error='insufficient_quota', switch=sw_id,
         )
         return ctx, res, child_art, sw_rt
+
+    def _assert_pre_partition_non_ancestor_head_rejected(self):
+        """Verify both inspect_switch and seed_switch reject rewound and divergent pre-partition HEADs."""
+        earlier_rev = self.approved_rev
+        os.chdir(self.repo)
+        self.plan.write_text(self.plan.read_text(encoding='utf-8') + 'approved v2\n', encoding='utf-8')
+        d.git('add', str(self.plan))
+        d.git('commit', '-qm', 'approve v2')
+        approved_v2 = d.head()
+
+        d.git('checkout', '-q', '--detach', earlier_rev)
+        self.plan.write_text(self.plan.read_text(encoding='utf-8') + 'divergent plan\n', encoding='utf-8')
+        plan_log = self.plan.with_name(self.plan.stem + '-review.md')
+        plan_log.write_text('# divergent journal\n', encoding='utf-8')
+        d.git('add', str(self.plan), str(plan_log))
+        d.git('commit', '-qm', 'divergent plan and journal only')
+        divergent_rev = d.head()
+        d.git('checkout', '-q', 'main')
+
+        branch2 = d.branch(self.plan, approved_v2)
+        ws2 = self.root / 'repo-execute-plan-runs' / branch2.split('/')[1]
+        d.git('worktree', 'add', '-qb', branch2, str(ws2), approved_v2)
+        os.chdir(ws2)
+
+        self.approved_rev = approved_v2
+        self.branch = branch2
+        self.ws = ws2
+        self.gitdir = Path(d.git('rev-parse', '--path-format=absolute', '--absolute-git-dir')).resolve()
+        self.parent_home = self.gitdir / 'execute-plan-runtime'
+        self._install_runtime(self.parent_home, {'plan_review': 10, 'code_review': 20, 'final_review': 20})
+
+        env_root = dict(
+            os.environ, ARTIFACTS_DIR=str(self.parent_artifacts),
+            INPUTS_REV=approved_v2, INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(self.parent_home),
+        )
+        with patch.dict(os.environ, env_root):
+            d.init()
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='failed', first_node='review_plan.plan_receipt', error='insufficient_quota',
+            ),
+        }
+
+        for label, bad_head in (('rewound', earlier_rev), ('divergent', divergent_rev)):
+            d.git('reset', '-q', '--hard', bad_head)
+            with self.subTest(stage='inspect_switch', case=label):
+                with self.assertRaisesRegex(ValueError, 'not a descendant of approved revision'):
+                    ps.inspect_switch(
+                        d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+                        archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+                    )
+
+        d.git('reset', '-q', '--hard', approved_v2)
+        ctx, _ = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        args = ps.arguments('switch-provider', ['--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'ancestry'])
+        child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+        child_art.mkdir(parents=True, exist_ok=True)
+        res = ps.execute_switch(
+            d, args, archon_fn=self._fake_archon(runs),
+            run_fn=self._make_fake_dispatch(
+                runs, SWITCH_CHILD_RUN, child_art, provider='agy', model='gemini-4-neon-high', effort='high',
+            ),
+            adapter_inspector=_agy_ready_adapter,
+            logs_fn=self._ok_logs(provider='agy', model='gemini-4-neon-high', effort='high'),
+        )
+        sw_id = res['switch_id']
+        sw_dir = self.gitdir / ps.SWITCH_DIR_NAME / sw_id
+        sw_rt = sw_dir / 'runtime'
+        rec_path = sw_dir / 'record.json'
+        rec = json.loads(rec_path.read_text(encoding='utf-8'))
+
+        for label, bad_head in (('rewound', earlier_rev), ('divergent', divergent_rev)):
+            d.git('reset', '-q', '--hard', bad_head)
+            rec['head'] = bad_head
+            rec_path.write_text(json.dumps(rec, indent=2), encoding='utf-8')
+            env_child = dict(
+                os.environ, ARTIFACTS_DIR=str(child_art),
+                INPUTS_REV=approved_v2, INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(sw_rt), INPUTS_SWITCH=sw_id,
+            )
+            with self.subTest(stage='seed_switch', case=label):
+                with patch.dict(os.environ, env_child), patch.object(d, 'HOME', sw_rt):
+                    with self.assertRaisesRegex(ValueError, 'not a descendant of approved revision'):
+                        ps.seed_switch(d, self.plan, approved_v2, sw_id)
+                self.assertFalse((sw_dir / 'claimed-run.json').exists())
+                self.assertFalse((child_art / 'execute-plan-switch.json').exists())

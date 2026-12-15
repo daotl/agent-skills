@@ -914,6 +914,7 @@ def seed_switch(d, plan, rev, switch_id):
             'provider switch record does not match the approved plan or branch')
     require(d.git('branch', '--show-current') == record['branch'], 'not on the expected switch branch')
     require(d.head() == record['head'], 'switch HEAD no longer matches the authorized commit')
+    lr.require_approved_ancestor(d, rev, record['head'])
     lr.require_config_unchanged(d, rev, record['head'])
 
     if record.get('partition') is not None:

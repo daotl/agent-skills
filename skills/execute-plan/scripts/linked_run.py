@@ -546,6 +546,16 @@ def trusted_code_log_blob(d, artifacts, plan, active_scope, current_base, head, 
     return _git_blob_oid(baseline_treeish, code_log)
 
 
+def require_approved_ancestor(d, rev, head):
+    """Verify HEAD is descended from the approved revision."""
+    try:
+        d.git('merge-base', '--is-ancestor', rev, head)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(
+            f'HEAD {str(head)[:12]} is not a descendant of approved revision {str(rev)[:12]}; inspect the checkout'
+        ) from exc
+
+
 def require_config_unchanged(d, rev, head):
     """Verify committed and working execute-plan config match the approved revision."""
     trusted_cfg = d.committed_config(rev)

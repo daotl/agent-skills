@@ -639,6 +639,7 @@ def inspect_switch(
     require(plan_art == str(plan), 'parent plan artifact disagrees with run inputs')
 
     head = d.head()
+    lr.require_approved_ancestor(d, rev, head)
     lr.check_no_pending_commit_intent(artifacts, head, action_label='switching provider')
 
     root_run_id, original_limits, stored_parent = lr.validate_parent_chain(

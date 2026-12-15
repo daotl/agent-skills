@@ -976,5 +976,9 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             self.assertIsNotNone(env_home)
             self.assertNotEqual(env_home, str(self.archon_root))
 
+    def test_pre_partition_switch_rejects_rewound_or_divergent_head(self):
+        self._assert_pre_partition_non_ancestor_head_rejected()
+
+
 if __name__ == '__main__':
     unittest.main()
