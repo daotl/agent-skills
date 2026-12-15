@@ -220,7 +220,7 @@ def is_underspecified_generic_router(route_dict):
     if not (vendors or families or bare):
         return False
     return (
-        bool(vendors)
+        (bool(vendors) or bool(bare))
         and all(_is_generic_router_name(v) for v in vendors)
         and not families
         and (not bare or all(_is_generic_router_name(b) for b in bare))
@@ -456,7 +456,9 @@ def evaluate_review_evidence(
             continue
 
         status = entry.get('status')
-        orig_route = entry.get('route') if isinstance(entry.get('route'), dict) else dict(old_route)
+        is_peer = entry.get('is_independent_peer') is True
+        raw_route = entry.get('route')
+        orig_route = raw_route if isinstance(raw_route, dict) else (None if is_peer else dict(old_route))
         binding = entry.get('input_binding') if isinstance(entry.get('input_binding'), dict) else {}
         role_matches = top_matches and (
             not binding
@@ -492,14 +494,27 @@ def evaluate_review_evidence(
                 'target_route': dict(target_route),
             })
             continue
-        if entry.get('is_independent_peer') is True and routes_coincide(new_route, orig_route):
-            rerun.append({
-                'role': role_name,
-                'reason': 'peer_coincides_with_new_primary_route',
-                'prior_route': orig_route,
-                'target_route': dict(target_route),
-            })
-            continue
+        if is_peer:
+            if (
+                not isinstance(raw_route, dict)
+                or not any(_route_fingerprints(raw_route))
+                or is_underspecified_generic_router(raw_route)
+            ):
+                rerun.append({
+                    'role': role_name,
+                    'reason': 'peer_route_unverifiable',
+                    'prior_route': orig_route,
+                    'target_route': dict(target_route),
+                })
+                continue
+            if routes_coincide(new_route, raw_route):
+                rerun.append({
+                    'role': role_name,
+                    'reason': 'peer_coincides_with_new_primary_route',
+                    'prior_route': orig_route,
+                    'target_route': dict(target_route),
+                })
+                continue
 
         reusable.append({
             'role': role_name,

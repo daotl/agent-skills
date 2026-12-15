@@ -937,6 +937,45 @@ class ProviderSwitchLifecycleTests(ProviderSwitchTestBase):
         self.assertFalse(elig_pi_dash['independent'])
         self.assertTrue(elig_pi_dash['coincides_with_primary'])
 
+    def test_unverifiable_peer_evidence_and_model_only_generic_routers_fail_closed(self):
+        """R9 #1 & #2: Independent peer reuse requires verifiable non-generic route; model-only generic routers rejected."""
+        old_route = {'provider': 'openai', 'model': 'gpt-6.3-astra'}
+        new_route = {'provider': 'agy', 'model': 'gemini-4-neon-high'}
+        roles = [
+            {'role': 'peer_omitted', 'status': 'completed', 'is_independent_peer': True},
+            {'role': 'peer_nondict', 'status': 'completed', 'route': 'claude/claude-opus-4', 'is_independent_peer': True},
+            {'role': 'peer_delim', 'status': 'completed', 'route': {'provider': '/', 'model': '///'}, 'is_independent_peer': True},
+            {'role': 'peer_generic', 'status': 'completed', 'route': {'provider': None, 'model': 'pi'}, 'is_independent_peer': True},
+            {'role': 'peer_same', 'status': 'completed', 'route': {'provider': 'agy', 'model': 'gemini-4-neon-high'}, 'is_independent_peer': True},
+            {'role': 'peer_valid', 'status': 'completed', 'route': {'provider': 'claude', 'model': 'claude-opus-4'}, 'is_independent_peer': True},
+        ]
+        ev = pr.evaluate_review_evidence(
+            {'kind': 'code', 'scope': 'U1', 'base': 'b1', 'head': 'h1', 'patch_sha256': 'p1', 'roles': roles},
+            expected_kind='code', expected_scope='U1', expected_base='b1', expected_head='h1',
+            expected_patch_sha256='p1', old_route=old_route, new_route=new_route,
+        )
+        self.assertEqual([r['role'] for r in ev['reusable_roles']], ['peer_valid'])
+        reasons = {r['role']: r['reason'] for r in ev['rerun_roles']}
+        for role in ('peer_omitted', 'peer_nondict', 'peer_delim', 'peer_generic'):
+            self.assertEqual(reasons[role], 'peer_route_unverifiable')
+        self.assertEqual(reasons['peer_same'], 'peer_coincides_with_new_primary_route')
+
+        for generic in (
+            {'provider': None, 'model': 'pi'},
+            {'provider': '///', 'model': 'custom'},
+            {'provider': None, 'model': 'pi-cli'},
+        ):
+            with self.subTest(generic=generic):
+                self.assertTrue(pr.is_underspecified_generic_router(generic))
+                self.assertTrue(pr.routes_coincide(new_route, generic))
+                elig = pr.assess_peer_eligibility(new_route, ce_peer={**generic, 'require_independent_peer': True})
+                self.assertEqual(elig['status'], 'blocked_independent_required')
+                self.assertFalse(elig['independent'])
+                self.assertTrue(elig['coincides_with_primary'])
+                elig_soft = pr.assess_peer_eligibility(new_route, ce_peer={**generic, 'require_independent_peer': False})
+                self.assertEqual(elig_soft['status'], 'reassess_required')
+        self.assertFalse(pr.is_underspecified_generic_router({'provider': None, 'model': 'deepseek-r1'}))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -237,7 +237,7 @@ def _inspect_and_verify_switch_token(
 
 def _rollback_switch_claim(d, gitdir, claim_path, switch_dir, *, expected_head=None,
                            expected_wt_digest=None, base_sha=None, artifacts_dir=None,
-                           plan_str=None, rev=None):
+                           plan_str=None, rev=None, allow_claimed_rollback=False):
     """Remove claim_path and switch_dir when no child run mutated the checkout."""
     if expected_head is not None and expected_wt_digest is not None:
         env_keys = ('ARTIFACTS_DIR', 'INPUTS_PLAN', 'INPUTS_REV')
@@ -269,6 +269,8 @@ def _rollback_switch_claim(d, gitdir, claim_path, switch_dir, *, expected_head=N
                 else:
                     os.environ[k] = v
     with lr.child_run_lock(d, gitdir):
+        if not allow_claimed_rollback and (switch_dir / 'claimed-run.json').exists():
+            return False
         claim_path.unlink(missing_ok=True)
         shutil.rmtree(switch_dir, ignore_errors=True)
     return True
@@ -308,8 +310,7 @@ def _rollback_or_mark_launch(
             expected_wt_digest=expected_wt_digest,
             base_sha=base_sha,
             artifacts_dir=artifacts_dir,
-            plan_str=plan_str,
-            rev=rev,
+            plan_str=plan_str, rev=rev, allow_claimed_rollback=allow_claimed_rollback,
         )
         if rolled_back:
             return True
@@ -554,8 +555,6 @@ def _launch_and_verify_switch(
     try:
         proc = call_run(run_cmd, **run_kwargs)
     except (OSError, subprocess.SubprocessError) as exc:
-        claimed = (switch_dir / 'claimed-run.json').exists()
-        after_runs = {p.name for p in runs_dir.iterdir()} if runs_dir.is_dir() else set()
         located_id = None
         lookup_failed = False
         if isinstance(exc, subprocess.SubprocessError):
@@ -569,8 +568,11 @@ def _launch_and_verify_switch(
                 lookup_failed = True
         if located_id is not None:
             _persist_launch_marker(switch_dir, switch_id, ctx['run_id'], located_id, recovered=recovering_pending)
-        elif not lookup_failed and not claimed and after_runs <= before_runs:
-            _rollback_switch_claim(d, gitdir, claim_path, switch_dir)
+        elif not lookup_failed:
+            claimed = (switch_dir / 'claimed-run.json').exists()
+            after_runs = {p.name for p in runs_dir.iterdir()} if runs_dir.is_dir() else set()
+            if not claimed and after_runs <= before_runs:
+                _rollback_switch_claim(d, gitdir, claim_path, switch_dir)
         raise
 
     stdout_text = proc.stdout if isinstance(getattr(proc, 'stdout', None), str) else ''
