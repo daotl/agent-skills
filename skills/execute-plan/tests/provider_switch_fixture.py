@@ -13,6 +13,7 @@ from fixture_env import isolate_fixture_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d
+import provider_inspect as pi
 import provider_switch as ps
 import stage_jump as sj
 import workflow_config as wc
@@ -271,6 +272,19 @@ class ProviderSwitchTestBase(unittest.TestCase):
                 if rid in runs:
                     runs[rid] = {**runs[rid], 'status': 'cancelled'}
                 return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'wait']:
+                rid = cmd[3]
+                if rid in runs and runs[rid].get('status') in ('running', 'pending', 'queued'):
+                    runs[rid] = {**runs[rid], 'status': 'completed', 'completed_at': '2026-12-14T11:05:00.000Z'}
+                final_status = runs[rid]['status'] if rid in runs else 'completed'
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    stdout=json.dumps({
+                        'ok': True, 'action': 'wait', 'runId': rid, 'result': 'attention',
+                        'attention': {'kind': 'terminal', 'runId': rid, 'status': final_status},
+                    }),
+                    stderr='',
+                )
             if cmd[:3] == ['archon', 'workflow', 'run']:
                 sw_id = next(v.split('=', 1)[1] for v in cmd if v.startswith('switch='))
                 sw_home = next(v.split('=', 1)[1] for v in cmd if v.startswith('home='))
@@ -399,7 +413,7 @@ class ProviderSwitchTestBase(unittest.TestCase):
                 self.assertEqual(d.finish('code', c_sha, rep, f'fixed round {i}'), 'again')
 
             r16_head = d.begin('code')
-            patch_sha = ps.compute_authoritative_patch_digest(d, u5_base, r16_head)
+            patch_sha = pi.compute_authoritative_patch_digest(d, u5_base, r16_head)
             partial_roles = []
             for idx in range(1, 5):
                 partial_roles.append({

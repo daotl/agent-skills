@@ -86,11 +86,6 @@ def used(receipt):
     return [' '.join(x.split()) for x in names if x.strip()]
 
 
-def _active_route_context():
-    """Return active switched/inherited (route, peer_eligibility, lineage) from run artifacts, or (None, {}, {})."""
-    return pr.active_route_context(sys.modules[__name__])
-
-
 def versions(kind, scope, report):
     lines = [f'Versions: execute-plan {version()}', 'Review skills: ' + ('; '.join(used(report)) or 'none reported')]
     if kind == 'code' and file_for('implemented').exists() and load('implemented')[0] == scope:
@@ -876,11 +871,6 @@ def _has_switched_fix_shortcut(ctx, *, expected_resume_mode=None):
     )
 
 
-def _preserved_pre_switch_fix_route_context(reviewed, report):
-    """Return historical (route, peer_elig, require_peer_id) iff report is an exact preserved pre-switch fix-receipt."""
-    return pr.preserved_pre_switch_fix_route_context(sys.modules[__name__], reviewed, report)
-
-
 def final_scope():
     require_branch()
     partition = load('partition')
@@ -1271,7 +1261,7 @@ def recovery_context(action=None, *, allow_code_fixes=False):
             review_patch(scope['base'], record['sha'], write=True)
             return None
         context.append(review_patch(scope['base'], record['sha']))
-    active_route, _, _ = _active_route_context()
+    active_route, _, _ = pr.active_route_context(sys.modules[__name__])
     if active_route is not None:
         context.append({'execution_route': active_route})
     return hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
@@ -1485,36 +1475,7 @@ def validate_report(report, *, route_context=None):
     if ext is not None and ext['status'] == 'failed':
         detail = (ext.get('failure_reason') or '').strip() or ext.get('failure_class') or 'unknown reason'
         raise ValueError(f'external review failed without usable receipt: {detail}')
-    if route_context is None:
-        active_route, peer_elig, _ = _active_route_context()
-        require_peer_id = True
-    else:
-        active_route, peer_elig, require_peer_id = route_context
-    if active_route is not None or peer_elig:
-        if peer_elig.get('require_independent_peer'):
-            require(
-                ext is not None and ext['status'] == 'completed',
-                'independent cross-model coverage is mandatory; external_review must complete with an independent peer '
-                '(omitted, not_run, and local_fallback cannot satisfy strict peer policy)',
-            )
-        if ext is not None and ext['status'] == 'completed' and isinstance(active_route, dict):
-            has_peer_id = bool(
-                (isinstance(ext.get('provider'), str) and ext['provider'].strip())
-                or (isinstance(ext.get('route'), str) and ext['route'].strip())
-            )
-            if require_peer_id:
-                require(
-                    has_peer_id,
-                    'completed external_review during a switched run must identify peer provider or route to verify independence',
-                )
-            if has_peer_id:
-                peer_desc = {'provider': ext.get('provider'), 'route': ext.get('route')}
-                require(not pr.routes_coincide(active_route, peer_desc),
-                        'external review cannot be marked completed when peer coincides with active execution route; '
-                        'use a genuinely independent peer or record local_fallback/failed')
-        elif ext is not None and ext['status'] == 'local_fallback':
-            require(not peer_elig.get('require_independent_peer'),
-                    'independent cross-model coverage is mandatory; local_fallback cannot satisfy strict peer policy')
+    pr.validate_switched_external_review(sys.modules[__name__], ext, route_context=route_context)
     require(not any(report.get(k) for k in ('missing_tasks', 'decisions', 'prerequisites')),
             'review incomplete or blocked')
     require(report.get('coverage_complete') is True and report.get('blockers') == [], 'review incomplete or blocked; inspect Archon output')
@@ -1711,7 +1672,7 @@ def finish(kind, reviewed, report, evidence=None):
     if kind == 'plan' and (pending_review('plan') or '_recovery_token' in report):
         require(pending_review('plan') and report == recovered_report(),
                 'plan receipt differs from current recovery review')
-    route_ctx = _preserved_pre_switch_fix_route_context(reviewed, report) if kind == 'code' else None
+    route_ctx = pr.preserved_pre_switch_fix_route_context(sys.modules[__name__], reviewed, report) if kind == 'code' else None
     items, summary = validate_report(report, route_context=route_ctx)
     plan = Path(load('plan'))
     scope = 'plan' if kind == 'plan' else load('scope')['scope']

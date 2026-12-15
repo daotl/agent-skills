@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d
 import implement_context as ic
 import linked_run as lr
+import provider_inspect as pi
 import provider_switch as ps
 import review_continuation as rc_cont
 import run_watch as rw
@@ -99,27 +100,9 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
         child_artifacts = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
 
         def _fake_run(cmd, **kwargs):
-            if cmd[:3] == ['archon', 'validate', 'workflows']:
-                return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
             if cmd[:3] == ['archon', 'workflow', 'run']:
                 dispatched['cmd'] = cmd
-                # Extract switch id and runtime from cmd
-                sw_id = next(v.split('=', 1)[1] for v in cmd if v.startswith('switch='))
-                sw_home = next(v.split('=', 1)[1] for v in cmd if v.startswith('home='))
-                child_artifacts.mkdir(parents=True, exist_ok=True)
-                runs[SWITCH_CHILD_RUN] = self._archon_run(
-                    SWITCH_CHILD_RUN,
-                    artifacts=child_artifacts,
-                    home=Path(sw_home),
-                    status='running',
-                    switch=sw_id,
-                    ai_configuration={
-                        'assistant': 'agy',
-                        'assistants': {'agy': {'model': 'gemini-4-neon-high', 'effort': 'high'}},
-                    },
-                )
-                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'runId': SWITCH_CHILD_RUN}), stderr='')
-            return subprocess.run(cmd, **kwargs)
+            return self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child_artifacts)(cmd, **kwargs)
 
         def _fake_logs(run_id):
             self.assertEqual(run_id, SWITCH_CHILD_RUN)
@@ -254,7 +237,7 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
         self.assertFalse((self.gitdir / ps.SWITCH_DIR_NAME).exists())
 
         # Attempting switch-provider with a forged token when preflight fails must refuse cleanly
-        forged_tok = ps.encode_token(
+        forged_tok = pi.encode_token(
             {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'scope': 'remaining'},
             'a' * 64,
         )
@@ -414,22 +397,13 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
         release = threading.Event()
 
         def _slow_launch(cmd, **kw):
-            if cmd[:3] == ['archon', 'validate', 'workflows']:
-                return subprocess.CompletedProcess(cmd, 0)
             if cmd[:3] == ['archon', 'workflow', 'run']:
                 launch_count['count'] += 1
                 barrier.set()
                 release.wait(timeout=5)
-                sw_id = next(v.split('=', 1)[1] for v in cmd if v.startswith('switch='))
-                sw_home = next(v.split('=', 1)[1] for v in cmd if v.startswith('home='))
-                child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
-                child_art.mkdir(parents=True, exist_ok=True)
-                runs[SWITCH_CHILD_RUN] = self._archon_run(
-                    SWITCH_CHILD_RUN, artifacts=child_art, home=Path(sw_home), status='running', switch=sw_id,
-                    ai_configuration={'assistant': 'agy', 'assistants': {'agy': {'model': 'gemini-4-neon-high', 'effort': 'high'}}},
-                )
-                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'runId': SWITCH_CHILD_RUN}), stderr='')
-            return subprocess.run(cmd, **kw)
+            return self._make_fake_dispatch(
+                runs, SWITCH_CHILD_RUN, self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN,
+            )(cmd, **kw)
 
         def _ok_logs(_run_id):
             return json.dumps({
@@ -497,22 +471,10 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
         ])
         child_artifacts = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
 
-        def _run_ok(cmd, **kw):
-            if cmd[:3] == ['archon', 'validate', 'workflows']:
-                return subprocess.CompletedProcess(cmd, 0)
-            if cmd[:3] == ['archon', 'workflow', 'run']:
-                sw_id = next(v.split('=', 1)[1] for v in cmd if v.startswith('switch='))
-                sw_home = next(v.split('=', 1)[1] for v in cmd if v.startswith('home='))
-                child_artifacts.mkdir(parents=True, exist_ok=True)
-                runs[SWITCH_CHILD_RUN] = self._archon_run(
-                    SWITCH_CHILD_RUN, artifacts=child_artifacts, home=Path(sw_home), status='running', switch=sw_id,
-                    ai_configuration={'assistant': 'agy', 'assistants': {'agy': {'model': 'gemini-4-neon-high', 'effort': 'high'}}},
-                )
-                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'runId': SWITCH_CHILD_RUN}), stderr='')
-            return subprocess.run(cmd, **kw)
-
         res = ps.execute_switch(
-            d, args, archon_fn=self._fake_archon(runs), run_fn=_run_ok, adapter_inspector=_agy_ready_adapter,
+            d, args, archon_fn=self._fake_archon(runs),
+            run_fn=self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child_artifacts),
+            adapter_inspector=_agy_ready_adapter,
             logs_fn=lambda _id: json.dumps({'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'ok': True}) + '\n',
         )
         sw_id = res['switch_id']
@@ -650,22 +612,10 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
         ])
         child_artifacts = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
 
-        def _run_ok(cmd, **kw):
-            if cmd[:3] == ['archon', 'validate', 'workflows']:
-                return subprocess.CompletedProcess(cmd, 0)
-            if cmd[:3] == ['archon', 'workflow', 'run']:
-                sw_id = next(v.split('=', 1)[1] for v in cmd if v.startswith('switch='))
-                sw_home = next(v.split('=', 1)[1] for v in cmd if v.startswith('home='))
-                child_artifacts.mkdir(parents=True, exist_ok=True)
-                runs[SWITCH_CHILD_RUN] = self._archon_run(
-                    SWITCH_CHILD_RUN, artifacts=child_artifacts, home=Path(sw_home), status='running', switch=sw_id,
-                    ai_configuration={'assistant': 'agy', 'assistants': {'agy': {'model': 'gemini-4-neon-high', 'effort': 'high'}}},
-                )
-                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'runId': SWITCH_CHILD_RUN}), stderr='')
-            return subprocess.run(cmd, **kw)
-
         res = ps.execute_switch(
-            d, args, archon_fn=self._fake_archon(runs), run_fn=_run_ok, adapter_inspector=_agy_ready_adapter,
+            d, args, archon_fn=self._fake_archon(runs),
+            run_fn=self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child_artifacts),
+            adapter_inspector=_agy_ready_adapter,
             logs_fn=lambda _id: json.dumps({'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'ok': True}) + '\n',
         )
         # Repo config and second project untouched
@@ -760,22 +710,10 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
         args = ps.arguments('switch-provider', ['--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'resume fix on gemini'])
         child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
 
-        def _run_ok(cmd, **kw):
-            if cmd[:3] == ['archon', 'validate', 'workflows']:
-                return subprocess.CompletedProcess(cmd, 0)
-            if cmd[:3] == ['archon', 'workflow', 'run']:
-                sw_id = next(v.split('=', 1)[1] for v in cmd if v.startswith('switch='))
-                sw_home = next(v.split('=', 1)[1] for v in cmd if v.startswith('home='))
-                child_art.mkdir(parents=True, exist_ok=True)
-                runs[SWITCH_CHILD_RUN] = self._archon_run(
-                    SWITCH_CHILD_RUN, artifacts=child_art, home=Path(sw_home), status='running', switch=sw_id,
-                    ai_configuration={'assistant': 'agy', 'assistants': {'agy': {'model': 'gemini-4-neon-high', 'effort': 'high'}}},
-                )
-                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({'runId': SWITCH_CHILD_RUN}), stderr='')
-            return subprocess.run(cmd, **kw)
-
         res = ps.execute_switch(
-            d, args, archon_fn=self._fake_archon(runs), run_fn=_run_ok, adapter_inspector=_agy_ready_adapter,
+            d, args, archon_fn=self._fake_archon(runs),
+            run_fn=self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child_art),
+            adapter_inspector=_agy_ready_adapter,
             logs_fn=lambda _id: json.dumps({'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'ok': True}) + '\n',
         )
         sw_id = res['switch_id']

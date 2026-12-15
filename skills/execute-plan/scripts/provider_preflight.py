@@ -10,10 +10,13 @@ import tempfile
 from acceptance_cli import require
 import linked_run as lr
 from provider_routing import (
-    _TERMINAL_RUN_STATUSES,
-    _TRANSCRIPT_UUID_RE,
-    _UUID_RE,
-    _extract_provider_events_from_logs,
+    TERMINAL_RUN_STATUSES,
+    UUID_RE,
+    extract_provider_events_from_logs,
+    fetch_workflow_logs,
+    parse_run_id_from_output,
+    stop_archon_run,
+    summarize_route_events,
 )
 import run_watch as rw
 import workflow_config as wc
@@ -63,7 +66,7 @@ _PROBE_SKIP_EXTENSIONS = frozenset({
 _MAX_PROBE_CONFIG_BYTES = 1024 * 1024
 
 
-def _extract_reset_time(run, texts):
+def extract_reset_time(run, texts):
     """Return provider-supplied reset time ONLY when explicitly present; never fabricate one."""
     metadata = run.get('metadata') if isinstance(run.get('metadata'), dict) else {}
     for container in (
@@ -125,7 +128,7 @@ def diagnose_stop(run, record, artifacts):
     if isinstance(attention, dict) and isinstance(attention.get('message'), str):
         texts.append(attention['message'])
     combined = '\n'.join(t for t in texts if isinstance(t, str) and t.strip())
-    reset_at = _extract_reset_time(run, texts)
+    reset_at = extract_reset_time(run, texts)
 
     def _result(category, reason, *, decisions=(), reset=None, retry_safe=False):
         return {
@@ -201,11 +204,11 @@ def diagnose_stop(run, record, artifacts):
 
 def inspect_archon_adapters(provider, *, model=None, effort=None, env=None, run_fn=None, which_fn=None):
     """Inspect installed Archon workflow adapters and distinguish standalone CLI reachability from adapter availability."""
-    provider = wc._yaml_safe_scalar(provider, 'provider')
+    provider = wc.yaml_safe_scalar(provider, 'provider')
     if model is not None:
-        model = wc._yaml_safe_scalar(model, 'model')
+        model = wc.yaml_safe_scalar(model, 'model')
     if effort is not None:
-        effort = wc._yaml_safe_scalar(effort, 'effort')
+        effort = wc.yaml_safe_scalar(effort, 'effort')
     call_run = subprocess.run if run_fn is None else run_fn
     call_which = shutil.which if which_fn is None else which_fn
     call_env = dict(os.environ, ARCHON_TELEMETRY_DISABLED='1') if env is None else env
@@ -313,6 +316,9 @@ def _extract_probe_structured_ok(run_detail, parsed_run=None):
         return False
     if _check_obj(run_detail):
         return True
+    for node in run_detail.get('nodes') or []:
+        if isinstance(node, dict) and _check_obj(node):
+            return True
     tr = run_detail.get('terminal_record')
     if isinstance(tr, dict):
         for node in tr.get('nodes') or []:
@@ -350,15 +356,15 @@ def _stage_probe_archon_home(real_archon_home, probe_archon_home):
         pass
 
 
-def _default_live_probe(requested, adapter, *, env=None, run_fn=None):
+def default_live_probe(requested, adapter, *, env=None, run_fn=None):
     """Run a minimal synthetic one-node Archon workflow probe in an isolated ARCHON_HOME without polluting projects."""
     call_run = subprocess.run if run_fn is None else run_fn
     call_env = dict(os.environ, ARCHON_TELEMETRY_DISABLED='1') if env is None else dict(env)
-    provider = wc._yaml_safe_scalar(requested['provider'], 'provider')
-    model = wc._yaml_safe_scalar(requested['model'], 'model')
+    provider = wc.yaml_safe_scalar(requested['provider'], 'provider')
+    model = wc.yaml_safe_scalar(requested['model'], 'model')
     effort = requested.get('effort')
     if effort is not None:
-        effort = wc._yaml_safe_scalar(effort, 'effort')
+        effort = wc.yaml_safe_scalar(effort, 'effort')
         require(wc.valid_effort(effort), f'unsupported reasoning effort: {effort}')
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -436,17 +442,13 @@ def _default_live_probe(requested, adapter, *, env=None, run_fn=None):
                     parsed = None
                 obs_p = obs_m = obs_e = None
                 if isinstance(parsed, dict):
-                    probe_run_id = parsed.get('runId') or parsed.get('run_id') or parsed.get('id')
                     obs_p = parsed.get('provider') or parsed.get('assistant')
                     obs_m = parsed.get('model')
                     obs_e = parsed.get('effort') or parsed.get('reasoning_effort')
-                if not (isinstance(probe_run_id, str) and _UUID_RE.fullmatch(probe_run_id)):
-                    m_tr = _TRANSCRIPT_UUID_RE.search(stderr_text) or _TRANSCRIPT_UUID_RE.search(stdout_text)
-                    if m_tr:
-                        probe_run_id = m_tr[1]
+                probe_run_id = parse_run_id_from_output(stdout_text, stderr_text)
 
                 run_detail = None
-                if isinstance(probe_run_id, str) and _UUID_RE.fullmatch(probe_run_id):
+                if isinstance(probe_run_id, str) and UUID_RE.fullmatch(probe_run_id):
                     wait_proc = call_run(
                         ['archon', 'workflow', 'wait', probe_run_id, '--json', '--timeout', '60'],
                         capture_output=True, text=True, env=probe_env, timeout=65,
@@ -458,7 +460,7 @@ def _default_live_probe(requested, adapter, *, env=None, run_fn=None):
                         wait_doc = None
                     if isinstance(wait_doc, dict):
                         attn = wait_doc.get('attention')
-                        if isinstance(attn, dict) and attn.get('status') in _TERMINAL_RUN_STATUSES:
+                        if isinstance(attn, dict) and attn.get('status') in TERMINAL_RUN_STATUSES:
                             run_terminal = True
 
                     get_proc = call_run(
@@ -470,7 +472,7 @@ def _default_live_probe(requested, adapter, *, env=None, run_fn=None):
                         run_detail = json.loads(get_out) if get_out.strip() else None
                     except ValueError:
                         run_detail = None
-                    if isinstance(run_detail, dict) and run_detail.get('status') in _TERMINAL_RUN_STATUSES:
+                    if isinstance(run_detail, dict) and run_detail.get('status') in TERMINAL_RUN_STATUSES:
                         run_terminal = True
 
                 completed_ok = (
@@ -478,28 +480,47 @@ def _default_live_probe(requested, adapter, *, env=None, run_fn=None):
                     or (run_detail is None and isinstance(parsed, dict) and parsed.get('status') == 'completed')
                 )
                 structured_ok = _extract_probe_structured_ok(run_detail, parsed)
-                if isinstance(probe_run_id, str) and _UUID_RE.fullmatch(probe_run_id):
-                    try:
-                        log_proc = call_run(
-                            ['archon', 'workflow', 'logs', probe_run_id, '--format', 'jsonl'],
-                            capture_output=True, text=True, env=probe_env, timeout=20,
-                        )
-                        log_text = log_proc.stdout if log_proc.returncode == 0 and isinstance(log_proc.stdout, str) else ''
-                        events = _extract_provider_events_from_logs(log_text)
-                        if events:
-                            obs_p = events[0].get('provider') or obs_p
-                            obs_m = events[0].get('model') or obs_m
-                            obs_e = events[0].get('effort') if events[0].get('effort') is not None else obs_e
-                            if events[0].get('ok') is True and completed_ok:
-                                structured_ok = True
-                    except (OSError, subprocess.SubprocessError):
-                        pass
+                expected_route = {'provider': provider, 'model': model, 'effort': effort}
+                route_mismatch = None
+                events_verified = None
+                if isinstance(probe_run_id, str) and UUID_RE.fullmatch(probe_run_id):
+                    log_text = fetch_workflow_logs(probe_run_id, run_fn=call_run, env=probe_env)
+                    events = extract_provider_events_from_logs(log_text)
+                    if events:
+                        summary = summarize_route_events(events, expected_route)
+                        route_mismatch = summary['mismatch']
+                        events_verified = summary['verified']
+                        obs_route = summary['observed_route']
+                        if route_mismatch is not None or summary['verified']:
+                            obs_p = obs_route.get('provider') or obs_p
+                            obs_m = obs_route.get('model') or obs_m
+                            obs_e = obs_route.get('effort') if obs_route.get('effort') is not None else obs_e
+                        else:
+                            ok_events = [ev for ev in events if ev.get('ok') is True]
+                            if ok_events:
+                                obs_p = next((ev.get('provider') for ev in ok_events if ev.get('provider')), obs_p)
+                                obs_m = next((ev.get('model') for ev in ok_events if ev.get('model')), obs_m)
+                                obs_e = next((ev.get('effort') for ev in ok_events if ev.get('effort') is not None), obs_e)
                 run_failed = isinstance(run_detail, dict) and run_detail.get('status') not in (None, 'completed')
-                probe_ok = bool(obs_p and obs_m and structured_ok and completed_ok and not run_failed)
+                effort_ok = effort is None or obs_e == effort
+                probe_ok = bool(
+                    route_mismatch is None
+                    and (events_verified is not False)
+                    and obs_p == provider
+                    and obs_m == model
+                    and effort_ok
+                    and structured_ok
+                    and completed_ok
+                    and not run_failed
+                )
                 err_msg = None
                 if not probe_ok:
-                    if run_failed:
+                    if route_mismatch is not None:
+                        err_msg = f"synthetic live probe route mismatch: {'; '.join(route_mismatch[1])}"
+                    elif run_failed:
                         err_msg = f"synthetic live probe ended with status={run_detail.get('status')}"
+                    elif not structured_ok:
+                        err_msg = 'synthetic live probe did not produce valid structured output ({"probe_ok": true})'
                     else:
                         err_msg = 'synthetic live probe did not observe matching provider event and structured output'
                 return {
@@ -512,20 +533,8 @@ def _default_live_probe(requested, adapter, *, env=None, run_fn=None):
                     'error': err_msg,
                 }
             finally:
-                if isinstance(probe_run_id, str) and _UUID_RE.fullmatch(probe_run_id) and not run_terminal:
-                    for stop_cmd in (
-                        ['archon', 'workflow', 'cancel', probe_run_id],
-                        ['archon', 'workflow', 'abandon', probe_run_id],
-                    ):
-                        try:
-                            stop_proc = call_run(
-                                stop_cmd,
-                                capture_output=True, text=True, env=probe_env, timeout=15,
-                            )
-                        except (OSError, subprocess.SubprocessError):
-                            continue
-                        if getattr(stop_proc, 'returncode', 1) == 0:
-                            break
+                if isinstance(probe_run_id, str) and UUID_RE.fullmatch(probe_run_id) and not run_terminal:
+                    stop_archon_run(probe_run_id, run_fn=call_run, env=probe_env)
     except (OSError, subprocess.SubprocessError) as exc:
         return {
             'probed': True,
@@ -538,12 +547,12 @@ def _default_live_probe(requested, adapter, *, env=None, run_fn=None):
         }
 
 
-def _evaluate_live_probe(requested, adapter, *, env=None, run_fn=None, probe_fn=None):
+def evaluate_live_probe(requested, adapter, *, env=None, run_fn=None, probe_fn=None):
     """Run the synthetic live probe and classify observed provider/model/effort and structured output."""
     provider = requested['provider']
     model = requested['model']
     effort = requested.get('effort')
-    runner = _default_live_probe if probe_fn is None else probe_fn
+    runner = default_live_probe if probe_fn is None else probe_fn
     probe_res = runner(requested, adapter, env=env, run_fn=run_fn)
     observed = {
         'probed': bool(probe_res.get('probed')),
@@ -848,7 +857,7 @@ def preflight_route(
     }
     pre_probe_passed = all(c['status'] != 'fail' for c in checks)
     if probe and pre_probe_passed:
-        observed, probe_check, unsup_cap, probe_instr = _evaluate_live_probe(
+        observed, probe_check, unsup_cap, probe_instr = evaluate_live_probe(
             requested, adapter, env=env, run_fn=run_fn, probe_fn=probe_fn
         )
         checks.append(probe_check)

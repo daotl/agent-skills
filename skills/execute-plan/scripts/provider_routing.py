@@ -6,18 +6,18 @@ import re
 import subprocess
 
 from acceptance_cli import archon, require
-from provider_route import _extract_ai_configuration_route
+from provider_route import extract_ai_configuration_route
 
 
-_UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
-_TRANSCRIPT_UUID_RE = re.compile(
+UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
+TRANSCRIPT_UUID_RE = re.compile(
     r'/logs/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl',
     re.I,
 )
-_TERMINAL_RUN_STATUSES = frozenset({'completed', 'failed', 'cancelled'})
+TERMINAL_RUN_STATUSES = frozenset({'completed', 'failed', 'cancelled'})
 
 
-class _RoutingMismatchError(ValueError):
+class RoutingMismatchError(ValueError):
     """Raised when verify_switch_routing proves a child routed to the wrong provider/model/effort."""
 
     def __init__(self, message, *, child_terminal=False):
@@ -25,8 +25,81 @@ class _RoutingMismatchError(ValueError):
         self.child_terminal = bool(child_terminal)
 
 
-def _locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdout_text='',
-                      runs_dir=None, before_runs=None):
+def parse_run_id_from_output(stdout_text='', stderr_text=''):
+    """Extract a canonical Archon workflow run UUID from JSON, text runId lines, or transcript log paths."""
+    if isinstance(stdout_text, str) and stdout_text.strip():
+        try:
+            parsed = json.loads(stdout_text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            cid = parsed.get('runId') or parsed.get('run_id') or parsed.get('id')
+            if isinstance(cid, str) and UUID_RE.fullmatch(cid):
+                return cid
+        m = re.search(
+            r'(?:run[_\s-]*id|runId)\s*[:=]\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})',
+            stdout_text,
+            re.I,
+        )
+        if m:
+            return m[1]
+    for text in (stderr_text, stdout_text):
+        if isinstance(text, str) and text:
+            m_tr = TRANSCRIPT_UUID_RE.search(text)
+            if m_tr:
+                return m_tr[1]
+    return None
+
+
+def fetch_workflow_logs(run_id, *, run_fn=None, env=None, require_on_terminal=False, child_status=None):
+    """Fetch JSONL workflow logs for run_id via `archon workflow logs --format jsonl`."""
+    call_run = subprocess.run if run_fn is None else run_fn
+    call_env = dict(os.environ, ARCHON_TELEMETRY_DISABLED='1') if env is None else env
+    try:
+        proc = call_run(
+            ['archon', 'workflow', 'logs', run_id, '--format', 'jsonl'],
+            capture_output=True, text=True, env=call_env, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        if require_on_terminal and child_status in TERMINAL_RUN_STATUSES:
+            raise ValueError(
+                f'unable to fetch logs for terminal child run {run_id}: {exc}'
+            ) from exc
+        return ''
+    if proc.returncode != 0:
+        if require_on_terminal and child_status in TERMINAL_RUN_STATUSES:
+            detail = ((proc.stderr or '') or (proc.stdout or '')).strip() or f'exit {proc.returncode}'
+            raise ValueError(
+                f'unable to fetch logs for terminal child run {run_id}: {detail}'
+            )
+        return ''
+    return proc.stdout if isinstance(proc.stdout, str) else ''
+
+
+def stop_archon_run(run_id, *, status=None, run_fn=None, env=None):
+    """Issue Archon abandon/cancel stop commands for run_id, stopping on the first zero exit code."""
+    call_run = subprocess.run if run_fn is None else run_fn
+    call_env = dict(os.environ, ARCHON_TELEMETRY_DISABLED='1') if env is None else env
+    stop_cmds = (
+        [['archon', 'workflow', 'abandon', run_id]]
+        if status == 'paused'
+        else [
+            ['archon', 'workflow', 'cancel', run_id],
+            ['archon', 'workflow', 'abandon', run_id],
+        ]
+    )
+    for cmd in stop_cmds:
+        try:
+            proc = call_run(cmd, capture_output=True, text=True, env=call_env, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if getattr(proc, 'returncode', 1) == 0:
+            return True
+    return False
+
+
+def locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdout_text='',
+                     stderr_text='', runs_dir=None, before_runs=None):
     """Locate the child Archon run ID for switch_id from local markers, stdout, artifacts, or Archon runs.
 
     Propagates Archon lookup errors (`ValueError`, `OSError`, `subprocess.SubprocessError`) rather than
@@ -38,27 +111,17 @@ def _locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdo
             try:
                 doc = json.loads(p.read_text(encoding='utf-8'))
                 cid = doc.get('run_id') or doc.get('child_run_id')
-                if isinstance(cid, str) and _UUID_RE.fullmatch(cid):
+                if isinstance(cid, str) and UUID_RE.fullmatch(cid):
                     return cid
             except (OSError, ValueError):
                 pass
-    if stdout_text:
-        try:
-            parsed = json.loads(stdout_text)
-            if isinstance(parsed, dict):
-                cid = parsed.get('runId') or parsed.get('run_id') or parsed.get('id')
-                if isinstance(cid, str) and _UUID_RE.fullmatch(cid):
-                    return cid
-        except ValueError:
-            pass
-        m = re.search(r'(?:run[_\s-]*id|runId)\s*[:=]\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})',
-                      stdout_text, re.I)
-        if m:
-            return m[1]
+    parsed_id = parse_run_id_from_output(stdout_text, stderr_text)
+    if parsed_id is not None:
+        return parsed_id
     if runs_dir is not None and Path(runs_dir).is_dir():
         prior = before_runs if before_runs is not None else set()
         for entry in Path(runs_dir).iterdir():
-            if entry.name in prior or not entry.is_dir() or not _UUID_RE.fullmatch(entry.name):
+            if entry.name in prior or not entry.is_dir() or not UUID_RE.fullmatch(entry.name):
                 continue
             sw_file = entry / 'execute-plan-switch.json'
             if sw_file.is_file() and not sw_file.is_symlink():
@@ -83,7 +146,7 @@ def _locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdo
     return None
 
 
-def _extract_provider_events_from_logs(log_text):
+def extract_provider_events_from_logs(log_text):
     """Parse JSONL transcript rows from `archon workflow logs --format jsonl` for provider execution events."""
     events = []
     if not isinstance(log_text, str):
@@ -120,25 +183,41 @@ def _extract_provider_events_from_logs(log_text):
         )
         if provider or model:
             lifecycle = execution.get('lifecycle')
-            ok_flag = (
-                row.get('ok', True) is not False
-                and row.get('error') is None
-                and data.get('error') is None
-                and lifecycle != 'failed'
+            lifecycle_status = (
+                lifecycle.get('status')
+                if isinstance(lifecycle, dict)
+                else (lifecycle if isinstance(lifecycle, str) else None)
             )
+            lifecycle_error = lifecycle.get('error') if isinstance(lifecycle, dict) else None
+            row_type = row.get('type') or row.get('event')
+            failed = (
+                row_type == 'node_error'
+                or lifecycle_status == 'failed'
+                or row.get('ok') is False
+                or row.get('error') is not None
+                or data.get('error') is not None
+                or lifecycle_error is not None
+            )
+            started = (
+                not failed
+                and (row_type == 'node_start' or lifecycle_status == 'started')
+            )
+            ok_flag = not failed and not started
             events.append({
                 'node_id': node_id,
                 'provider': provider,
                 'model': model,
                 'effort': effort,
-                'type': row.get('type') or row.get('event') or lifecycle,
+                'type': row_type or lifecycle_status,
                 'timestamp': row.get('timestamp') or row.get('at') or row.get('ts'),
                 'ok': ok_flag,
+                'started': started,
+                'failed': failed,
             })
     return events
 
 
-def _event_route_mismatches(event, expected_route):
+def event_route_mismatches(event, expected_route):
     exp_p = expected_route.get('provider')
     exp_m = expected_route.get('model')
     exp_e = expected_route.get('effort')
@@ -155,25 +234,79 @@ def _event_route_mismatches(event, expected_route):
     return mismatches
 
 
-def _ensure_child_terminal(child_run_id, child_status, *, archon_fn, run_fn, env):
+def summarize_route_events(events, expected_route):
+    """Evaluate all parsed provider events against expected_route in one canonical place."""
+    exp_p = expected_route.get('provider')
+    exp_m = expected_route.get('model')
+    exp_e = expected_route.get('effort')
+    for ev in events:
+        mismatches = event_route_mismatches(ev, expected_route)
+        if mismatches:
+            return {
+                'mismatch': (ev, mismatches),
+                'verified': False,
+                'status': 'routing_mismatch',
+                'first_event': ev,
+                'observed_route': {
+                    'provider': ev.get('provider'),
+                    'model': ev.get('model'),
+                    'effort': ev.get('effort'),
+                },
+            }
+    ok_events = [ev for ev in events if ev.get('ok') is True]
+    failed_events = [ev for ev in events if ev.get('failed') is True]
+    ok_route_events = [
+        ev for ev in ok_events
+        if ev.get('provider') == exp_p and ev.get('model') == exp_m
+    ]
+    has_ok_route = bool(ok_route_events)
+    if exp_e is None:
+        effort_verified = True
+        first_event = ok_route_events[0] if ok_route_events else (ok_events[0] if ok_events else (events[0] if events else None))
+    else:
+        ok_effort_events = [ev for ev in ok_route_events if ev.get('effort') == exp_e]
+        effort_verified = bool(ok_effort_events) or any(
+            ev.get('ok') is True and ev.get('effort') == exp_e for ev in events
+        )
+        first_event = (
+            ok_effort_events[0]
+            if ok_effort_events
+            else (ok_route_events[0] if ok_route_events else (ok_events[0] if ok_events else (events[0] if events else None)))
+        )
+
+    verified = has_ok_route and effort_verified
+    if not events:
+        status = 'unverified_no_provider_event'
+    elif verified:
+        status = 'verified'
+    elif not ok_events:
+        status = 'provider_event_failed' if failed_events else 'started_pending_provider_event'
+    elif not has_ok_route:
+        status = 'pending'
+    else:
+        status = 'effort_unverified'
+
+    if first_event is None:
+        obs_route = {'provider': None, 'model': None, 'effort': None}
+    else:
+        obs_p = first_event.get('provider')
+        obs_m = first_event.get('model')
+        obs_e = first_event.get('effort') if first_event.get('effort') is not None else (exp_e if effort_verified else None)
+        obs_route = {'provider': obs_p, 'model': obs_m, 'effort': obs_e}
+    return {
+        'mismatch': None,
+        'verified': verified,
+        'status': status,
+        'first_event': first_event,
+        'observed_route': obs_route,
+    }
+
+
+def ensure_child_terminal(child_run_id, child_status, *, archon_fn, run_fn, env):
     """Confirm child_run_id is terminal, issuing abandon/cancel and re-querying Archon before returning True."""
-    if child_status in _TERMINAL_RUN_STATUSES:
+    if child_status in TERMINAL_RUN_STATUSES:
         return True
-    stop_cmds = (
-        [['archon', 'workflow', 'abandon', child_run_id]]
-        if child_status == 'paused'
-        else [
-            ['archon', 'workflow', 'cancel', child_run_id],
-            ['archon', 'workflow', 'abandon', child_run_id],
-        ]
-    )
-    for cmd in stop_cmds:
-        try:
-            proc = run_fn(cmd, capture_output=True, text=True, env=env, timeout=15)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if getattr(proc, 'returncode', 1) == 0:
-            break
+    stop_archon_run(child_run_id, status=child_status, run_fn=run_fn, env=env)
     try:
         refreshed = archon_fn('workflow', 'get', child_run_id, '--verbose')
     except (ValueError, OSError, subprocess.SubprocessError):
@@ -181,7 +314,7 @@ def _ensure_child_terminal(child_run_id, child_status, *, archon_fn, run_fn, env
     return (
         isinstance(refreshed, dict)
         and refreshed.get('id') == child_run_id
-        and refreshed.get('status') in _TERMINAL_RUN_STATUSES
+        and refreshed.get('status') in TERMINAL_RUN_STATUSES
     )
 
 
@@ -208,34 +341,20 @@ def verify_switch_routing(
     if logs_fn is not None:
         log_text = logs_fn(child_run_id)
     else:
-        try:
-            proc = call_run(
-                ['archon', 'workflow', 'logs', child_run_id, '--format', 'jsonl'],
-                capture_output=True, text=True, env=call_env, timeout=20,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            if child_status in _TERMINAL_RUN_STATUSES:
-                raise ValueError(
-                    f'unable to fetch logs for terminal child run {child_run_id}: {exc}'
-                ) from exc
-            log_text = ''
-        else:
-            if proc.returncode != 0:
-                if child_status in _TERMINAL_RUN_STATUSES:
-                    detail = ((proc.stderr or '') or (proc.stdout or '')).strip() or f'exit {proc.returncode}'
-                    raise ValueError(
-                        f'unable to fetch logs for terminal child run {child_run_id}: {detail}'
-                    )
-                log_text = ''
-            else:
-                log_text = proc.stdout if isinstance(proc.stdout, str) else ''
+        log_text = fetch_workflow_logs(
+            child_run_id,
+            run_fn=call_run,
+            env=call_env,
+            require_on_terminal=True,
+            child_status=child_status,
+        )
 
     exp_p = expected_route.get('provider')
     exp_m = expected_route.get('model')
     exp_e = expected_route.get('effort')
 
     def _cancel_and_raise(obs_event, mismatches):
-        terminal = _ensure_child_terminal(
+        terminal = ensure_child_terminal(
             child_run_id,
             child_status,
             archon_fn=call_archon,
@@ -252,16 +371,16 @@ def verify_switch_routing(
             if terminal
             else f'unable to confirm child run stopped; kept single-writer claim to prevent concurrent runs on {old_desc}'
         )
-        raise _RoutingMismatchError(
+        raise RoutingMismatchError(
             f"routing error: child run {child_run_id}{node_note} routed to {obs_p}/{obs_m} (effort={obs_e}) "
             f"instead of requested {exp_p}/{exp_m} (effort={exp_e}) [{'; '.join(mismatches)}]; {stop_note}",
             child_terminal=terminal,
         )
 
-    events = _extract_provider_events_from_logs(log_text)
+    events = extract_provider_events_from_logs(log_text)
     if not events:
         # Static metadata can prove immediate misrouting, never positive provider-event execution.
-        obs_provider, obs_model, obs_effort = _extract_ai_configuration_route(child_run)
+        obs_provider, obs_model, obs_effort = extract_ai_configuration_route(child_run)
         if obs_provider or obs_model:
             meta_event = {
                 'node_id': None,
@@ -271,7 +390,7 @@ def verify_switch_routing(
                 'type': 'run_metadata',
                 'timestamp': child_run.get('started_at') or child_run.get('created_at'),
             }
-            mismatches = _event_route_mismatches(meta_event, expected_route)
+            mismatches = event_route_mismatches(meta_event, expected_route)
             if mismatches:
                 _cancel_and_raise(meta_event, mismatches)
             return {
@@ -296,56 +415,18 @@ def verify_switch_routing(
             'observed_route': None,
         }
 
-    # Check ALL provider events so a misrouting on any subsequent node is caught and cancelled.
-    for ev in events:
-        mismatches = _event_route_mismatches(ev, expected_route)
-        if mismatches:
-            _cancel_and_raise(ev, mismatches)
-
-    has_any_ok = any(ev.get('ok', True) is True for ev in events)
-    ok_route_events = [
-        ev for ev in events
-        if ev.get('ok', True) is True
-        and ev.get('provider') == exp_p
-        and ev.get('model') == exp_m
-    ]
-    has_ok_route = bool(ok_route_events)
-    if exp_e is None:
-        effort_verified = True
-        first_event = ok_route_events[0] if ok_route_events else events[0]
-    else:
-        ok_effort_events = [ev for ev in ok_route_events if ev.get('effort') == exp_e]
-        effort_verified = bool(ok_effort_events) or any(ev.get('effort') == exp_e for ev in events)
-        first_event = (
-            ok_effort_events[0]
-            if ok_effort_events
-            else (ok_route_events[0] if ok_route_events else events[0])
-        )
-
-    verified = has_ok_route and effort_verified
-    if verified:
-        status = 'verified'
-    elif not has_any_ok:
-        status = 'provider_event_failed'
-    elif not has_ok_route:
-        status = 'pending'
-    else:
-        status = 'effort_unverified'
-
-    obs_p = first_event.get('provider')
-    obs_m = first_event.get('model')
-    obs_e = first_event.get('effort') if first_event.get('effort') is not None else (exp_e if effort_verified else None)
+    # Check ALL provider events (including node_start and failed events) via canonical route-event summary.
+    summary = summarize_route_events(events, expected_route)
+    if summary['mismatch'] is not None:
+        bad_ev, mismatches = summary['mismatch']
+        _cancel_and_raise(bad_ev, mismatches)
 
     return {
-        'verified': verified,
-        'status': status,
+        'verified': summary['verified'],
+        'status': summary['status'],
         'child_run_id': child_run_id,
         'child_status': child_status,
-        'first_provider_event': first_event,
+        'first_provider_event': summary['first_event'],
         'events_checked': len(events),
-        'observed_route': {
-            'provider': obs_p,
-            'model': obs_m,
-            'effort': obs_e,
-        },
+        'observed_route': summary['observed_route'],
     }

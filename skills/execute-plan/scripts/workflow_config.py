@@ -50,7 +50,7 @@ def valid_effort(value):
     return isinstance(value, str) and value in VALID_EFFORTS
 
 
-def _yaml_safe_scalar(value, label):
+def yaml_safe_scalar(value, label):
     _require(isinstance(value, str) and bool(value.strip()), f'invalid {label}: must be a non-empty string')
     clean = value.strip()
     _require(bool(_SAFE_ROUTE_SCALAR_RE.fullmatch(clean)),
@@ -87,8 +87,8 @@ def read_pinned_route(workflows_dir):
 def render_workflow_route(text, route):
     """Inject or replace top-level provider, model, and optional effort in a pinned workflow YAML snapshot."""
     _require(isinstance(route, dict), 'workflow route override must be a mapping')
-    provider = _yaml_safe_scalar(route.get('provider'), 'provider')
-    model = _yaml_safe_scalar(route.get('model'), 'model')
+    provider = yaml_safe_scalar(route.get('provider'), 'provider')
+    model = yaml_safe_scalar(route.get('model'), 'model')
     effort = route.get('effort')
     if effort is not None:
         _require(valid_effort(effort),

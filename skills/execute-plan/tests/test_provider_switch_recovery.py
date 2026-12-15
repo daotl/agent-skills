@@ -24,6 +24,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d
 import implement_context as ic
 import linked_run as lr
+import provider_inspect as pi
+import provider_preflight as pp
+import provider_route as pr
+import provider_routing as prout
 import provider_switch as ps
 import review_continuation as rc_cont
 import run_watch as rw
@@ -127,15 +131,15 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             {'provider': 'agy', 'model': 'm1', 'effort': 'high\nextra: 1', 'scope': 'remaining'},
             {'provider': ' agy ', 'model': 'm1', 'effort': 'high', 'scope': 'remaining'},
         ):
-            forged = ps.encode_token(bad_payload, fake_digest)
+            forged = pi.encode_token(bad_payload, fake_digest)
             with self.assertRaises(ValueError):
-                ps.decode_token(forged)
+                pi.decode_token(forged)
 
-        # 2. Direct defense-in-depth in inspect_archon_adapters and _default_live_probe (#3)
+        # 2. Direct defense-in-depth in inspect_archon_adapters and default_live_probe (#3)
         with self.assertRaises(ValueError):
-            ps.inspect_archon_adapters('agy\nnodes: []')
+            pp.inspect_archon_adapters('agy\nnodes: []')
         with self.assertRaises(ValueError):
-            ps._default_live_probe({'provider': 'agy', 'model': 'm1\nfoo: bar', 'effort': 'high'}, {})
+            pp.default_live_probe({'provider': 'agy', 'model': 'm1\nfoo: bar', 'effort': 'high'}, {})
 
         # 3. switch-provider --probe rejects forged/stale token BEFORE running probe_fn (#3)
         env_root = self._init_parent_module()
@@ -151,7 +155,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
             archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
         )
-        forged_tok = ps.encode_token(
+        forged_tok = pi.encode_token(
             {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'scope': 'remaining'},
             '0' * 64,
         )
@@ -495,7 +499,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
         new_r = {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'}
 
         # 1. evaluate_review_evidence guards (#8)
-        ev = ps.evaluate_review_evidence(
+        ev = pr.evaluate_review_evidence(
             {
                 'kind': 'code', 'scope': 'U5', 'base': 'a' * 40, 'head': 'b' * 40, 'patch_sha256': 'p' * 64,
                 'review_policy': {'reuse_across_route_switch': True},
@@ -519,7 +523,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
         self.assertEqual(reasons['r_peer_coincides'], 'peer_coincides_with_new_primary_route')
         self.assertEqual([r['role'] for r in ev['reusable_roles']], ['r_ok'])
 
-        ev_no_reuse = ps.evaluate_review_evidence(
+        ev_no_reuse = pr.evaluate_review_evidence(
             {
                 'kind': 'code', 'scope': 'U5', 'base': 'a' * 40, 'head': 'b' * 40, 'patch_sha256': 'p' * 64,
                 'review_policy': {'reuse_across_route_switch': False},
@@ -543,7 +547,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             first_node='modules.review_code.code_review',
             error='credit exhausted; resets at: 2026-12-15T12:00:00Z',
         )
-        diag_stale = ps.diagnose_stop(stale_run, stale_run['terminal_record'], art_dir)
+        diag_stale = pp.diagnose_stop(stale_run, stale_run['terminal_record'], art_dir)
         self.assertEqual(diag_stale['category'], 'quota_exhausted')
         self.assertEqual(diag_stale['reset_at'], '2026-12-15T12:00:00Z')
         self.assertEqual(diag_stale['decisions'], [])
@@ -562,7 +566,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             first_node='modules.review_code.code_receipt',
             error='review incomplete (insufficient_quota); recovery: /tmp/execute-plan-recovery.json',
         )
-        diag_dec = ps.diagnose_stop(dec_run, dec_run['terminal_record'], art_dir)
+        diag_dec = pp.diagnose_stop(dec_run, dec_run['terminal_record'], art_dir)
         self.assertEqual(diag_dec['category'], 'human_decision_required')
         self.assertEqual(diag_dec['decisions'], ['Use sync or async API?'])
 
@@ -576,7 +580,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             ROOT_RUN, artifacts=art_dir, home=self.parent_home, status='failed',
             first_node='modules.implement', error='insufficient_quota',
         )
-        diag_blk = ps.diagnose_stop(blk_run, blk_run['terminal_record'], art_dir)
+        diag_blk = pp.diagnose_stop(blk_run, blk_run['terminal_record'], art_dir)
         self.assertEqual(diag_blk['category'], 'human_decision_required')
         self.assertEqual(diag_blk['decisions'], ['Keep legacy endpoint?'])
         (art_dir / 'execute-plan-stage-blocker.json').unlink()
@@ -590,22 +594,22 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
                 ROOT_RUN, artifacts=art_dir, home=self.parent_home, status='failed',
                 first_node='modules.implement', error=err_msg,
             )
-            dg = ps.diagnose_stop(r_doc, r_doc['terminal_record'], art_dir)
+            dg = pp.diagnose_stop(r_doc, r_doc['terminal_record'], art_dir)
             self.assertEqual(dg['category'], expected_cat)
             self.assertEqual(dg['retry_original_safe'], expected_retry)
 
         cancelled_doc = self._archon_run(ROOT_RUN, artifacts=art_dir, home=self.parent_home, status='cancelled')
-        self.assertEqual(ps.diagnose_stop(cancelled_doc, cancelled_doc['terminal_record'], art_dir)['category'], 'cancelled')
+        self.assertEqual(pp.diagnose_stop(cancelled_doc, cancelled_doc['terminal_record'], art_dir)['category'], 'cancelled')
         self.assertEqual(
-            ps._extract_reset_time({'attention': {'resumeAt': '2026-12-16T01:02:03Z'}}, []),
+            pp.extract_reset_time({'attention': {'resumeAt': '2026-12-16T01:02:03Z'}}, []),
             '2026-12-16T01:02:03Z',
         )
         self.assertEqual(
-            ps._extract_reset_time({'metadata': {'usage_limit': {'reset_at': '2026-12-16T04:05:06Z'}}}, []),
+            pp.extract_reset_time({'metadata': {'usage_limit': {'reset_at': '2026-12-16T04:05:06Z'}}}, []),
             '2026-12-16T04:05:06Z',
         )
 
-        # 4. Shared _extract_ai_configuration_route handles default_assistant, single-assistant, and model_reasoning_effort (#15)
+        # 4. Shared extract_ai_configuration_route handles default_assistant, single-assistant, and model_reasoning_effort (#15)
         meta_run = {
             'id': SWITCH_CHILD_RUN, 'status': 'cancelled',
             'metadata': {
@@ -614,19 +618,19 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
                 },
             },
         }
-        self.assertEqual(ps._extract_ai_configuration_route(meta_run), ('pi', 'openai/gpt-6.3-astra', 'medium'))
+        self.assertEqual(pr.extract_ai_configuration_route(meta_run), ('pi', 'openai/gpt-6.3-astra', 'medium'))
         with self.assertRaisesRegex(ValueError, 'routing error'):
-            ps.verify_switch_routing(
+            prout.verify_switch_routing(
                 SWITCH_CHILD_RUN, new_r, old_r,
                 archon_fn=lambda *a: meta_run,
                 logs_fn=lambda _id: '',
             )
 
-        # 5. _locate_child_run non-JSON fallbacks and nested JSONL parser (#21)
+        # 5. locate_child_run non-JSON fallbacks and nested JSONL parser (#21)
         sw_dir = self.root / 'locate_sw'
         sw_dir.mkdir()
         self.assertEqual(
-            ps._locate_child_run(sw_dir, '0' * 24, 'proj', stdout_text=f'Started\nrunId: {SWITCH_CHILD_RUN}\n'),
+            prout.locate_child_run(sw_dir, '0' * 24, 'proj', stdout_text=f'Started\nrunId: {SWITCH_CHILD_RUN}\n'),
             SWITCH_CHILD_RUN,
         )
         fake_runs_dir = self.root / 'fake_runs'
@@ -635,22 +639,22 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             json.dumps({'switch_id': 'a' * 24}), encoding='utf-8'
         )
         self.assertEqual(
-            ps._locate_child_run(sw_dir, 'a' * 24, 'proj', runs_dir=fake_runs_dir, before_runs=set()),
+            prout.locate_child_run(sw_dir, 'a' * 24, 'proj', runs_dir=fake_runs_dir, before_runs=set()),
             SECOND_CHILD_RUN,
         )
         self.assertEqual(
-            ps._locate_child_run(
+            prout.locate_child_run(
                 sw_dir, 'b' * 24, 'proj',
                 archon_fn=lambda *a: {'runs': [{'id': SWITCH_CHILD_RUN, 'codebase_id': 'proj', 'metadata': {'inputs': {'switch': 'b' * 24}}}]},
             ),
             SWITCH_CHILD_RUN,
         )
-        nested_events = ps._extract_provider_events_from_logs(json.dumps({
+        nested_events = prout.extract_provider_events_from_logs(json.dumps({
             'step': 'modules.implement',
             'execution': {
                 'binding': {'provider': 'agy', 'model': 'gemini-4-neon-high', 'reasoning_effort': 'high'},
                 'node': {'id': 'implement'},
-                'lifecycle': 'completed',
+                'lifecycle': {'status': 'completed'},
             },
             'ts': '2026-12-15T01:00:00Z',
         }) + '\n')
@@ -669,7 +673,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             d.git('commit', '-qm', 'implement U1')
             d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['ce-work']})
             c1 = d.begin('code')
-            p_sha = ps.compute_authoritative_patch_digest(d, d.load('scope')['base'], c1)
+            p_sha = pi.compute_authoritative_patch_digest(d, d.load('scope')['base'], c1)
             d.store('recovery', {
                 'kind': 'code', 'sha': c1, 'scope': d.load('scope'), 'reason': 'quota',
                 'partial_review': {
@@ -848,6 +852,79 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
         self.assertEqual(cont_sf['used_rounds'], 20)
         self.assertEqual(cont_sf['new_total_budget'], 24)
         self.assertEqual(cont_sf_state['inherited_route']['model'], 'gemini-4-neon-medium')
+
+    def test_dirty_fix_stage_blocker_requires_resume_stage_and_rollback_preserves_mutated_checkout_and_external_lock(self):
+        # 1. Dirty fix_code stage with active stage-blocker refuses switch until resume-stage --from fix_code runs!
+        env_root = self._init_parent_module()
+        with patch.dict(os.environ, env_root):
+            d.select()
+            Path('u1.txt').write_text('u1 v0\n', encoding='utf-8')
+            d.git('add', 'u1.txt')
+            d.git('commit', '-qm', 'implement U1')
+            d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['ce-work']})
+            c_sha = d.begin('code')
+            rep = d.review_receipt('code', c_sha, self._report(findings=['fix u1.txt']))
+            self.assertEqual(d.review_action(c_sha, rep), 'fix')
+            Path('u1.txt').write_text('u1 partial fix\n', encoding='utf-8')
+            sd.record_stage_blocker(
+                d, stage='modules.review_code.fix_code', module='U1',
+                category='verification_failed', reason='tests failed during fix',
+                base=d.load('scope')['base'],
+            )
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='failed', first_node='modules.review_code.fix_code', error='insufficient_quota',
+            )
+        }
+        with self.assertRaisesRegex(ValueError, 'dirty fix stage has an active blocker.*resume-stage'):
+            ps.inspect_switch(
+                d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+                archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+            )
+        with patch.dict(os.environ, env_root):
+            sd.resume_stage_cli(d, ['--from', 'fix', '--note', 'resume fix on gemini'])
+        ctx, st = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        self.assertTrue(ctx['eligible'])
+        self.assertEqual(ctx['resume_plan']['first_unfinished_stage'], 'modules.review_code.fix_code')
+        self.assertIsNotNone(st['stage_resume'])
+        self.assertEqual(st['stage_resume']['resume_from'], 'modules.fix_code')
+
+        # 2. Launch lock lives outside switch_dir (by-parent/<run>.launch.lock) so rollback cleans switch_dir cleanly (#8),
+        #    AND mutating checkout (worktree or HEAD) before routing failure blocks rollback and preserves claim/switch_dir!
+        args = ps.arguments('switch-provider', [
+            '--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'rollback mutation guard',
+        ])
+        child_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+
+        def _mutate_worktree_and_misroute(cmd, **kw):
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                Path('u1.txt').write_text('child mutated worktree before cancel\n', encoding='utf-8')
+            return self._make_fake_dispatch(
+                runs, SWITCH_CHILD_RUN, child_art, status='running',
+            )(cmd, **kw)
+
+        with self.assertRaisesRegex(ValueError, 'routing error'):
+            ps.execute_switch(
+                d, args,
+                archon_fn=self._fake_archon(runs),
+                run_fn=_mutate_worktree_and_misroute,
+                adapter_inspector=_agy_ready_adapter,
+                logs_fn=self._ok_logs(provider='pi', model='openai/gpt-6.3-astra', effort='medium'),
+            )
+        # Lock file lives under by-parent/, NOT inside switch_dir!
+        ext_lock = self.gitdir / ps.SWITCH_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.launch.lock'
+        self.assertTrue(ext_lock.exists())
+        claim_path = self.gitdir / ps.SWITCH_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.json'
+        self.assertTrue(claim_path.exists())
+        sw_id = json.loads(claim_path.read_text())['switch_id']
+        sw_dir = self.gitdir / ps.SWITCH_DIR_NAME / sw_id
+        self.assertTrue(sw_dir.is_dir())
+        self.assertFalse((sw_dir / 'launch.lock').exists())
+        self.assertTrue((sw_dir / 'launch.json').is_file())
 
 if __name__ == '__main__':
     unittest.main()

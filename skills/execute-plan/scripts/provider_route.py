@@ -37,7 +37,7 @@ def _require(condition, message):
         raise ValueError(message)
 
 
-def _extract_ai_configuration_route(run):
+def extract_ai_configuration_route(run):
     """Extract (provider, model, effort) from Archon run metadata.ai_configuration."""
     metadata = run.get('metadata') if isinstance(run, dict) and isinstance(run.get('metadata'), dict) else {}
     ai_cfg = metadata.get('ai_configuration') if isinstance(metadata.get('ai_configuration'), dict) else {}
@@ -78,7 +78,7 @@ def extract_old_route(run, parent_home, artifacts, stored_parent=None):
             'source': 'pinned_workflow',
         }
 
-    provider, model, effort = _extract_ai_configuration_route(run)
+    provider, model, effort = extract_ai_configuration_route(run)
     if provider or model:
         return {
             'provider': provider,
@@ -177,6 +177,24 @@ def _route_fingerprints(route_dict):
     return vendors, families, bare_models
 
 
+_GENERIC_ROUTERS = frozenset({'pi', 'custom'})
+
+
+def is_underspecified_generic_router(route_dict):
+    """Return True if a peer/route names only an opaque multi-model router (pi/custom) without vendor or model."""
+    if not isinstance(route_dict, dict):
+        return False
+    vendors, families, bare = _route_fingerprints(route_dict)
+    if not (vendors or families or bare):
+        return False
+    return (
+        bool(vendors)
+        and vendors <= _GENERIC_ROUTERS
+        and not families
+        and (not bare or bare <= _GENERIC_ROUTERS)
+    )
+
+
 def routes_coincide(primary_route, peer_route):
     """Return True if primary execution route and independent review peer are not independent."""
     if not isinstance(primary_route, dict) or not isinstance(peer_route, dict):
@@ -185,11 +203,13 @@ def routes_coincide(primary_route, peer_route):
     q_vendors, q_families, q_bare = _route_fingerprints(peer_route)
     if not (p_vendors or p_families or p_bare) or not (q_vendors or q_families or q_bare):
         return False
+    if is_underspecified_generic_router(peer_route):
+        return True
 
     if p_bare & q_bare:
         return True
-    non_generic_p = {v for v in p_vendors if v not in ('pi', 'custom')}
-    non_generic_q = {v for v in q_vendors if v not in ('pi', 'custom')}
+    non_generic_p = {v for v in p_vendors if v not in _GENERIC_ROUTERS}
+    non_generic_q = {v for v in q_vendors if v not in _GENERIC_ROUTERS}
     if non_generic_p & non_generic_q:
         return True
     if p_families & q_families:
@@ -594,6 +614,51 @@ def preserved_pre_switch_fix_route_context(d, reviewed, report):
     )
     require_peer_id = bool(saved_fix.get('review_was_switched'))
     return review_route, review_peer_elig, require_peer_id
+
+
+def validate_switched_external_review(d, ext, *, route_context=None):
+    """Enforce switched/inherited peer-independence and strict-peer rules on a review receipt's external_review."""
+    if route_context is None:
+        active_route, peer_elig, _ = active_route_context(d)
+        require_peer_id = True
+    else:
+        active_route, peer_elig, require_peer_id = route_context
+    if active_route is None and not peer_elig:
+        return
+    if peer_elig.get('require_independent_peer'):
+        _require(
+            ext is not None and ext['status'] == 'completed',
+            'independent cross-model coverage is mandatory; external_review must complete with an independent peer '
+            '(omitted, not_run, and local_fallback cannot satisfy strict peer policy)',
+        )
+    if ext is not None and ext['status'] == 'completed' and (isinstance(active_route, dict) or peer_elig.get('require_independent_peer')):
+        has_peer_id = bool(
+            (isinstance(ext.get('provider'), str) and ext['provider'].strip())
+            or (isinstance(ext.get('route'), str) and ext['route'].strip())
+        )
+        if require_peer_id:
+            _require(
+                has_peer_id,
+                'completed external_review during a switched run must identify peer provider or route to verify independence',
+            )
+        if has_peer_id:
+            peer_desc = {'provider': ext.get('provider'), 'route': ext.get('route')}
+            _require(
+                not is_underspecified_generic_router(peer_desc),
+                'completed external_review using generic router (pi/custom) must identify the underlying vendor '
+                'or model in route to verify independence',
+            )
+            if isinstance(active_route, dict):
+                _require(
+                    not routes_coincide(active_route, peer_desc),
+                    'external review cannot be marked completed when peer coincides with active execution route; '
+                    'use a genuinely independent peer or record local_fallback/failed',
+                )
+    elif ext is not None and ext['status'] == 'local_fallback':
+        _require(
+            not peer_elig.get('require_independent_peer'),
+            'independent cross-model coverage is mandatory; local_fallback cannot satisfy strict peer policy',
+        )
 
 
 def _peer_independence_alert():

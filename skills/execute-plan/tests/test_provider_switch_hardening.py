@@ -24,6 +24,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d
 import implement_context as ic
 import linked_run as lr
+import provider_inspect as pi
+import provider_preflight as pp
+import provider_route as pr
+import provider_routing as prout
 import provider_switch as ps
 import review_continuation as rc_cont
 import run_watch as rw
@@ -48,7 +52,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
                 return subprocess.CompletedProcess(cmd, 0, stdout='AI credentials: connected\n', stderr='')
             raise AssertionError(cmd)
 
-        adapter = ps.inspect_archon_adapters(
+        adapter = pp.inspect_archon_adapters(
             'agy', model='gemini-4-neon-high', effort='high',
             run_fn=_archon_v019_unknown_agy,
             which_fn=lambda name: '/opt/homebrew/bin/agy' if name == 'agy' else None,
@@ -57,7 +61,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
         self.assertFalse(adapter['workflow_adapter_available'])
         self.assertEqual(adapter['installed_providers'], ['pi'])
 
-        pf = ps.preflight_route(
+        pf = pp.preflight_route(
             {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high', 'scope': 'remaining'},
             ['code_review'],
             run_fn=_archon_v019_unknown_agy,
@@ -76,7 +80,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
                 return subprocess.CompletedProcess(cmd, 0, stdout='AI credentials: none connected\n', stderr='')
             raise AssertionError(cmd)
 
-        pf_no_auth = ps.preflight_route(
+        pf_no_auth = pp.preflight_route(
             {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium', 'scope': 'remaining'},
             ['code_review'],
             run_fn=_archon_no_auth,
@@ -95,7 +99,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
                 return subprocess.CompletedProcess(cmd, 0, stdout='ok\n', stderr='')
             raise AssertionError(cmd)
 
-        adapter_empty = ps.inspect_archon_adapters('agy', run_fn=_archon_empty_providers, which_fn=lambda _n: None)
+        adapter_empty = pp.inspect_archon_adapters('agy', run_fn=_archon_empty_providers, which_fn=lambda _n: None)
         self.assertFalse(adapter_empty['workflow_adapter_available'])
 
         # 4. build_pinned_runtime rejects provider warning when route is set
@@ -159,10 +163,10 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
     def test_peer_independence_blocks_omitted_not_run_null_split_route_and_google_gemini(self):
         primary = {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'}
         # google/gemini vendor->family mapping and split provider/route detection
-        self.assertTrue(ps.routes_coincide(primary, {'provider': 'google', 'model': None}))
-        self.assertTrue(ps.routes_coincide(primary, {'provider': 'pi', 'route': 'google/gemini-4-neon-high'}))
-        self.assertTrue(ps.routes_coincide(primary, {'provider': 'pi', 'route': 'antigravity'}))
-        self.assertFalse(ps.routes_coincide(primary, {'provider': 'claude', 'route': 'claude/claude-opus-4'}))
+        self.assertTrue(pr.routes_coincide(primary, {'provider': 'google', 'model': None}))
+        self.assertTrue(pr.routes_coincide(primary, {'provider': 'pi', 'route': 'google/gemini-4-neon-high'}))
+        self.assertTrue(pr.routes_coincide(primary, {'provider': 'pi', 'route': 'antigravity'}))
+        self.assertFalse(pr.routes_coincide(primary, {'provider': 'claude', 'route': 'claude/claude-opus-4'}))
 
         # Validate execute_plan.validate_report enforces strict peer independence against bypass shapes
         env_art = dict(os.environ, ARTIFACTS_DIR=str(self.parent_artifacts), INPUTS_REV=self.approved_rev,
@@ -603,7 +607,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             # Add CE peer policy coinciding with agy
             d.store('partial-review', {
                 'kind': 'code', 'scope': 'U1', 'base': d.load('scope')['base'], 'head': d.head(),
-                'patch_sha256': ps.compute_authoritative_patch_digest(d, d.load('scope')['base'], d.head()),
+                'patch_sha256': pi.compute_authoritative_patch_digest(d, d.load('scope')['base'], d.head()),
                 'review_policy': {'require_independent_peer': True, 'configured_peer': {'provider': 'antigravity'}},
                 'roles': [],
             })
@@ -732,7 +736,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             ai_configuration={'assistant': 'agy', 'assistants': {'agy': {'model': 'gemini-4-neon-high', 'effort': 'high'}}},
         )
         runs = {SWITCH_CHILD_RUN: child_doc}
-        proof_meta = ps.verify_switch_routing(
+        proof_meta = prout.verify_switch_routing(
             SWITCH_CHILD_RUN,
             {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
             {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium'},
@@ -743,7 +747,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
         self.assertEqual(proof_meta['status'], 'metadata_only_pending_provider_event')
 
         # 2. Missing effort when explicit effort requested is NOT verified=True
-        proof_no_effort = ps.verify_switch_routing(
+        proof_no_effort = prout.verify_switch_routing(
             SWITCH_CHILD_RUN,
             {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
             {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium'},
@@ -760,7 +764,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             + json.dumps({'node_id': 'n2', 'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium', 'ok': True}) + '\n'
         )
         with self.assertRaisesRegex(ValueError, 'routing error.*n2'):
-            ps.verify_switch_routing(
+            prout.verify_switch_routing(
                 SWITCH_CHILD_RUN,
                 {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
                 {'provider': 'pi', 'model': 'openai/gpt-6.3-astra', 'effort': 'medium'},
@@ -929,7 +933,8 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
                     stdout=json.dumps({
                         'id': SWITCH_CHILD_RUN,
                         'status': 'completed',
-                        'terminal_record': {'nodes': [{'node_id': 'probe', 'output': {'probe_ok': True}}]},
+                        'nodes': [{'nodeId': 'probe', 'output': '{"probe_ok": true}', 'state': 'completed'}],
+                        'terminal_record': {'nodes': [{'node_id': 'probe', 'state': 'completed'}]},
                     }),
                     stderr='',
                 )
@@ -938,10 +943,11 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
                     cmd, 0,
                     stdout=json.dumps({
                         'step': 'probe',
+                        'type': 'node_complete',
                         'execution': {
                             'binding': {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
                             'node': {'id': 'probe'},
-                            'lifecycle': 'completed',
+                            'lifecycle': {'status': 'completed'},
                         },
                         'ts': '2026-12-15T00:00:00Z',
                     }) + '\n',
@@ -949,7 +955,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
                 )
             raise AssertionError(cmd)
 
-        probe_res = ps._default_live_probe(
+        probe_res = pp.default_live_probe(
             {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
             {},
             env={'HOME': str(self.root), 'ARCHON_HOME': str(self.archon_root)},

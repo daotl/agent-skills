@@ -560,7 +560,50 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
     ]
 
 
-def inspect_run(run_id, *, wait_event=None, archon_fn=None):
+def _check_switched_run_routing(run_id, run, switch_doc, *, logs_fn=None, logs_run_fn=None):
+    """Read-only routing verification for switched child runs observed via inspect-run/watch-run."""
+    expected = switch_doc.get('resolved_route')
+    if not isinstance(expected, dict) or not (expected.get('provider') or expected.get('model')):
+        return None, None
+    from provider_route import extract_ai_configuration_route
+    from provider_routing import (
+        event_route_mismatches,
+        extract_provider_events_from_logs,
+        fetch_workflow_logs,
+        summarize_route_events,
+    )
+
+    log_text = (
+        logs_fn(run_id)
+        if logs_fn is not None
+        else fetch_workflow_logs(run_id, run_fn=logs_run_fn, env=_archon_env())
+    )
+    events = extract_provider_events_from_logs(log_text)
+    if not events:
+        obs_p, obs_m, obs_e = extract_ai_configuration_route(run)
+        if obs_p or obs_m:
+            meta_ev = {'node_id': None, 'provider': obs_p, 'model': obs_m, 'effort': obs_e, 'type': 'run_metadata'}
+            mismatches = event_route_mismatches(meta_ev, expected)
+            if mismatches:
+                return False, {
+                    'expected_route': expected,
+                    'observed_event': meta_ev,
+                    'mismatches': mismatches,
+                }
+        return False, None
+
+    summary = summarize_route_events(events, expected)
+    if summary['mismatch'] is not None:
+        bad_ev, mismatches = summary['mismatch']
+        return False, {
+            'expected_route': expected,
+            'observed_event': bad_ev,
+            'mismatches': mismatches,
+        }
+    return summary['verified'], None
+
+
+def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_run_fn=None):
     """Inspect an execute-plan Archon run and triage it for initiating-session notification."""
     validate_run_uuid(run_id)
     require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
@@ -626,15 +669,41 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None):
         base_result['technical_details']['worktree_missing'] = True
     if artifact_errors:
         base_result['technical_details']['artifact_errors'] = artifact_errors
+    routing_mismatch = None
     if isinstance(switch_doc, dict) and switch_doc.get('switch_id'):
-        base_result['technical_details']['provider_switch'] = _bound_value({
+        routing_verified, routing_mismatch = _check_switched_run_routing(
+            run_id, run, switch_doc, logs_fn=logs_fn, logs_run_fn=logs_run_fn,
+        )
+        sw_details = {
             'switch_id': switch_doc.get('switch_id'),
             'parent_run_id': switch_doc.get('parent_run_id'),
             'old_route': switch_doc.get('old_route'),
             'resolved_route': switch_doc.get('resolved_route'),
             'resume_mode': switch_doc.get('resume_mode'),
             'first_unfinished_stage': switch_doc.get('first_unfinished_stage'),
-        })
+        }
+        if routing_verified is not None:
+            sw_details['routing_verified'] = routing_verified
+        if routing_mismatch is not None:
+            sw_details['routing_mismatch'] = routing_mismatch
+        base_result['technical_details']['provider_switch'] = _bound_value(sw_details)
+
+    if routing_mismatch is not None:
+        detail = '; '.join(routing_mismatch['mismatches'])
+        base_result['notification_kind'] = 'technical_failure'
+        base_result['requires_reattach'] = status in _ACTIVE_STATUSES
+        if status in _ACTIVE_STATUSES:
+            base_result['recovery_options'] = [
+                f'Routing mismatch detected on active switched child run `{run_id}` ({detail}); '
+                f'cancel it immediately with `archon workflow cancel {run_id}` (or `archon workflow abandon {run_id}`) '
+                'rather than consuming quota on the unintended provider route.',
+            ]
+        else:
+            base_result['recovery_options'] = [
+                f'Routing mismatch detected on switched child run `{run_id}` ({detail}); '
+                'inspect logs and do not trust results from the unintended provider route.',
+            ]
+        return base_result
 
     if status == 'completed':
         base_result['notification_kind'] = 'completed'
@@ -804,7 +873,7 @@ def _extract_wait_error(proc, wait_payload, stdout):
     return f'archon workflow wait failed (exit {proc.returncode})'
 
 
-def watch_run(run_id, *, timeout=None, run_fn=None, archon_fn=None):
+def watch_run(run_id, *, timeout=None, run_fn=None, archon_fn=None, logs_fn=None):
     """Block on `archon workflow wait <run-id> --json` and return a triaged notification payload."""
     validate_run_uuid(run_id)
     require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
@@ -843,12 +912,12 @@ def watch_run(run_id, *, timeout=None, run_fn=None, archon_fn=None):
         and wait_payload.get('runId') == run_id
         and wait_payload.get('result') == 'deadline'
     ):
-        return inspect_run(run_id, wait_event=wait_payload, archon_fn=archon_fn)
+        return inspect_run(run_id, wait_event=wait_payload, archon_fn=archon_fn, logs_fn=logs_fn)
 
     require(proc.returncode == 0, _extract_wait_error(proc, wait_payload, stdout))
     require(isinstance(wait_payload, dict) and wait_payload.get('ok') is True and wait_payload.get('runId') == run_id,
             'archon workflow wait returned an invalid or mismatched JSON payload')
-    return inspect_run(run_id, wait_event=wait_payload, archon_fn=archon_fn)
+    return inspect_run(run_id, wait_event=wait_payload, archon_fn=archon_fn, logs_fn=logs_fn)
 
 
 def dispatch(command, *argv):
