@@ -14,6 +14,7 @@ from fixture_env import isolate_fixture_env
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d
 import provider_inspect as pi
+import provider_routing as prout
 import provider_switch as ps
 import stage_jump as sj
 import workflow_config as wc
@@ -832,3 +833,117 @@ class ProviderSwitchTestBase(unittest.TestCase):
         self.assertEqual({r['role']: r['reason'] for r in ctx3['evidence_reuse']['rerun_roles']}, {'stale-role': 'input_or_patch_mismatch'})
         self.assertEqual(ctx3['peer_eligibility']['status'], 'not_configured')
         self.assertIsNone(st3['partial_review'])
+
+    def _assert_post_rollback_retry_does_not_collide_with_stale_run(self):
+        """Post-rollback retries mint distinct switch_ids and locate_child_run ignores before_runs."""
+        env_root = self._init_parent_module()
+        with patch.dict(os.environ, env_root):
+            d.select()
+        runs = {
+            ROOT_RUN: self._archon_run(
+                ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+                status='failed', first_node='modules.implement', error='insufficient_quota',
+            ),
+        }
+        ctx, _ = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )
+        args = ps.arguments('switch-provider', [
+            '--run', ROOT_RUN, '--context', ctx['token'], '--reason', 'same retry reason', '--detach',
+        ])
+        claim_path = self.gitdir / ps.SWITCH_DIR_NAME / 'by-parent' / f'{ROOT_RUN}.json'
+        child1_art = self.archon_root / 'artifacts' / 'runs' / SWITCH_CHILD_RUN
+        with self.assertRaisesRegex(ValueError, 'routing error'):
+            ps.execute_switch(
+                d, args, archon_fn=self._fake_archon(runs),
+                run_fn=self._make_fake_dispatch(runs, SWITCH_CHILD_RUN, child1_art, status='running'),
+                adapter_inspector=_agy_ready_adapter,
+                logs_fn=self._ok_logs(provider='pi', model='openai/gpt-6.3-astra', effort='medium'),
+            )
+        self.assertFalse(claim_path.exists())
+        self.assertEqual(runs[SWITCH_CHILD_RUN]['status'], 'cancelled')
+        first_sw_id = runs[SWITCH_CHILD_RUN]['metadata']['inputs']['switch']
+        self.assertFalse((self.gitdir / ps.SWITCH_DIR_NAME / first_sw_id).exists())
+
+        # Direct unit assertion: locate_child_run(..., before_runs={old_id}) skips old_id even if inputs.switch matches.
+        self.assertEqual(
+            prout.locate_child_run(
+                self.gitdir / ps.SWITCH_DIR_NAME / first_sw_id, first_sw_id, self.project['id'],
+                archon_fn=self._fake_archon(runs), parent_run_id=ROOT_RUN,
+            ),
+            SWITCH_CHILD_RUN,
+        )
+        for rdir in (self.archon_root / 'artifacts' / 'runs', None):
+            self.assertIsNone(
+                prout.locate_child_run(
+                    self.gitdir / ps.SWITCH_DIR_NAME / first_sw_id, first_sw_id, self.project['id'],
+                    archon_fn=self._fake_archon(runs), runs_dir=rdir,
+                    before_runs={SWITCH_CHILD_RUN}, parent_run_id=ROOT_RUN,
+                )
+            )
+
+        # (a) Retrying with the SAME token and reason under transient launch failures mints distinct switch_ids & rolls back cleanly.
+        seen_ids = []
+
+        def _transient_fail(mode):
+            def _run(cmd, **kw):
+                if cmd[:3] == ['archon', 'validate', 'workflows']:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
+                if cmd[:3] == ['archon', 'workflow', 'run']:
+                    seen_ids.append(next(v.split('=', 1)[1] for v in cmd if v.startswith('switch=')))
+                    if mode == 'timeout':
+                        raise subprocess.TimeoutExpired(cmd, 60)
+                    return subprocess.CompletedProcess(cmd, 1, stdout=json.dumps({'ok': False}), stderr='')
+                return subprocess.run(cmd, **kw)
+            return _run
+
+        with self.assertRaisesRegex(ValueError, 'launch failed'):
+            ps.execute_switch(
+                d, args, archon_fn=self._fake_archon(runs),
+                run_fn=_transient_fail('ok_false'), adapter_inspector=_agy_ready_adapter,
+            )
+        self.assertNotEqual(seen_ids[-1], first_sw_id)
+        self.assertFalse(claim_path.exists())
+        self.assertFalse((self.gitdir / ps.SWITCH_DIR_NAME / seen_ids[-1]).exists())
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            ps.execute_switch(
+                d, args, archon_fn=self._fake_archon(runs),
+                run_fn=_transient_fail('timeout'), adapter_inspector=_agy_ready_adapter,
+            )
+        self.assertNotIn(seen_ids[-1], {first_sw_id, seen_ids[0]})
+        self.assertFalse(claim_path.exists())
+        self.assertFalse((self.gitdir / ps.SWITCH_DIR_NAME / seen_ids[-1]).exists())
+
+        # (b) Crash-after-claim recovery on a retried switch never matches the stale rolled-back Archon run.
+        def _crash_after_claim(cmd, **kw):
+            if cmd[:3] == ['archon', 'validate', 'workflows']:
+                return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
+            if cmd[:3] == ['archon', 'workflow', 'run']:
+                seen_ids.append(next(v.split('=', 1)[1] for v in cmd if v.startswith('switch=')))
+                raise RuntimeError('simulated crash after claim')
+            return subprocess.run(cmd, **kw)
+
+        with self.assertRaisesRegex(RuntimeError, 'simulated crash after claim'):
+            ps.execute_switch(
+                d, args, archon_fn=self._fake_archon(runs),
+                run_fn=_crash_after_claim, adapter_inspector=_agy_ready_adapter,
+            )
+        self.assertTrue(claim_path.exists())
+        crashed_sw_id = json.loads(claim_path.read_text(encoding='utf-8'))['switch_id']
+        self.assertEqual(crashed_sw_id, seen_ids[-1])
+        self.assertNotEqual(crashed_sw_id, first_sw_id)
+        self.assertFalse((self.gitdir / ps.SWITCH_DIR_NAME / crashed_sw_id / 'launch.json').exists())
+
+        child2_art = self.archon_root / 'artifacts' / 'runs' / SECOND_CHILD_RUN
+        res = ps.execute_switch(
+            d, args, archon_fn=self._fake_archon(runs),
+            run_fn=self._make_fake_dispatch(runs, SECOND_CHILD_RUN, child2_art, status='running'),
+            adapter_inspector=_agy_ready_adapter, logs_fn=self._ok_logs(),
+        )
+        self.assertEqual(res['switch_id'], crashed_sw_id)
+        self.assertEqual(res['child_run_id'], SECOND_CHILD_RUN)
+        self.assertEqual(res['status'], 'verified')
+        self.assertFalse(res.get('recovered_existing_child', False))
+        self.assertEqual(runs[SECOND_CHILD_RUN]['metadata']['inputs']['switch'], crashed_sw_id)

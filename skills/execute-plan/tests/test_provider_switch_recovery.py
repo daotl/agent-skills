@@ -984,5 +984,8 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
     def test_chained_switch_non_review_size_modules_ignores_and_clears_stale_switch_evidence(self):
         self._run_chained_non_review_switch(mode='size_modules')
 
+    def test_post_rollback_retry_mints_distinct_switch_id_and_skips_stale_run(self):
+        self._assert_post_rollback_retry_does_not_collide_with_stale_run()
+
 if __name__ == '__main__':
     unittest.main()

@@ -151,8 +151,8 @@ def locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdou
             and _run_matches_switch(cand_run, switch_id, parent_run_id=parent_run_id)
         ):
             return parsed_id
+    prior = set(before_runs or ())
     if runs_dir is not None and Path(runs_dir).is_dir():
-        prior = before_runs if before_runs is not None else set()
         for entry in Path(runs_dir).iterdir():
             if entry.name in prior or not entry.is_dir() or not UUID_RE.fullmatch(entry.name):
                 continue
@@ -170,6 +170,8 @@ def locate_child_run(switch_dir, switch_id, project_id, *, archon_fn=None, stdou
     runs_list = runs_doc.get('runs') if isinstance(runs_doc, dict) else (runs_doc if isinstance(runs_doc, list) else [])
     for item in runs_list:
         if not isinstance(item, dict):
+            continue
+        if item.get('id') in prior:
             continue
         if project_id and item.get('codebase_id') not in (None, project_id):
             continue

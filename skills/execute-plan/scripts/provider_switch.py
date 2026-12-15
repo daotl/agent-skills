@@ -447,7 +447,7 @@ def _stage_and_claim_switch(d, root, gitdir, ctx, state, args, env, call_run):
         gitdir=gitdir,
         dir_name=SWITCH_DIR_NAME,
         kind_label='provider switch',
-        id_seed=f"{ctx['token']}:{args.reason}:{args.authorized_by}:{args.executed_by}",
+        id_seed=f"{ctx['token']}:{args.reason}:{args.authorized_by}:{args.executed_by}:{os.urandom(16).hex()}",
         render_limits=render_limits,
         extra_nodes=extra_nodes,
         route=resolved_route,
