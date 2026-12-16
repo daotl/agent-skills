@@ -41,7 +41,7 @@ run = ["cargo", "test", "--locked"]
 
 ## Stages
 
-A stage text says only HOW the assistant should do a step: which skill or method, with which arguments. The workflow always adds the rules of the step (what may be edited, that reviews are read-only, that the implementer commits and the fixer does not, the review scope, the receipt fields), so a stage text cannot switch them off.
+A stage text says only HOW the assistant should do a step: which skill or method, with which arguments. The workflow always adds the rules of the step (what may be edited in the repository worktree, that code reviews keep the repository worktree strictly read-only while permitting out-of-worktree CE temporary review artifacts under `/tmp/compound-engineering-$(id -u)/` or `$TMPDIR/compound-engineering-$(id -u)/`, that the implementer commits and the fixer does not, the review scope, the receipt fields), so a stage text cannot switch them off.
 
 For the `implement` stage, `execute-plan` always supplies the same unified module context in `$module.output` and `$ARTIFACTS_DIR/execute-plan-scope.json` regardless of stage configuration: approved plan path and SHAs (`plan`, `approved_sha`, `reviewed_sha`), current module and its units/deliverables (`scope`, `refs`, `module_index`, `module_count`, `is_whole_plan`, `other_modules`, `reason`), base commit (`base`), acceptance check (`acceptance`), and allowed modification scope (`allowed_scope`, including `protected_paths` and `excluded_modules`). Built-in templates may also declare an adapter that converts that unified context into executor-specific input (overriding `[stages].implement` in `.execute-plan/config.toml` disables the template's `implement` adapter).
 

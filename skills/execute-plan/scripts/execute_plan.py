@@ -24,6 +24,7 @@ import plan_markdown as pmd
 import plan_modules as pm
 import provider_route as pr
 import review_commits as rc
+import review_temp_policy as rtp
 import stage_diagnostics as sd
 import workflow_config as wc
 
@@ -1060,15 +1061,9 @@ def prepare_review_patch(ctx, reviewed):
 
 def _format_review_token(key, value):
     require(isinstance(value, str), f'invalid {key} token value')
-    require(
-        not any(ord(ch) < 32 or ord(ch) == 127 or ch in ('\x85', '\u2028', '\u2029', '`') for ch in value),
-        f'unsafe character in {key} token value',
-    )
+    require(not rtp.has_unsafe_review_chars(value), f'unsafe character in {key} token value')
     require(bool(value.strip()), f'empty {key} token value')
-    if not any(ch.isspace() or ch in '"\'' for ch in value):
-        return f'{key}:{value}'
-    escaped = value.replace('\\', '\\\\').replace('"', '\\"')
-    return f'{key}:"{escaped}"'
+    return f'{key}:{rtp.format_review_path(value)}'
 
 
 def verified_review_patch_metadata():
@@ -1153,6 +1148,15 @@ def _code_review_patch_note():
         f'Pass `{arg_str}`{plan_rule} to any code-review skill that accepts caller-supplied patch arguments '
         '(such as ce-code-review); never regenerate a wider `git diff` that includes workflow journals.'
     )
+
+
+def allowed_review_temp_roots(env=None, *, primary_base=None):
+    """Return validated out-of-worktree CE temporary review root directories for the current user."""
+    return rtp.allowed_review_temp_roots(sys.modules[__name__], env=env, primary_base=primary_base)
+
+
+def _review_temp_dir_note(name):
+    return rtp.review_temp_dir_note(sys.modules[__name__], name)
 
 
 INTERRUPTED_PLAN = 'plan review interrupted before commit; re-review the current draft'
@@ -1399,16 +1403,18 @@ def workflow_stage(name):
     if name not in ('plan_review', 'code_review'):
         return method + sw_note
     patch_note = _code_review_patch_note() if name == 'code_review' else ''
+    temp_dir_note = _review_temp_dir_note(name)
     return (method + '\nFor a transient transport failure or a missing agent response, retry only that task, '
             'at most twice (wait 2s then 4s). Keep completed task receipts only for identical content, scope '
             'and model configuration; if uncertain, review again. Do not switch models. Do not retry quota '
             'exhaustion, invalid authentication, permission denial, unavailable extensions, workspace mismatch '
-            'or product decisions. Never loosen read-only permissions or treat ACP end_turn alone as review '
+            'or product decisions. Never loosen repository worktree or external peer read-only permissions or '
+            'treat ACP end_turn alone as review '
             'completion; preserve external review failure reasons and coverage status in external_review (and '
             f'mark an authorized local fallback as "{LOCAL_FALLBACK_NOTE}"). '
             'List unfinished reviewer/scope pairs with reasons in missing_tasks, human questions in decisions, '
             'and unmet environment conditions in prerequisites. Use empty arrays when none; report all '
-            'simultaneous issues.' + patch_note + sw_note)
+            'simultaneous issues.' + temp_dir_note + patch_note + sw_note)
 
 
 def inspected_changes():

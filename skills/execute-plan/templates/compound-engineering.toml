@@ -13,7 +13,11 @@ dispatch; if required reviewers cannot actually be dispatched, report incomplete
 them with a solo review. Record any external cross-model peer outcome in external_review (preserving its classified \
 failure_class, failure_reason, acp_outcome, acpx_exit, message_chunks, permission_category, and usable_receipt \
 without guessing unknown categories or echoing raw prompt, reply, credentials, or unsanitized stderr); never treat \
-ACP end_turn alone as completion, never loosen read-only permissions on permission denial, and if existing fallback \
+ACP end_turn alone as completion, keep repository worktree edits restricted to the plan file only, never loosen \
+external/cross-model read-only permissions on permission denial, and allow CE temporary review artifacts strictly \
+outside the repository worktree ONLY under the driver-validated scratch directory named in the stage instructions \
+(from /tmp/compound-engineering-$(id -u)/ or $TMPDIR/compound-engineering-$(id -u)/, user-owned non-symlink; \
+never use a root rejected there, and report a prerequisite blocker if none was validated). If existing fallback \
 rules used a local reviewer instead, set external_review.status to "local_fallback", usable_receipt to false, and \
 state "本地替代，未获独立跨模型回执". Report it in skills as "compound-engineering <version> (ce-doc-review)", \
 reading the version from the plugin manifest (plugin.json) of the installation the skill was loaded from."""
@@ -50,8 +54,13 @@ required reviewers, report incomplete coverage. Record the external cross-model 
 (preserving its classified failure_class, failure_reason, acp_outcome, acpx_exit, message_chunks, \
 permission_category, and usable_receipt without guessing unknown categories or echoing raw patch, prompt, reply, \
 credentials, or unsanitized stderr): never treat ACP end_turn alone as a completed external review, never mark \
-an external review without a usable receipt as completed, and never loosen read-only permissions \
-(--approve-reads --non-interactive-permissions deny) on a permission denial. If ce-code-review fell back to a \
+an external review without a usable receipt as completed, keep the repository worktree strictly read-only (no \
+repository writes, untracked files, or commits), and never loosen external peer read-only permissions \
+(--approve-reads --non-interactive-permissions deny) on a permission denial; allow ce-code-review to write \
+temporary review artifacts strictly outside the repository worktree ONLY under the driver-validated scratch \
+directory named in the stage instructions (from /tmp/compound-engineering-$(id -u)/ or \
+$TMPDIR/compound-engineering-$(id -u)/, user-owned non-symlink; never use a root rejected there, and report a \
+prerequisite blocker if none was validated). If ce-code-review fell back to a \
 local adversarial reviewer under its existing rules, set external_review.status to "local_fallback", \
 usable_receipt to false, keep the classified failure reason, and state "本地替代，未获独立跨模型回执"; \
 otherwise if the external review failed without an authorized fallback, set external_review.status to "failed", \
