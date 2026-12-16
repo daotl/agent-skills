@@ -486,7 +486,7 @@ class ExternalReviewCoverageTest(unittest.TestCase):
         d.file_for('code-commit').unlink(missing_ok=True)
         d.file_for('recovery').unlink(missing_ok=True)
         d.file_for('replacement').unlink(missing_ok=True)
-        sha = d.head()
+        sha = d.begin('code')
 
         # 4. Null on required fields, unknown keys (even with null), or wrong non-null types are rejected.
         for bad_ext, pattern in [

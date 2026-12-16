@@ -38,8 +38,13 @@ installation the skills were loaded from."""
 
 code_review = """
 Load the actual ce-code-review SKILL.md from the assistant's normally installed Compound Engineering skills. \
-Run it with mode:agent base:<the base SHA in the scope file>. Add plan:<review_plan> ONLY when review_plan is \
-non-null; otherwise omit plan: and give every reviewer the active deliverable and acceptance check as its \
+Run it with mode:agent base:<the base SHA in the scope file> patch_file:<patch_file from \
+execute-plan-review-patch.json> patch_sha256:<patch_sha256 from execute-plan-review-patch.json> \
+reviewed_head:<reviewed_head from execute-plan-review-patch.json> and scope:<scope_token from \
+execute-plan-review-patch.json> (omit scope: when scope_token is null), using the exact driver-supplied values \
+from execute-plan-review-patch.json (never regenerate a wider git diff that includes workflow journals). Add \
+plan:<review_plan> ONLY when review_plan is non-null; otherwise omit plan: and give every reviewer the active \
+deliverable and acceptance check as its \
 completeness criteria, and do not retain inferred whole-plan omissions. If the assistant cannot dispatch the \
 required reviewers, report incomplete coverage. Record the external cross-model peer outcome in external_review \
 (preserving its classified failure_class, failure_reason, acp_outcome, acpx_exit, message_chunks, \

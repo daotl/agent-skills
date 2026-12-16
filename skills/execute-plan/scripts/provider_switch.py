@@ -956,7 +956,9 @@ def seed_switch(d, plan, rev, switch_id):
             d.store('fix-receipt', fix_rec)
 
         if record.get('patch_sha256') is not None and record.get('base') is not None:
-            digest = d.review_patch(record['base'], record['head'], write=True)
+            digest = (d.prepare_review_patch(record['scope_ctx'], record['head'])
+                      if isinstance(record.get('scope_ctx'), dict)
+                      else d.review_patch(record['base'], record['head'], write=True))
             require(digest == record['patch_sha256'],
                     'authoritative review patch changed after provider switch authorization')
 

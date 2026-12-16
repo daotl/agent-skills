@@ -797,10 +797,9 @@ class ExecutePlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'recovery'):
             d.review_receipt('code', sha, self.report(blockers=['review interrupted']))
         token = d.recovery_context()
-        # Change only Git's rendering and provide the matching new authoritative bytes.
-        base = d.load('partition')['partition_sha']
+        # Change only Git's rendering and provide the matching new authoritative bytes + metadata.
         d.git('config', 'diff.noprefix', 'true')
-        patch_path.write_bytes(d.subprocess.check_output(['git', 'diff', '--binary', base, sha, '--', '.']))
+        d.prepare_review_patch(d.load('scope'), sha)
         self.assertNotEqual(before, patch_path.read_bytes())
         self.assertNotEqual(token, d.recovery_context())
 

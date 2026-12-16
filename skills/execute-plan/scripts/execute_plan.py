@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -535,8 +536,9 @@ def load(key):
     return json.loads(file_for(key).read_text())
 
 
-def _clear_review_evidence():
-    for key in ('switch-evidence', 'partial-review'):
+def _clear_review_evidence(*, keep_review_patch=False):
+    keys = ('switch-evidence', 'partial-review') if keep_review_patch else ('switch-evidence', 'partial-review', 'review-patch')
+    for key in keys:
         file_for(key).unlink(missing_ok=True)
 
 
@@ -947,10 +949,56 @@ def review_pathspec():
     return ['--', '.', f':(exclude){code_journal()}', f':(exclude){modules_journal()}']
 
 
-def review_patch(base, reviewed, *, write=False):
-    """Generate or verify the binary-safe patch shown to the code reviewer."""
+_REV_RE = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
+_HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
+_MAX_SCOPE_TOKEN_LEN = 128
+
+
+def review_patch_path():
+    return file_for('scope').parent / 'execute-plan-review.diff'
+
+
+def _open_regular_nofollow(path, message):
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(message) from exc
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode), message)
+        return os.fdopen(fd, 'rb'), st.st_size
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _load_json_nofollow(path, message):
+    stream, _ = _open_regular_nofollow(path, message)
+    with stream:
+        try:
+            return json.loads(stream.read().decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(message) from exc
+
+
+def _sanitize_scope_token(scope):
+    require(isinstance(scope, str), 'invalid scope value')
+    cleaned = re.sub(r'[^A-Za-z0-9._,/-]+', '-', scope.strip()).strip('-')
+    cleaned = re.sub(r'-{2,}', '-', cleaned)
+    if not cleaned:
+        return None
+    if len(cleaned) <= _MAX_SCOPE_TOKEN_LEN:
+        return cleaned
+    suffix = hashlib.sha256(cleaned.encode('utf-8')).hexdigest()[:12]
+    prefix = cleaned[:_MAX_SCOPE_TOKEN_LEN - len(suffix) - 1].rstrip('-')
+    return f'{prefix}-{suffix}' if prefix else suffix
+
+
+def _review_patch_with_size(base, reviewed, *, write=False):
+    """Generate or verify the binary-safe patch shown to the code reviewer, returning (sha256, bytes)."""
     git('merge-base', '--is-ancestor', base, reviewed)
-    path = file_for('scope').parent / 'execute-plan-review.diff'
+    path = review_patch_path()
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         expected = Path(tmp) / 'review.diff'
         with expected.open('w+b') as stream:
@@ -958,14 +1006,153 @@ def review_patch(base, reviewed, *, write=False):
                             *review_pathspec()], check=True, stdout=stream)
             stream.seek(0)
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            size = stream.tell()
         if write:
             expected.replace(path)
-        else:
-            message = 'missing or incorrect review patch; run recovery-context repair-patch, then re-review'
-            require(path.is_file() and not path.is_symlink(), message)
-            with path.open('rb') as actual:
-                require(hashlib.file_digest(actual, 'sha256').hexdigest() == digest, message)
-        return digest
+            return digest, size
+    message = 'missing or incorrect review patch; run recovery-context repair-patch, then re-review'
+    actual, actual_size = _open_regular_nofollow(path, message)
+    with actual:
+        actual_digest = hashlib.file_digest(actual, 'sha256').hexdigest()
+    require(actual_digest == digest and actual_size == size, message)
+    return digest, actual_size
+
+
+def review_patch(base, reviewed, *, write=False):
+    """Generate or verify the binary-safe patch shown to the code reviewer."""
+    digest, _ = _review_patch_with_size(base, reviewed, write=write)
+    return digest
+
+
+def _require_safe_review_patch_meta_path():
+    meta_path = file_for('review-patch')
+    require(not meta_path.is_symlink() and (not meta_path.exists() or meta_path.is_file()),
+            'symlinked or unsafe review-patch metadata file; inspect and remove the unsafe entry in ARTIFACTS_DIR')
+    return meta_path
+
+
+def prepare_review_patch(ctx, reviewed):
+    """Write the authoritative code-review patch and its bound metadata artifact atomically."""
+    require(isinstance(ctx, dict) and isinstance(ctx.get('base'), str) and isinstance(ctx.get('scope'), str),
+            'invalid code review scope for review patch')
+    require(bool(_REV_RE.fullmatch(ctx['base'])) and bool(_REV_RE.fullmatch(reviewed)),
+            'invalid base or reviewed_head SHA for review patch')
+    meta_path = _require_safe_review_patch_meta_path()
+    digest, size = _review_patch_with_size(ctx['base'], reviewed, write=True)
+    path = review_patch_path()
+    require(path.is_file() and not path.is_symlink(), 'missing or unsafe review patch file')
+    payload = {
+        'scope': ctx['scope'],
+        'scope_token': _sanitize_scope_token(ctx['scope']),
+        'base': ctx['base'],
+        'reviewed_head': reviewed,
+        'patch_file': str(path.resolve()),
+        'patch_sha256': digest,
+        'patch_bytes': size,
+        'review_plan': ctx.get('review_plan'),
+    }
+    with tempfile.TemporaryDirectory(dir=meta_path.parent) as tmp:
+        staged = Path(tmp) / 'review-patch.json'
+        staged.write_text(json.dumps(payload), encoding='utf-8')
+        staged.replace(meta_path)
+    return digest
+
+
+def _format_review_token(key, value):
+    require(isinstance(value, str), f'invalid {key} token value')
+    require(
+        not any(ord(ch) < 32 or ord(ch) == 127 or ch in ('\x85', '\u2028', '\u2029', '`') for ch in value),
+        f'unsafe character in {key} token value',
+    )
+    require(bool(value.strip()), f'empty {key} token value')
+    if not any(ch.isspace() or ch in '"\'' for ch in value):
+        return f'{key}:{value}'
+    escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+    return f'{key}:"{escaped}"'
+
+
+def verified_review_patch_metadata():
+    """Verify execute-plan-review-patch.json against active scope, HEAD, and live patch bytes."""
+    scope_path = file_for('scope')
+    meta_path = file_for('review-patch')
+    ctx = _load_json_nofollow(scope_path, 'missing or unsafe scope metadata file; run recovery-context repair-patch')
+    meta = _load_json_nofollow(meta_path, 'missing or unsafe review-patch metadata file; run recovery-context repair-patch')
+    require(isinstance(meta, dict) and isinstance(ctx, dict),
+            'invalid review-patch or scope metadata; run recovery-context repair-patch')
+    require(isinstance(ctx.get('base'), str) and isinstance(ctx.get('scope'), str),
+            'invalid scope metadata; run recovery-context repair-patch')
+    reviewed = head()
+    require(
+        bool(_REV_RE.fullmatch(ctx['base']))
+        and bool(_REV_RE.fullmatch(reviewed))
+        and isinstance(meta.get('patch_sha256'), str)
+        and bool(_HEX64_RE.fullmatch(meta['patch_sha256'])),
+        'invalid SHA or digest in review-patch metadata; run recovery-context repair-patch',
+    )
+    expected_scope_token = _sanitize_scope_token(ctx['scope'])
+    require(
+        meta.get('scope') == ctx['scope']
+        and meta.get('scope_token') == expected_scope_token
+        and meta.get('base') == ctx['base']
+        and meta.get('reviewed_head') == reviewed
+        and meta.get('review_plan') == ctx.get('review_plan'),
+        'stale or mismatched review-patch metadata; run begin code or recovery-context repair-patch',
+    )
+    path = review_patch_path()
+    require(not path.is_symlink() and path.is_file(),
+            'missing or unsafe review patch file; run recovery-context repair-patch')
+    resolved = str(path.resolve())
+    require(meta.get('patch_file') == resolved,
+            'review-patch path mismatch; run recovery-context repair-patch')
+    digest, actual_size = _review_patch_with_size(ctx['base'], reviewed, write=False)
+    require(meta.get('patch_sha256') == digest,
+            'review-patch digest mismatch; run recovery-context repair-patch')
+    require(
+        type(meta.get('patch_bytes')) is int and meta['patch_bytes'] == actual_size,
+        'review-patch byte size mismatch; run recovery-context repair-patch',
+    )
+    return meta
+
+
+def _code_review_patch_note():
+    scope_path = file_for('scope')
+    meta_path = file_for('review-patch')
+    require(not scope_path.is_symlink(),
+            'unsafe symlinked scope metadata file; inspect and remove the unsafe entry in ARTIFACTS_DIR')
+    require(not meta_path.is_symlink(),
+            'missing or unsafe review-patch metadata file; inspect and remove the unsafe entry in ARTIFACTS_DIR')
+    if not (scope_path.exists() and meta_path.exists()):
+        return ''
+    meta = verified_review_patch_metadata()
+    tokens = [
+        _format_review_token('base', meta['base']),
+        _format_review_token('patch_file', meta['patch_file']),
+        _format_review_token('patch_sha256', meta['patch_sha256']),
+        _format_review_token('reviewed_head', meta['reviewed_head']),
+    ]
+    scope_token = meta.get('scope_token')
+    if scope_token:
+        tokens.append(_format_review_token('scope', scope_token))
+    review_plan = meta.get('review_plan')
+    if isinstance(review_plan, str) and review_plan.strip():
+        tokens.append(_format_review_token('plan', review_plan))
+    arg_str = ' '.join(tokens)
+    plan_rule = (
+        ' (including `plan:` because `review_plan` is non-null)'
+        if isinstance(review_plan, str) and review_plan.strip()
+        else ' (omit `plan:` because `review_plan` is null)'
+    )
+    return (
+        '\nAuthoritative code-review patch (execute-plan-review-patch.json in ARTIFACTS_DIR):\n'
+        f'- base: {meta["base"]}\n'
+        f'- patch_file: {meta["patch_file"]}\n'
+        f'- patch_sha256: {meta["patch_sha256"]}\n'
+        f'- reviewed_head: {meta["reviewed_head"]}\n'
+        f'- scope_token: {scope_token if scope_token is not None else "null"}\n'
+        f'- review_plan: {review_plan if review_plan is not None else "null"}\n'
+        f'Pass `{arg_str}`{plan_rule} to any code-review skill that accepts caller-supplied patch arguments '
+        '(such as ce-code-review); never regenerate a wider `git diff` that includes workflow journals.'
+    )
 
 
 INTERRUPTED_PLAN = 'plan review interrupted before commit; re-review the current draft'
@@ -1010,7 +1197,7 @@ def _begin(kind):
             store('plan-round', {'sha': reviewed, 'number': previous['number'] + 1})
     elif not pending_review(kind):
         file_for('fix-receipt').unlink(missing_ok=True)
-        review_patch(load('scope')['base'], reviewed, write=True)
+        prepare_review_patch(load('scope'), reviewed)
     else:
         file_for('fix-receipt').unlink(missing_ok=True)
     return reviewed
@@ -1211,6 +1398,7 @@ def workflow_stage(name):
         return method + sw_note
     if name not in ('plan_review', 'code_review'):
         return method + sw_note
+    patch_note = _code_review_patch_note() if name == 'code_review' else ''
     return (method + '\nFor a transient transport failure or a missing agent response, retry only that task, '
             'at most twice (wait 2s then 4s). Keep completed task receipts only for identical content, scope '
             'and model configuration; if uncertain, review again. Do not switch models. Do not retry quota '
@@ -1220,7 +1408,7 @@ def workflow_stage(name):
             f'mark an authorized local fallback as "{LOCAL_FALLBACK_NOTE}"). '
             'List unfinished reviewer/scope pairs with reasons in missing_tasks, human questions in decisions, '
             'and unmet environment conditions in prerequisites. Use empty arrays when none; report all '
-            'simultaneous issues.' + sw_note)
+            'simultaneous issues.' + patch_note + sw_note)
 
 
 def inspected_changes():
@@ -1260,12 +1448,15 @@ def recovery_context(action=None, *, allow_code_fixes=False):
     if kind == 'code':
         require_canonical_plan(record['sha'])
         if action == 'repair-patch':
+            _require_safe_review_patch_meta_path()
             # Invalidate outstanding tokens before replacing the evidence. Repair is not a review.
             store('recovery', {**record, 'patch_repair': os.urandom(16).hex()})
             file_for('replacement').unlink(missing_ok=True)
-            review_patch(scope['base'], record['sha'], write=True)
+            prepare_review_patch(scope, record['sha'])
             return None
         context.append(review_patch(scope['base'], record['sha']))
+        if not allow_code_fixes:
+            verified_review_patch_metadata()
     active_route, _, _ = pr.active_route_context(sys.modules[__name__])
     if active_route is not None:
         context.append({'execution_route': active_route})
@@ -1427,6 +1618,7 @@ def review_receipt(kind, reviewed, report):
     try:
         if kind == 'code' and recovered is None:
             review_patch(load('scope')['base'], reviewed)
+            verified_review_patch_metadata()
         items, _ = validate_report(report)
         if recovered:
             require(canonical_report(report) == canonical_report(recovered),
@@ -1513,7 +1705,7 @@ def review_action(reviewed, report):
     if findings:
         ctx = load('scope')
         store('fix-receipt', {'scope': ctx['scope'], 'base': ctx['base'], 'sha': reviewed, 'report': report})
-        _clear_review_evidence()
+        _clear_review_evidence(keep_review_patch=True)
         return 'fix'
     file_for('fix-receipt').unlink(missing_ok=True)
     return finish('code', reviewed, report)
