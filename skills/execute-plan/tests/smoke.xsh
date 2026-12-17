@@ -1,6 +1,6 @@
 # Real Archon + Git in a disposable repository, with synthetic agents in place of the prompts.
 # No model calls or credentials. Run: uvx --from xonsh --with pyyaml xonsh --no-rc tests/smoke.xsh
-import json, shlex, shutil, subprocess, sys
+import json, shlex, shutil, subprocess, sys, tomllib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import yaml
@@ -10,12 +10,32 @@ script = Path(__file__).resolve()
 skill = script.parents[1]
 plan = Path('docs/dev/plans/example-plan.md')
 journal = 'docs/dev/plans/example-code-review.md'
+config = Path('.execute-plan/config.toml')
+# Same above-threshold diff for both methods: only the CE template should dispatch simplify.
+source = Path('names.py')
+original = '''def names(rows):
+    result = []
+    for row in rows:
+        if not row['active']:
+            continue
+        name = row['name'].strip()
+        if not name:
+            continue
+        result.append(name)
+    result.sort()
+    return result
+'''
+refactored = '''def names(rows):
+    active = (row['name'].strip() for row in rows if row['active'])
+    return sorted(name for name in active if name)
+'''
 
 
 def agent(node):
     def report(*findings):
         return dict(coverage_complete=True, findings=findings, blockers=[], summary='fixture review',
-                    skills=['fixture-reviewer 1.2.3'], missing_tasks=[], decisions=[], prerequisites=[])
+                    skills=['fixture-reviewer 1.2.3'], missing_tasks=[], decisions=[], prerequisites=[],
+                    external_review=None, role_routes=None)
 
     text = plan.read_text()
     replacement = Path($ARTIFACTS_DIR) / 'execute-plan-replacement.json'
@@ -73,10 +93,25 @@ def agent(node):
         calls = Path($ARTIFACTS_DIR) / 'fixture-implement-calls'
         with calls.open('a') as log:
             print(scope, file=log)
+        handoff = None
+        if tomllib.loads(config.read_text()).get('template') == 'compound-engineering':
+            handoff = dict(simplified_through=None, proof_tests=[], settled_decision_conflicts=[])
+        if 'simplify fixture' in text:
+            source.write_text(original)
+            git add -- @(source)
         target.write_text('first')
         git add -- @(target)
         git commit -qm implement
-        return dict(status='complete', not_published=True, verification='fixture', skills=['fixture-worker 4.5.6'])
+        return dict(status='complete', not_published=True, verification='fixture', skills=['fixture-worker 4.5.6'],
+                    handoff=handoff, blocker=None)
+    if node == 'simplify':
+        assert 'CE simplify fixture' in text, 'unexpected simplify dispatch'
+        assert source.read_text() == original
+        source.write_text(refactored)
+        git add -- @(source)
+        git commit -qm simplify
+        return dict(status='complete', not_published=True, changed=True, mode_used='single-pass',
+                    summary='Simplified active name filtering', skills=['ce-simplify-code 1.2.3'], blocker=None)
     six_fixes = 'six fixes' in text and scope in ('U1', 'U1,U3')
     exhaust_final = 'exhaust final' in text and final
     final_three_fixes = 'final three fixes' in text and final
@@ -106,7 +141,7 @@ def agent(node):
         target.write_text(target.read_text() + f'\nfix {fix_count + 1}')
     else:
         target.write_text(expected)
-    return dict(complete=True, evidence='checked')
+    return dict(complete=True, evidence='checked', blocker=None)
 
 
 def fake_turns(nodes):
@@ -192,7 +227,8 @@ def run_plan(home, content, commits, modules, final_rounds):
         if receipt is None:
             assert 'lost receipt' in content
             receipt = dict(coverage_complete=True, findings=['ambiguous'], blockers=[], skills=['fixture-reviewer 1.2.3'])
-        receipt.update(missing_tasks=[], decisions=[], prerequisites=[], summary='fixture re-reviewed resolved decision')
+        receipt.update(missing_tasks=[], decisions=[], prerequisites=[], summary='fixture re-reviewed resolved decision',
+                       external_review=None, role_routes=None)
         subprocess.run([sys.executable, driver, 'supply-review', token], input=json.dumps(receipt),
                        text=True, env=env, cwd=cwd, check=True)
         if 'lost bookkeeping' in content:
@@ -217,7 +253,16 @@ def run_plan(home, content, commits, modules, final_rounds):
     entries = sum(line.startswith('## ') for line in log)
     assert sum(line.startswith('Versions: execute-plan ') and not line.endswith('unknown') for line in log) == entries
     assert log.count('Review skills: fixture-reviewer 1.2.3') == entries
-    assert 'Implementation skills: fixture-worker 4.5.6' in log
+    if 'CE simplify fixture' in content:
+        assert show(source) == refactored.strip()
+        assert any(line.startswith('Simplify:') and 'applied' in line for line in log), log
+        assert any(line.startswith('Implementation skills:') and 'fixture-worker 4.5.6' in line
+                   and 'ce-simplify-code 1.2.3' in line for line in log), log
+    else:
+        assert 'Implementation skills: fixture-worker 4.5.6' in log
+        if 'generic simplify fixture' in content:
+            assert show(source) == original.strip()
+            assert any(line.startswith('Simplify:') and 'skipped' in line for line in log), log
     assert show(plan.with_name('example-plan-review.md')).splitlines().count('No findings.') == 1
     modules_doc = show(plan.with_name('example-plan-modules.md'))
     assert '- Order: ' + ' → '.join(modules) in modules_doc, modules_doc
@@ -283,12 +328,12 @@ print(d.finish(*args[:2], report, *args[2:]) if cmd == 'finish' else d.review_ac
         git init -q -b main
         git config user.email fixture@example.invalid
         git config user.name 'Plan fixture'
-        config = Path('.execute-plan/config.toml')
         for path in (plan, config):
             path.parent.mkdir(parents=True, exist_ok=True)
         # An explicit plan directory, a built-in template and one verification rule.
-        config.write_text('plan_dir = "docs/dev/plans"\ntemplate = "compound-engineering"\n'
+        generic_config = ('plan_dir = "docs/dev/plans"\n'
                           '[[verify]]\npaths = ["*.md"]\nrun = ["git", "rev-parse", "--verify", "HEAD"]\n')
+        config.write_text('template = "compound-engineering"\n' + generic_config)
         assert not Path('tools').exists() and not Path('.archon').exists()
         git remote add origin git@github.com:fixture/execute-plan.git
         plan.touch()
@@ -332,8 +377,12 @@ print(d.finish(*args[:2], report, *args[2:]) if cmd == 'finish' else d.review_ac
         assert $(git -C @(sixth) show @(f'HEAD:{journal}')).count('- needs fix') == 6
         assert len({first, second, third, fourth, fifth, sixth}) == 6
 
-        # Exhausting code_review.max_iterations must stop without creating a clean receipt or advancing the module.
+        config.write_text(generic_config)
+        run_plan(home, '### U1. Filter active names (generic simplify fixture)\n', 6, ['U1'], 0)
         git restore --source=main --staged --worktree -- @(config)
+        run_plan(home, '### U1. Filter active names (CE simplify fixture)\n', 7, ['U1'], 0)
+
+        # Exhausting code_review.max_iterations must stop without creating a clean receipt or advancing the module.
         with config.open('a') as f:
             f.write('\n[code_review]\nmax_iterations = 2\n')
         plan.write_text('### U1. Exhaust code review (six fixes)\n')

@@ -114,9 +114,16 @@ template = "compound-engineering"
 protected = ["CLAUDE.md"]
 
 # Optional. Per-step overrides on top of the template or the defaults.
-# Allowed keys: plan_review, implement, code_review, fix.
+# Allowed keys: plan_review, implement, simplify, code_review, fix.
 [stages]
 code_review = "Load the <skill> skill and run it against the base SHA in the scope file."
+
+# Optional. Requires a template or [stages].simplify method.
+# [simplify]
+# enabled = true
+# min_lines = 10
+# size_cutoff = 30
+# risk_paths = ["src/critical/*"]
 
 # Optional. Override the default 10-round limit for plan_review, code_review, or final_review
 # (positive integers >= 1; omitting [final_review] inherits [code_review].max_iterations).
@@ -137,6 +144,7 @@ run = ["pnpm", "--dir", "ui", "test"]
 Rules:
 
 - Top-level keys (`plan_dir`, `template`, `protected`) come before the first `[section]`, as TOML requires.
+- Generic runs skip simplification unless configured. The CE template enables it unless `implement` is overridden; opt back in with `[simplify].enabled = true` or `[stages].simplify`. Explicit `false` disables it. Explain that edits trigger a second verification pass. Keep `min_lines` ≥ 0 and `size_cutoff` ≥ 1 (integers); `risk_paths` adds nonempty globs.
 - Stage text is written in English, as an instruction to the assistant: which skill or method to use and with which arguments. Keep it to a few sentences.
 - Do not restate or weaken the rules of a step. The workflow always adds them: what may be edited, that reviews are read-only, that the implementer commits and the fixer does not, the review scope, and the receipt fields. A stage text cannot turn those off.
 - A replacement that cannot produce the receipt (for example a reviewer that cannot say whether its coverage was complete) is not a valid replacement; tell the user instead of configuring it.
@@ -149,7 +157,7 @@ The full reference is `references/configuration.md` in the `execute-plan` skill.
 ## 5. Check and hand over
 
 ```sh
-for s in plan_review implement code_review fix; do mise exec -- python3 <driver> stage "$s"; done
+for s in plan_review implement simplify code_review fix; do mise exec -- python3 <driver> stage "$s"; done
 mise exec -- python3 <driver> review-limits
 ```
 

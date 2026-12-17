@@ -18,8 +18,16 @@ protected = ["CLAUDE.md", "deploy/*"]
 [stages]
 plan_review = "..."
 implement = "..."
+# simplify = "..."  # Optional; a custom method must return the structured receipt.
 code_review = "..."
 fix = "..."
+
+# Optional simplification settings. Uncomment only the overrides you intend.
+# [simplify]
+# enabled = true
+# min_lines = 10
+# size_cutoff = 30
+# risk_paths = ["src/critical/*"]
 
 # Optional review-loop iteration limits (each defaults to 10; final_review
 # inherits code_review.max_iterations when omitted).
@@ -49,6 +57,7 @@ For the `implement` stage, `execute-plan` always supplies the same unified modul
 |---|---|
 | `plan_review` | Check the plan yourself for gaps, contradictions, unverifiable steps, missing tests or acceptance checks, and conflicts with the current code. |
 | `implement` | Implement the module yourself, following the conventions of the surrounding code. |
+| `simplify` | No method by default; the driver skips the agent turn. |
 | `code_review` | Review the patch yourself for bugs, regressions, missing or weak tests and deviations from the plan. |
 | `fix` | Fix the findings yourself. |
 
@@ -68,11 +77,17 @@ Approval materializes these limits from the approved Git revision into the run's
 
 - `compound-engineering`: plan review with `ce-doc-review`, implementation by `ce-work` followed by an optional `ce-simplify-code` pass, code review with `ce-code-review`, using the assistant's normally installed Compound Engineering skills. For `implement`, its `ce-work` adapter converts the unified module context into a plan document input that `ce-work` natively recognizes: the canonical plan path for a single-module plan, or a materialized module-scoped plan file (`$ARTIFACTS_DIR/execute-plan-module-plan.md`) containing shared plan context, only the active module's units/deliverable, and explicit `Scope Boundaries` for other modules and protected paths — without asking `ce-work` to bypass its own checks. Nothing is installed, pinned or copied. A missing required skill blocks the run. A skipped outer pass does not need to load the simplifier.
 
-  The built-in CE template instructs the agent to require a clean tree before calling `ce-work`, including on `resume-stage --from implement`. The operator must first reconcile preserved edits and refresh the resume checkpoint. `ce-work` then verifies existing commits and returns a fresh receipt. `--from verified` instead verifies existing commits directly, bypassing both `ce-work` and the outer simplification pass.
+### Optional simplification
 
-  Capture `receipt_head` when `ce-work` returns, before committing any remaining implementation edits. Accept `simplified_through` only as a full commit ID in the repository's object format on the `base..receipt_head` ancestry chain (inclusive). Missing or invalid values, including symbolic refs, fall back to `base`. Screen from that effective base through the new `HEAD` so later commits remain in scope. Skip already covered or non-code changes. Skip fewer than 10 nonblank added plus removed code lines (including tests) only outside risk surfaces such as authorization, billing, migrations, concurrency, public interfaces and workflow gates. Treat unknown extensions and executable scripts as code. These are prompt instructions, not driver-enforced thresholds.
+`[stages].simplify` supplies a method. The CE template provides `ce-simplify-code` automatically unless you override `[stages].implement`. In that case explicitly set `[simplify].enabled = true` to restore the CE method or provide your own `[stages].simplify`. `enabled = false` always wins. Enabling without any available method does not install or invent one. The inherited review method is independent.
 
-  The outer pass uses `mode:pipeline size-cutoff:30` (the skill counts production code for depth), protects proof tests, settled decisions and module boundaries, and commits edits separately. Only a successful pass with unchanged HEAD and a clean tree counts as a no-op. It needs no extra outer tests or commit; skill and driver checks still apply. A failed check supersedes a successful `ce-work` receipt (`failed` / `verification_failed`). Unexplained commits or leftover edits block completion (`unknown_state`). `Implementation skills:` includes actual Phase 2 use even if the outer pass skips. A custom `[stages].implement` replaces the adapter and these instructions, not the inherited review method.
+`min_lines` is an integer ≥ 0 (default 10), `size_cutoff` an integer ≥ 1 (default 30), and `risk_paths` a list of nonempty shell-style globs added to built-in risks. The driver checks committed Git objects, not the working tree. Use `python3 <driver> simplify-screen` in the run worktree after `impl_verified` to inspect the decision without writing artifacts. The normal workflow saves it to `execute-plan-simplify-screen.json`.
+
+- An unconfigured or disabled method, fully covered changes, non-code changes and small non-risk changes skip the separate agent turn. Missing or invalid coverage falls back to the module base. Only a full commit ID on the module ancestry chain counts. The CE implementer validates it before committing leftovers.
+- Added and removed nonblank code lines both count, including tests. Unknown extensions, executable scripts and shebangs count as code. Risk paths, executable-bit changes, special Git modes, binary code and sensitive gate edits force review. Flagged decisions prevent tiny-code skips. The CE skill itself chooses review depth with `size-cutoff` based on production code. Empty proof evidence means no edits to tests or test-only helpers.
+- Implementation returns `handoff` (null for generic methods without evidence; required object for completed CE work) containing `simplified_through`, `proof_tests` and `settled_decision_conflicts`. The latter name each decision, evidence and routing (`blocker` or `proceeded-and-flagged`). Never supply secrets. CE must support return-to-caller receipts, Phase 2 coverage, proof tests, pipeline cutoff and settled decisions; a missing required capability blocks the affected stage.
+- The simplifier preserves scope, proof tests and settled decisions, commits edits separately and returns `status`, `not_published`, `changed`, `mode_used`, `summary`, `skills` and `blocker`. Report cumulative `changed` against `impl_head`; `mode_used` is `single-pass`, `full-team`, `preflight`, or null for a custom method without CE depth. List the method actually invoked. No edits means no new commit. Do not publish or copy a skill's full summary into a commit message.
+- The driver runs `[[verify]]` once on implementation, then once more on the cumulative diff only if simplification added commits. Skill checks are additional. A skip or no-op reuses prior checks. Review fixes and whole-plan reviews do not run a new simplification pass. See `SKILL.md` for recovery, provider switching and the explicit waiver procedure.
 
 `python3 <skill directory>/scripts/execute_plan.py templates` lists the templates; `... stage <name>` prints the instruction in effect for one stage in the current repository; `... review-limits` validates and prints the effective review-loop limits; inside an active run worktree, `... module-context` prints the active unified module context and `... implement-input [adapter]` returns the adapted implementation input.
 
@@ -86,15 +101,15 @@ Each `[[verify]]` entry runs `run` (an argument list, executed from the reposito
 - A zero-finding review of the same verified commit in the same scope does not run them again; the final whole-plan review checks the combined scope.
 - The driver always runs `git diff --check` on the reviewed range. With no `[[verify]]` entries that is the only check it runs itself; the implementing step is still told to run the relevant tests.
 - Commands come only from this committed file. The driver never runs a command copied from a review or a receipt.
-- When a stage stops (`modules.implement`, `modules.verified`, `modules.fix_code`, `size_modules`, or an unstructured executor returning only exit code and logs), the driver records `execute-plan-stage-blocker.json` and a per-attempt raw evidence file in `ARTIFACTS_DIR` with `category` (`missing_input`, `environment_unavailable`, `human_decision_required`, `verification_failed`, `unknown_state`), `stage`, `module`, `attempt`, `reason`, `decision_questions`, `observed_git`, `unblock_condition`, `resume_from`, and `retry_policy`. Use `stage-status` to inspect the scene and `resume-stage` to continue from the first unverified step without overwriting existing edits or re-running completed plan review/partitioning.
+- When a stage stops (`modules.implement`, `modules.impl_verified`, `modules.simplify`, `modules.simplify_verified`, `modules.fix_code`, `size_modules`, or an unstructured executor returning only exit code and logs), the driver records `execute-plan-stage-blocker.json` and a per-attempt raw evidence file in `ARTIFACTS_DIR` with `category` (`missing_input`, `environment_unavailable`, `human_decision_required`, `verification_failed`, `unknown_state`), `stage`, `module`, `attempt`, `reason`, `decision_questions`, `observed_git`, `unblock_condition`, `resume_from`, and `retry_policy`. Use `stage-status` to inspect the scene and `resume-stage` to continue from the first unverified step without overwriting existing edits or re-running completed plan review/partitioning.
 
 ## Protected paths
 
-A run stops if the implementation or a fix changes a protected path. Always protected: the plan directory (plans, module status files and review logs), `.execute-plan/`, `.compound-engineering/config.yaml`, `.githooks/` and the root `AGENTS.md`. `protected` adds more, using the same patterns as `[[verify]]` (`*` also crosses directories). The built-in list cannot be shortened; a plan that must change one of those paths has to be carried out by hand.
+A run stops if implementation, simplification or a fix changes a protected path. Always protected: the plan directory (plans, module status files and review logs), `.execute-plan/`, `.compound-engineering/config.yaml`, `.githooks/` and the root `AGENTS.md`. `protected` adds more, using the same patterns as `[[verify]]` (`*` also crosses directories). The built-in list cannot be shortened; a plan that must change one of those paths has to be carried out by hand.
 
 ## Plans
 
-- The CE implementation receipt records the outer range and outcome in `Simplify:` and each flagged decision as `Settled conflict: proceeded-and-flagged | <decision> | <evidence>` in `verification`. A review fix replaces that verification in `<name>-plan-modules.md`; consult the original run output for earlier notes. These lines are not skill names.
+- For new runs, `<name>-code-review.md` keeps `Simplify:` (`skipped`, `no_op`, `applied`, or `skipped_by_human`) alongside `Implementation skills:` and a `Settled conflict:` line per flagged decision. These survive review fixes; the module status file still shows the latest verification. Older runs need not have these artifacts.
 - At every review depth the orchestrator alone reads settled decisions from `<reviewed_head>:<plan>` using the patch's commit and the scope file's plan path. The original `approved_sha` can predate plan-review edits. A null `review_plan` still means no `plan:` and no whole-plan completeness check. The first review can proceed without a journal. Missing or unreadable history never authorizes an exception. Preferences are discarded; fixable defects remain findings, required reversals need a human decision, and advisory notes belong in the summary.
 
 - A plan is `<plan_dir>/<name>-plan.md`. Its plan-review log is `<name>-plan-review.md`, its module partition and execution status file is `<name>-plan-modules.md`, and its code-review journal is `<name>-code-review.md`, all in the same directory.
