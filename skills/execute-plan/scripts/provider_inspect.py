@@ -378,6 +378,74 @@ def _inspect_final_stage(d, pctx, *, groups, scopes, resolved, part_base):
     }
 
 
+SIMPLIFY_ARTIFACTS = ('impl-handoff', 'impl-verified', 'simplify-screen', 'simplify')
+
+
+def simplify_fields(record):
+    return {key: record[key] for name in SIMPLIFY_ARTIFACTS
+            if (key := name.replace('-', '_')) in record}
+
+
+def seed_simplify(d, record):
+    for key, value in simplify_fields(record).items():
+        d.store(key.replace('_', '-'), value)
+
+
+def read_simplify_evidence(d, artifacts, scope, base, head, implemented, verification, *, review):
+    """Validate the original checkpoint even when later fixes advanced the review HEAD."""
+    fields = {}
+    for name in SIMPLIFY_ARTIFACTS:
+        value = lr.read_artifact(artifacts, name, required=False)
+        if value is not None:
+            fields[name.replace('-', '_')] = value
+    if not fields:  # Legacy parent, or implementation has not finished yet.
+        return {}
+
+    handoff = fields.get('impl_handoff')
+    require(isinstance(handoff, dict), 'missing implementation checkpoint handoff')
+    impl = handoff.get('impl_head')
+    require(isinstance(impl, str) and REV_RE.fullmatch(impl) and impl != base
+            and fields.get('impl_verified') == [scope, base, impl],
+            'missing or mismatched implementation checkpoint; inspect stage-status and run resume-stage')
+    require(isinstance(implemented, list) and len(implemented) == 2 and implemented[0] == scope
+            and isinstance(implemented[1], list) and all(isinstance(s, str) for s in implemented[1])
+            and d.pm.saved_verification(verification, scope, base, head if review else impl),
+            'implementation checkpoint lacks matching skills or verification')
+    lr.require_approved_ancestor(d, base, impl)
+    effective = handoff.get('effective_base')
+    require(isinstance(effective, str) and REV_RE.fullmatch(effective)
+            and isinstance(handoff.get('proof_tests'), list)
+            and isinstance(handoff.get('settled_decision_conflicts'), list)
+            and all(isinstance(c, dict) and c.get('routing') == 'proceeded-and-flagged'
+                    for c in handoff['settled_decision_conflicts']), 'invalid implementation handoff')
+    if effective != base:
+        lr.require_approved_ancestor(d, base, effective)
+        lr.require_approved_ancestor(d, effective, impl)
+    for key in ('impl_handoff', 'simplify_screen', 'simplify'):
+        if key in fields:
+            doc = fields[key]
+            require(isinstance(doc, dict) and (doc.get('scope'), doc.get('base'), doc.get('impl_head'))
+                    == (scope, base, impl), f'mismatched {key} checkpoint')
+    screen = fields.get('simplify_screen')
+    if screen is not None:
+        require(screen.get('action') in ('run', 'skip'), 'invalid simplify screen')
+    outcome = fields.get('simplify')
+    if review:
+        require(screen is not None and outcome is not None, 'incomplete simplify checkpoint for review')
+        result = outcome.get('head')
+        status = outcome.get('status')
+        require(isinstance(result, str) and REV_RE.fullmatch(result)
+                and status in ('skipped', 'no_op', 'applied', 'skipped_by_human')
+                and (status == 'applied') == (result != impl), 'invalid simplify outcome')
+        lr.require_approved_ancestor(d, impl, result)
+        lr.require_approved_ancestor(d, result, head)
+    else:
+        require(outcome is None and (screen is None or screen.get('pending_receipt') is None),
+                'pending simplify gate; inspect stage-status and run resume-stage before switching provider')
+        lr.require_approved_ancestor(d, impl, head)
+    return fields
+
+
 def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, resolved, part_base, idx):
     """Resolve stage details for an active unfinished module (implement, code_review, or fix_code)."""
     plan, rev, head = pctx['plan'], pctx['rev'], pctx['head']
@@ -397,6 +465,7 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
         approved_sha=rev, plan_str=str(plan),
     )
     legacy_scope = ic.legacy_module_scope(partition, idx, base_sha, plan_str=str(plan))
+    transitioned = False
     if scope_ctx is not None:
         if scope_ctx not in (expected_scope, legacy_scope):
             require(
@@ -407,6 +476,7 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
                 'parent scope artifact disagrees with active module',
             )
             verified = implemented = verification = None
+            transitioned = True
         scope_ctx = expected_scope
     else:
         scope_ctx = expected_scope
@@ -421,7 +491,11 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
     require(clean_art != [active_scope, base_sha, head],
             f'module {active_scope} already has a clean review at HEAD; resume to advance')
 
-    if verified == [active_scope, base_sha, head]:
+    review = verified == [active_scope, base_sha, head]
+    evidence = {} if transitioned else read_simplify_evidence(
+        d, artifacts, active_scope, base_sha, head, implemented, verification, review=review,
+    )
+    if review:
         stage_prefix = 'continued_module_review' if pctx['parent_kind'] == 'continuation' else 'modules.review_code'
         review_state = _inspect_code_review_or_fix_stage(
             d, pctx,
@@ -448,31 +522,41 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
             'verified': verified,
             'implemented': implemented,
             'verification': verification,
+            **evidence,
             **review_state,
         }
 
     require(not observed_git['protected_paths'],
             f'protected paths modified in worktree: {", ".join(observed_git["protected_paths"])}')
-    commits_ahead = int(d.git('rev-list', '--count', f'{base_sha}..{head}'))
-    resume_cp = sd.matching_stage_resume(d, scope_ctx, 'implement')
-    preserved_stage_resume = None
-    if observed_git['dirty'] or commits_ahead > 0:
-        require(resume_cp is not None,
-                'dirty or uncertain implementation checkout; inspect with stage-status and run resume-stage before switching provider')
-        preserved_stage_resume = resume_cp
-    elif resume_cp is not None:
-        preserved_stage_resume = resume_cp
+    require(not evidence or verified is None, 'stale verified marker disagrees with simplify checkpoint')
+    target = 'simplify' if evidence else 'implement'
+    blocker = arts['stage-blocker']
+    require(blocker is None or isinstance(blocker, dict), 'invalid stage blocker')
+    if blocker is not None and blocker.get('module') not in (None, active_scope):
+        blocker = None
+    if blocker is not None:
+        require(blocker.get('stage') == f'modules.{target}'
+                and blocker.get('category') not in ('verification_failed', 'human_decision_required', 'unknown_state')
+                and isinstance(blocker.get('retry_policy'), dict) and blocker['retry_policy'].get('safe_to_retry') is True,
+                'blocked module; inspect stage-status and run resume-stage before switching provider')
+        sd.check_blocking_before_stage(d, scope_ctx, stage_prefix=f'modules.{target}')
+    preserved_stage_resume = None if transitioned else sd.matching_stage_resume(d, scope_ctx, target)
+    if observed_git['dirty'] or (not evidence and head != base_sha):
+        require(preserved_stage_resume is not None,
+                'dirty or uncertain module checkout; inspect with stage-status and run resume-stage before switching provider')
     current_budget = pctx['original_limits']['code_review']
     return {
         'resume_mode': 'switch_module_implement',
-        'first_unfinished_stage': 'modules.implement',
+        'first_unfinished_stage': f'modules.{target}',
         'active_scope': active_scope,
         'base_sha': base_sha,
         'remaining_modules': remaining_modules,
         'current_budget': current_budget,
         'used_rounds': 0,
         'remaining_rounds': current_budget,
-        'required_stages': ['implement', 'code_review', 'fix_code'],
+        'required_stages': [target, 'code_review', 'fix_code'],
+        **evidence,
+        'stage_blocker': blocker,
         'scope_ctx': scope_ctx,
         'verified': verified,
         'implemented': implemented,
@@ -606,6 +690,10 @@ def _build_switch_preview(
         'current_budget': stage_info['current_budget'],
         'remaining_rounds': stage_info['remaining_rounds'],
         'original_limits': original_limits, 'completed': completed, 'skipped': skipped,
+        'module_evidence': {key: stage_info.get(key) for key in (
+            'scope_ctx', 'implemented', 'verification', 'verified', 'stage_resume', 'stage_blocker',
+        )},
+        **simplify_fields(stage_info),
         'requested_route': requested_route, 'resolved_route': preflight['resolved'],
         'peer_eligibility': peer_eligibility, 'evidence_reuse': evidence_reuse,
         'plan_accepted_by_human': plan_accepted_by_human,
@@ -822,6 +910,11 @@ def inspect_switch(
             preserved_fix_receipt = stage_info['fix_receipt']
             preserved_stage_resume = stage_info['stage_resume']
 
+        required = stage_info['required_stages']
+        if 'implement' in required and d.simplify_config()['enabled']:
+            required.insert(required.index('implement') + 1, 'simplify')
+        elif stage_info['first_unfinished_stage'] == 'modules.simplify' and stage_info['remaining_modules']:
+            required.append('implement')
         observed_git = sd.observe_git_state(d, base=stage_info['base_sha'])
         wt_digest = sd.worktree_digest(d, observed_git)
     finally:
@@ -895,6 +988,8 @@ def inspect_switch(
         'verified': verified, 'implemented': implemented, 'verification': verification,
         'modules_state': modules_state, 'has_modules_state': has_modules_state,
         'fix_receipt': preserved_fix_receipt, 'stage_resume': preserved_stage_resume,
+        'stage_blocker': stage_info.get('stage_blocker'),
+        **simplify_fields(stage_info),
         'partial_review': partial_for_state, 'evidence_old_route': evidence_old_route,
         'prior_resolved_count': prior_resolved_count,
         'reviewed_sha_for_sizing': reviewed_sha_for_sizing, 'attempt_binding': attempt_binding,

@@ -22,6 +22,7 @@ import implement_context as ic
 from journal_commit import verify_committed_intent
 import linked_run as lr
 from plan_acceptance import run_identity, validate_git
+from provider_inspect import read_simplify_evidence, seed_simplify, simplify_fields
 import workflow_config as wc
 
 
@@ -340,6 +341,9 @@ def inspect_run(d, run_id, add_rounds):
     else:
         used_rounds = prior_limit
 
+    evidence = read_simplify_evidence(
+        d, artifacts, scope_name, base_sha, head, implemented, verification, review=True,
+    ) if target_kind == 'module' else {}
     new_total_budget = used_rounds + add_rounds
     require(wc.valid_limit(new_total_budget),
             f'total review budget cannot exceed {wc.MAX_SAFE_ITERATIONS}')
@@ -367,6 +371,7 @@ def inspect_run(d, run_id, add_rounds):
         'failure': failure,
         'implemented': implemented,
         'verification': verification,
+        **evidence,
         'has_modules_state': has_modules_state,
         'modules_state': modules_state,
         'inherited_route': inherited_route,
@@ -417,6 +422,7 @@ def inspect_run(d, run_id, add_rounds):
         'verified': verified,
         'implemented': implemented,
         'verification': verification,
+        **evidence,
         'modules_state': modules_state,
         'has_modules_state': has_modules_state,
         'failure': failure,
@@ -479,6 +485,7 @@ def continue_review(d, args):
             'verified': state['verified'],
             'implemented': state['implemented'],
             'verification': state['verification'],
+            **simplify_fields(state),
             'modules_state': state['modules_state'],
             'has_modules_state': state['has_modules_state'],
             'failure': state['failure'],
@@ -542,11 +549,12 @@ def seed_continuation(d, plan, rev, cont_id):
         if record.get('skipped'):
             d.store('skipped', record['skipped'])
         d.store('scope', record['scope_ctx'])
-        d.store('verified', record['verified'])
         if record.get('implemented') is not None:
             d.store('implemented', record['implemented'])
         if record.get('verification') is not None:
             d.store('verification', record['verification'])
+        seed_simplify(d, record)
+        d.store('verified', record['verified'])
         if record.get('has_modules_state') and record.get('modules_state') is not None:
             d.store('modules-state', record['modules_state'])
         d.store('continuation', {

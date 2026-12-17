@@ -55,8 +55,8 @@ _PROVIDER_CLI_MAP = {
     'gemini': 'gemini',
 }
 
-_WRITE_STAGES = frozenset({'plan_review', 'implement', 'fix_code'})
-_EXEC_STAGES = frozenset({'implement', 'fix_code'})
+_WRITE_STAGES = frozenset({'plan_review', 'implement', 'simplify', 'fix_code'})
+_EXEC_STAGES = frozenset({'implement', 'simplify', 'fix_code'})
 
 _PROBE_SKIP_EXTENSIONS = frozenset({
     '.db', '.db-wal', '.db-shm', '.db-journal',
@@ -780,9 +780,9 @@ def _check_auth_and_capabilities(provider, required_stages, adapter, adapter_ok,
         ('structured_output', 'JSON Schema structured output (output_format)'),
     ]
     if stage_set & _WRITE_STAGES:
-        req_caps.append(('write_tools', 'file edit/write tools for remaining implementation/fix/plan stages'))
+        req_caps.append(('write_tools', 'file edit/write tools for remaining implementation/simplify/fix/plan stages'))
     if stage_set & _EXEC_STAGES:
-        req_caps.append(('shell_exec', 'command/test execution for remaining implementation/fix stages'))
+        req_caps.append(('shell_exec', 'command/test execution for remaining implementation/simplify/fix stages'))
 
     missing_caps = []
     for cap_key, cap_desc in req_caps:
