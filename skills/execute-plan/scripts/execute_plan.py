@@ -1262,6 +1262,52 @@ def cumulative():
     return git_paths('diff', '--no-renames', '--name-only', '-z', load('scope')['base'], 'HEAD')
 
 
+def require_impl_checkpoint():
+    """Resolve the active implementation prefix, never a previous module's checkpoint."""
+    require_branch()
+    ctx = load('scope')
+    scope, base = ctx['scope'], ctx['base']
+    require(scope != 'final-plan', 'no active implementation checkpoint')
+    for key in ('impl-verified', 'impl-handoff', 'verification', 'implemented'):
+        require(file_for(key).is_file() and not file_for(key).is_symlink(), f'missing or unsafe {key} checkpoint')
+    handoff = load('impl-handoff')
+    require(isinstance(handoff, dict) and handoff.get('scope') == scope and handoff.get('base') == base,
+            'implementation handoff disagrees with active scope')
+    impl = handoff.get('impl_head')
+    require(isinstance(impl, str) and _REV_RE.fullmatch(impl) and load('impl-verified') == [scope, base, impl],
+            'invalid implementation checkpoint')
+    for older, newer in ((base, impl), (impl, head())):
+        require(subprocess.run(['git', 'merge-base', '--is-ancestor', older, newer]).returncode == 0,
+                'implementation checkpoint ancestry changed; inspect history')
+    require_canonical_plan(base)
+    implemented_record = load('implemented')
+    require(isinstance(implemented_record, list) and len(implemented_record) == 2 and implemented_record[0] == scope
+            and isinstance(implemented_record[1], list), 'invalid implementation skills')
+    evidence = load('verification')
+    if not pm.saved_verification(evidence, scope, base, impl):
+        # Recovery after a crash between verifying a refactor and publishing verified.
+        screen = load('simplify-screen') if file_for('simplify-screen').exists() else {}
+        require(screen.get('pending_head') == head() and screen.get('pending_receipt')
+                and pm.saved_verification(evidence, scope, base, head()), 'stale implementation verification')
+    return handoff
+
+
+def simplify_screen():
+    """Read-only: do not store decisions or consume a resume authorization here."""
+    from simplify_screen import screen
+    handoff = require_impl_checkpoint()
+    impl = handoff['impl_head']
+    result = screen(handoff['base'], impl, handoff['simplified_through'],
+                    handoff['settled_decision_conflicts'], simplify_config())
+    result['scope'] = handoff['scope']
+    if handoff.get('fallback_note'):
+        result['fallback_note'] = handoff['fallback_note']
+    if dirty() or head() != impl:
+        require(stage('simplify') is not None, 'unexpected edits after implementation verification')
+        result.update(action='run', reason='resume')
+    return result
+
+
 def implemented(receipt, *, process=None):
     return sd.run_implemented(sys.modules[__name__], receipt, process=process)
 
@@ -2030,6 +2076,7 @@ if __name__ == '__main__':
                 'review-receipt': lambda kind, sha: review_receipt(kind, sha, input_report(kind)), 'approve': approve, 'init': init, 'run-mode': run_mode, 'advance-continued': advance_continued, 'modules-route': modules_route, 'prepare': lambda rev: prepare(sys.stdin.read(), rev), 'select': select,
                 'advance': advance, 'final-scope': final_scope, 'begin': begin, 'stage': stage, 'workflow-stage': workflow_stage, 'module-context': module_context, 'implement-input': implement_input, 'templates': templates, 'review-limits': review_limits,
                 'review-action': lambda sha: review_action(sha, json.load(sys.stdin)), 'implemented': lambda: implemented(sys.stdin.read()),
+                'simplify-screen': simplify_screen,
                 'fix-sha': fix_sha,
                 'fix-receipt': fix_receipt,
                 'check-fix': lambda sha: check_fix(sha, sys.stdin.read()),
