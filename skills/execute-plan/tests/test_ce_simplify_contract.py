@@ -25,16 +25,29 @@ class CESimplifyContractTest(unittest.TestCase):
                 'mode:return-to-caller', 'fresh receipt', 'standalone_shipping_skipped',
                 'settled_decision_conflicts', 'human_decision_required',
                 'Settled conflict: proceeded-and-flagged | <decision> | <evidence>',
-                'clean tree', 'base <= simplified_through <= HEAD', 'effective_base..HEAD',
+                'clean tree', 'full commit ID', '40 or 64 hex digits', 'reject symbolic refs',
+                'base <= simplified_through <= receipt_head', 'otherwise use base', 'effective_base..HEAD',
                 'already_simplified', 'non_code_diff', 'below_threshold', 'fewer than 10',
                 'including tests', 'auth', 'migrations', 'concurrency', 'workflow',
                 'mode:pipeline', 'size-cutoff:30', 'verification_evidence', 'proof-test:<path>',
                 'session-settled:', 'allowed_scope.protected_paths', 'environment_unavailable',
                 'Step 4', 'no extra tests or commit', 'separate commit', 'Simplify:',
-                'Phase 2', 'even on an outer skip', 'plugin.json',
+                'including Phase 2 use even on an outer skip', 'Omit unused skills', 'plugin.json',
             ):
                 self.assertIn(directive, text)
-            self.assertLess(text.index('clean tree'), text.index('effective_base..HEAD'))
+            before_work, invocation, after_work = text.partition('Invoke it with mode:return-to-caller')
+            self.assertTrue(invocation)
+            self.assertIn('Inspect staged, unstaged and untracked files', before_work)
+            self.assertIn('return status blocked', before_work)
+            self.assertIn('name the affected paths', before_work)
+            self.assertIn('never commit, stash or discard', before_work)
+            self.assertIn('resume-stage --from implement', before_work)
+            self.assertLess(after_work.index('Record HEAD as receipt_head'),
+                            after_work.index('commit only leftovers from this invocation'))
+            self.assertLess(after_work.index('clean tree'), after_work.index('effective_base..HEAD'))
+            self.assertRegex(text, r'failed checks.{0,70}status failed.{0,60}verification_failed')
+            self.assertRegex(text, r'no-op.{0,90}unchanged HEAD.{0,50}clean tree')
+            self.assertRegex(text, r'missing ce-simplify-code.{0,70}status blocked.{0,60}environment_unavailable')
 
     def test_private_settlement_triage_at_every_depth(self):
         Path(d.CONFIG).parent.mkdir()
@@ -44,8 +57,13 @@ class CESimplifyContractTest(unittest.TestCase):
                 'patch_file:', 'patch_sha256:', 'reviewed_head:', 'scope:', 'external_review',
                 'driver-validated scratch directory', 'otherwise omit plan:', 'session-settled:',
                 'orchestrator only', 'reviewer prompts', 'lite', 'focused', 'settled_conflict',
-                'discard preferences', 'findings', 'decisions', 'summary', '<name>-code-review.md',
+                'read session-settled: decisions from <reviewed_head>:<plan>',
+                'never from approved_sha or the working tree',
+                'discard preferences', 'keep bugs fixable within the decision in findings',
+                'route defects requiring reversal to decisions', 'put advisory notes in summary',
+                '<name>-code-review.md',
                 'final review', 'not authorization',
+                'absent journal means no prior exception', 'unreadable history',
             ):
                 self.assertIn(directive, text)
 

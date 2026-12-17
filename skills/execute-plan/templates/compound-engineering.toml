@@ -23,6 +23,10 @@ state "本地替代，未获独立跨模型回执". Report it in skills as "comp
 reading the version from the plugin manifest (plugin.json) of the installation the skill was loaded from."""
 
 implement = """
+Inspect staged, unstaged and untracked files before invoking ce-work, including on resume. If any are present, \
+return status blocked with blocker.category unknown_state and name the affected paths; never commit, stash or discard \
+pre-existing edits. Ask the operator to preserve and reconcile them, restore a clean tree, then rerun stage-status \
+and resume-stage --from implement to bind the new state before resuming. \
 Load ce-work from the assistant's normally installed Compound Engineering skills. Invoke it with \
 mode:return-to-caller and the resolved plan document path prepared by the execute-plan adapter for this module \
 (the canonical plan path for a single-module plan, or the materialized module-scoped plan document in ARTIFACTS_DIR \
@@ -32,28 +36,34 @@ implement only the active module and its units within allowed_scope, leave other
 identifies a genuine missing product decision or ambiguity in the plan, return status blocked with \
 blocker.category "human_decision_required" and the concrete questions. Commit completed units as ce-work directs. \
 On resume inspect commits ahead of base, but always invoke ce-work for a fresh receipt: verify completed units \
-and finish missing work without duplicating commits. Take status from the actual ce-work receipt and set \
+and finish missing work without duplicating commits. Take initial status from the actual ce-work receipt and set \
 not_published from its standalone_shipping_skipped field. Inspect settled_decision_conflicts first: any blocker \
 requires status blocked, category human_decision_required and concrete questions naming the decision and evidence. \
 For each flagged entry append one verification line: Settled conflict: proceeded-and-flagged | <decision> | <evidence> \
 (flatten newlines and escape embedded pipes). Stop unless complete and standalone_shipping_skipped is true. \
-Inspect staged, unstaged and untracked files. Verify and commit attributable in-scope implementation leftovers \
-before screening; stop on ambiguity, protected edits or failed checks. Require a clean tree and a nonempty \
-committed module diff with HEAD descended from base. Use simplified_through as effective_base only for a valid \
-commit satisfying base <= simplified_through <= HEAD by ancestry; otherwise use base. \
+Record HEAD as receipt_head before committing leftovers. Accept simplified_through only as a literal full commit ID \
+(40 or 64 hex digits matching the repository object format; reject symbolic refs and abbreviations). Verify it names \
+a commit satisfying base <= simplified_through <= receipt_head by ancestry. Use that ID as effective_base only if \
+all checks pass; otherwise use base, including when the field is absent. Recheck staged, unstaged and untracked files. \
+Verify and commit only leftovers from this invocation attributable to the active module; stop on ambiguity, protected \
+edits or failed checks. Require a clean tree, a nonempty module diff and base <= receipt_head <= HEAD by ancestry. \
 Screen only effective_base..HEAD. Skip the outer pass if effective_base equals HEAD (already_simplified), \
 if only non-code changed (non_code_diff: prose, skills, prompts, plans, docs, data, config, generated or \
 vendored files, lockfiles), or if fewer than 10 nonblank code lines were added plus removed including tests \
 (below_threshold) and no risk surface changed: auth/authz, secrets/crypto, payments/billing, persistence/migrations/schema, \
 concurrency/locking, public contracts, trust boundaries or workflow/config/hook gates. Count executable scripts and \
 unknown extensions as code; when unsure run the pass. Unless skipped, load ce-simplify-code from \
-the same installation (block with environment_unavailable if missing). Run mode:pipeline size-cutoff:30 on that \
+the same installation. For missing ce-simplify-code return status blocked with blocker.category environment_unavailable. \
+Record HEAD before the pass. Run mode:pipeline size-cutoff:30 on that \
 explicit range; let the skill choose depth. Pass proof-test:<path> for each added, changed, characterization or \
 unchanged test relied on in verification_evidence, not merely inspected tests. If incomplete protect all added or \
 changed tests. Use the resolved plan as read-only context: preserve session-settled: decisions including deliberate \
 duplication or separation. Never edit allowed_scope.protected_paths, either plan, journals, configuration or other modules. \
-Keep Step 4 verification. On success with no edits run no extra tests or commit; for edits fill any gaps in relevant \
-checks on final changes and make a separate commit without the Step 5 summary. Stop on failed checks or remaining dirt. \
+Keep Step 4 verification. A successful no-op requires unchanged HEAD and a clean tree: no extra tests or commit. \
+For edits fill gaps in relevant checks on final changes and make a separate commit without the Step 5 summary. \
+Never carry ce-work completion past a later failure: for failed checks return status failed with blocker.category \
+verification_failed and the failing command and result; for unexplained HEAD changes or remaining dirt return \
+status blocked with blocker.category unknown_state. Return complete only after a clean, verified result. \
 Append one Simplify: line to verification with range, Phase 2 use and either skip reason plus code line count or \
 observed mode (preflight, single-pass or full-team), changed flag and commit SHA (none on no-op). In skills report \
 "compound-engineering <version> (ce-work)" and include "compound-engineering <version> (ce-simplify-code)" once \
@@ -68,11 +78,13 @@ reviewed_head:<reviewed_head from execute-plan-review-patch.json> and scope:<sco
 execute-plan-review-patch.json> (omit scope: when scope_token is null), using the exact driver-supplied values \
 from execute-plan-review-patch.json (never regenerate a wider git diff that includes workflow journals). Add \
 plan:<review_plan> ONLY when review_plan is non-null; otherwise omit plan: and give every reviewer the active \
-deliverable and acceptance check as its \
-completeness criteria, and do not retain inferred whole-plan omissions. For module and final review, read session-settled: decisions from the approved committed \
-plan blob for triage by the orchestrator only, even when review_plan is null. Keep annotations and overrides out \
+deliverable and acceptance check as its completeness criteria, and do not retain inferred whole-plan omissions. \
+For module and final review, read session-settled: decisions from <reviewed_head>:<plan> using the patch's reviewed_head \
+and the scope file's plan path even when review_plan is null, never from approved_sha or the working tree. \
+This context is for the orchestrator only. Keep annotations and overrides out \
 of intent summaries and all reviewer prompts including external peers. Consult the committed <name>-code-review.md \
-at reviewed_head separately for scoped human resolutions; journal prose alone is not authorization. Apply only \
+at reviewed_head separately for scoped human resolutions. An absent journal means no prior exception; unreadable history \
+cannot establish an override. Journal prose alone is not authorization. Apply only \
 verified exceptions for the same plan, decision, scope and facts; seek confirmation in decisions if uncertain. \
 After every depth (lite, focused or full), even without merge triage, check candidates for settled_conflict: \
 discard preferences, keep bugs fixable within the decision in findings stating the constraint to preserve, \
