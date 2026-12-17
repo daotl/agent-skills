@@ -43,32 +43,26 @@ For each flagged entry append one verification line: Settled conflict: proceeded
 (flatten newlines and escape embedded pipes). Stop unless complete and standalone_shipping_skipped is true. \
 Record HEAD as receipt_head before committing leftovers. Accept simplified_through only as a literal full commit ID \
 (40 or 64 hex digits matching the repository object format; reject symbolic refs and abbreviations). Verify it names \
-a commit satisfying base <= simplified_through <= receipt_head by ancestry. Use that ID as effective_base only if \
-all checks pass; otherwise use base, including when the field is absent. Recheck staged, unstaged and untracked files. \
-Verify and commit only leftovers from this invocation attributable to the active module; stop on ambiguity, protected \
-edits or failed checks. Require a clean tree, a nonempty module diff and base <= receipt_head <= HEAD by ancestry. \
-Screen only effective_base..HEAD. Skip the outer pass if effective_base equals HEAD (already_simplified), \
-if only non-code changed (non_code_diff: prose, skills, prompts, plans, docs, data, config, generated or \
-vendored files, lockfiles), or if fewer than 10 nonblank code lines were added plus removed including tests \
-(below_threshold) and no risk surface changed: auth/authz, secrets/crypto, payments/billing, persistence/migrations/schema, \
-concurrency/locking, public contracts, trust boundaries or workflow/config/hook gates. Count executable scripts and \
-unknown extensions as code; when unsure run the pass. Unless skipped, load ce-simplify-code from \
-the same installation. For missing ce-simplify-code return status blocked with blocker.category environment_unavailable. \
-Record HEAD before the pass. Run mode:pipeline size-cutoff:30 on that \
-explicit range; let the skill choose depth. Pass proof-test:<path> for each added, changed, characterization or \
-unchanged test relied on in verification_evidence, not merely inspected tests. If incomplete protect all added or \
-changed tests. Use the resolved plan as read-only context: preserve session-settled: decisions including deliberate \
-duplication or separation. Never edit allowed_scope.protected_paths, either plan, journals, configuration or other modules. \
+a commit satisfying base <= simplified_through <= receipt_head by ancestry; otherwise report null. \
+Recheck staged, unstaged and untracked files. Verify and commit only leftovers from this invocation attributable to the active module. \
+Require a clean tree and a nonempty module diff. Return handoff with simplified_through, proof_tests (repo-relative paths \
+from verification_evidence for added, changed, characterization and unchanged tests relied on, not merely inspected; \
+use [] if incomplete), and settled_decision_conflicts with decision, evidence and routing (blocker or proceeded-and-flagged). \
+Block with environment_unavailable if the installed CE contract lacks the required capabilities. Do not run an outer \
+simplification here. Report actual skills from plugin.json, including ce-work and any Phase 2 ce-simplify-code use \
+even when its coverage SHA is invalid, as "compound-engineering <version> (<skill>)"."""
+
+simplify = """
+Load ce-simplify-code from the implementation's Compound Engineering installation. For missing ce-simplify-code return \
+status blocked with blocker.category environment_unavailable. Run mode:pipeline with the supplied size-cutoff:<N> \
+and proof-test:<path> tokens on the exact driver range. If proof evidence is empty protect all tests and test-only helpers. \
+Use the canonical plan only as read-only context; preserve session-settled: decisions including deliberate separation. \
+Never edit allowed_scope.protected_paths, plans, journals, configuration or other modules. Preserve valid resumed work. \
 Keep Step 4 verification. A successful no-op requires unchanged HEAD and a clean tree: no extra tests or commit. \
-For edits fill gaps in relevant checks on final changes and make a separate commit without the Step 5 summary. \
-Never carry ce-work completion past a later failure: for failed checks return status failed with blocker.category \
-verification_failed and the failing command and result; for unexplained HEAD changes or remaining dirt return \
-status blocked with blocker.category unknown_state. Return complete only after a clean, verified result. \
-Append one Simplify: line to verification with range, Phase 2 use and either skip reason plus code line count or \
-observed mode (preflight, single-pass or full-team), changed flag and commit SHA (none on no-op). In skills report \
-"compound-engineering <version> (ce-work)" and include "compound-engineering <version> (ce-simplify-code)" once \
-per installation actually used, including Phase 2 use even on an outer skip or invalid coverage SHA. Omit unused \
-skills. Read each version from that installation's plugin.json."""
+For edits fill gaps in checks and make a separate commit without the Step 5 summary. For failed checks return status failed \
+with blocker.category verification_failed. Report observed mode (preflight, single-pass or full-team) and actual skill \
+as "compound-engineering <version> (ce-simplify-code)" using plugin.json."""
+
 
 code_review = """
 Load the actual ce-code-review SKILL.md from the assistant's normally installed Compound Engineering skills. \

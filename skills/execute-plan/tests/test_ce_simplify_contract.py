@@ -26,13 +26,8 @@ class CESimplifyContractTest(unittest.TestCase):
                 'settled_decision_conflicts', 'human_decision_required',
                 'Settled conflict: proceeded-and-flagged | <decision> | <evidence>',
                 'clean tree', 'full commit ID', '40 or 64 hex digits', 'reject symbolic refs',
-                'base <= simplified_through <= receipt_head', 'otherwise use base', 'effective_base..HEAD',
-                'already_simplified', 'non_code_diff', 'below_threshold', 'fewer than 10',
-                'including tests', 'auth', 'migrations', 'concurrency', 'workflow',
-                'mode:pipeline', 'size-cutoff:30', 'verification_evidence', 'proof-test:<path>',
-                'session-settled:', 'allowed_scope.protected_paths', 'environment_unavailable',
-                'Step 4', 'no extra tests or commit', 'separate commit', 'Simplify:',
-                'including Phase 2 use even on an outer skip', 'Omit unused skills', 'plugin.json',
+                'base <= simplified_through <= receipt_head', 'handoff', 'proof_tests',
+                'verification_evidence', 'Phase 2', 'plugin.json',
             ):
                 self.assertIn(directive, text)
             before_work, invocation, after_work = text.partition('Invoke it with mode:return-to-caller')
@@ -44,10 +39,15 @@ class CESimplifyContractTest(unittest.TestCase):
             self.assertIn('resume-stage --from implement', before_work)
             self.assertLess(after_work.index('Record HEAD as receipt_head'),
                             after_work.index('commit only leftovers from this invocation'))
-            self.assertLess(after_work.index('clean tree'), after_work.index('effective_base..HEAD'))
-            self.assertRegex(text, r'failed checks.{0,70}status failed.{0,60}verification_failed')
-            self.assertRegex(text, r'no-op.{0,90}unchanged HEAD.{0,50}clean tree')
-            self.assertRegex(text, r'missing ce-simplify-code.{0,70}status blocked.{0,60}environment_unavailable')
+            self.assertNotIn('mode:pipeline', text)
+
+        simplify = d.stage('simplify')
+        for directive in ('ce-simplify-code', 'mode:pipeline', 'size-cutoff:', 'proof-test:<path>',
+                          'session-settled:', 'allowed_scope.protected_paths', 'Step 4', 'separate commit'):
+            self.assertIn(directive, simplify)
+        self.assertRegex(simplify, r'failed checks.{0,70}status failed.{0,60}verification_failed')
+        self.assertRegex(simplify, r'no-op.{0,90}unchanged HEAD.{0,50}clean tree')
+        self.assertRegex(simplify, r'missing ce-simplify-code.{0,70}status blocked.{0,60}environment_unavailable')
 
     def test_private_settlement_triage_at_every_depth(self):
         Path(d.CONFIG).parent.mkdir()
@@ -76,9 +76,22 @@ class CESimplifyContractTest(unittest.TestCase):
         self.assertIsNone(d.stage_adapter('implement'))
         self.assertIn('settled_conflict', d.stage('code_review'))
 
-    def test_simplify_is_not_a_config_key_or_stage(self):
-        Path(d.CONFIG).parent.mkdir()
-        for invalid in ('[simplify]\nenabled = true', '[stages]\nsimplify = "Custom"'):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                Path(d.CONFIG).write_text(CE + invalid)
-                d.stage('implement')
+    def test_optional_stage_resolution(self):
+        path = Path(d.CONFIG)
+        path.parent.mkdir()
+        self.assertIsNone(d.stage('simplify'))
+        override = CE + '[stages]\nimplement = "Local"\n'
+        path.write_text(override)
+        self.assertIsNone(d.stage('simplify'))
+        path.write_text(override + '[simplify]\nenabled = true\n')
+        self.assertIn('ce-simplify-code', d.stage('simplify'))
+        path.write_text(override + 'simplify = "Custom"\n')
+        self.assertEqual(d.stage('simplify'), 'Custom')
+        path.write_text(CE + '[simplify]\nenabled = false\n')
+        self.assertIsNone(d.stage('simplify'))
+
+    def test_invalid_simplify_config(self):
+        for bad in ('enabled = 1', 'min_lines = true', 'min_lines = -1', 'size_cutoff = 0',
+                    'risk_paths = ["  "]', 'unknown = 1'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                d.parse_config(('[simplify]\n' + bad).encode())

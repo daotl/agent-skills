@@ -11,7 +11,7 @@ MAX_SAFE_ITERATIONS = (1 << 53) - 1  # Preserve exact integer round-trip in Java
 DEFAULT_CONFIG_PATH = '.execute-plan/config.toml'
 DEFAULT_CE_CONFIG = '.compound-engineering/config.yaml'
 LOOP_SECTIONS = ('plan_review', 'code_review', 'final_review')
-ALLOWED_CONFIG_KEYS = frozenset({'plan_dir', 'template', 'protected', 'stages', 'verify', *LOOP_SECTIONS})
+ALLOWED_CONFIG_KEYS = frozenset({'plan_dir', 'template', 'protected', 'stages', 'verify', 'simplify', *LOOP_SECTIONS})
 LOOP_NODES = {
     'plan_review': 'review_plan',
     'code_review': 'review_code',
@@ -113,8 +113,26 @@ def render_workflow_route(text, route):
 
 
 def validate_config_keys(cfg, config_path=DEFAULT_CONFIG_PATH):
+    simplify_config(cfg, config_path)
     unknown = sorted(set(cfg) - ALLOWED_CONFIG_KEYS)
     _require(not unknown, f'unknown key(s) in {config_path}: {", ".join(unknown)}')
+
+
+def simplify_config(cfg, config_path=DEFAULT_CONFIG_PATH):
+    table = cfg.get('simplify', {})
+    message = f'invalid [simplify] in {config_path}'
+    _require(isinstance(table, dict), message)
+    defaults = {'enabled': True, 'min_lines': 10, 'size_cutoff': 30, 'risk_paths': []}
+    _require(not table.keys() - defaults.keys(), f'{message}: unknown key(s)')
+    options = defaults | table
+    _require(type(options['enabled']) is bool, f'{message}: enabled must be boolean')
+    for name, minimum in (('min_lines', 0), ('size_cutoff', 1)):
+        value = options[name]
+        _require(type(value) is int and value >= minimum, f'{message}: {name} must be an integer >= {minimum}')
+    paths = options['risk_paths']
+    _require(isinstance(paths, list) and all(isinstance(p, str) and p.strip() for p in paths),
+             f'{message}: risk_paths must be a list of nonempty globs')
+    return options
 
 
 def protected_globs(cfg, config_path=DEFAULT_CONFIG_PATH):

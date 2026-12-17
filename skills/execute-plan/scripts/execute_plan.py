@@ -35,6 +35,7 @@ HOME = Path(__file__).resolve().parents[1]  # the skill directory: scripts/, ass
 TEMPLATES = HOME / 'templates'
 WORKFLOWS = HOME / 'assets'  # Archon reads <source>/.archon/workflows/
 # Default stage instructions name no skill; a template or [stages] in CONFIG replaces them.
+OPTIONAL_STAGES = frozenset({'simplify'})
 STAGES = {
     'plan_review': "Check the plan yourself for gaps, contradictions, steps that cannot be verified, missing tests or "
                    "acceptance checks, and conflicts with the repository's current code.",
@@ -301,7 +302,7 @@ def _template_config(cfg):
 
 def stage_adapter(name):
     # Return the template's adapter for a stage unless .execute-plan/config.toml overrides that stage.
-    require(name in STAGES, f'unknown stage {name}')
+    require(name in STAGES or name in OPTIONAL_STAGES, f'unknown stage {name}')
     cfg = config()
     stages_override = cfg.get('stages', {})
     require(isinstance(stages_override, dict), f'stages must map {", ".join(STAGES)} to non-empty text; check {CONFIG}')
@@ -319,7 +320,7 @@ def stage_adapter(name):
 
 def stage(name):
     # The workflow owns each step's rules; this text only says how the assistant should do the step.
-    require(name in STAGES, f'unknown stage {name}')
+    require(name in STAGES or name in OPTIONAL_STAGES, f'unknown stage {name}')
     cfg = config()
     layers = []
     if cfg.get('template') is not None:
@@ -327,10 +328,21 @@ def stage(name):
     layers.append(cfg.get('stages', {}))
     texts = dict(STAGES)
     for layer in layers:
-        require(isinstance(layer, dict) and all(k in STAGES and isinstance(v, str) and v.strip() for k, v in layer.items()),
+        require(isinstance(layer, dict) and all((k in STAGES or k in OPTIONAL_STAGES) and isinstance(v, str) and v.strip() for k, v in layer.items()),
                 f'stages must map {", ".join(STAGES)} to non-empty text; check {CONFIG}')
         texts.update(layer)
+    if name == 'simplify':
+        overrides = cfg.get('stages', {})
+        explicit = name in overrides or cfg.get('simplify', {}).get('enabled') is True
+        if name not in texts or not wc.simplify_config(cfg)['enabled'] or ('implement' in overrides and not explicit):
+            return None
     return ' '.join(texts[name].split())
+
+
+def simplify_config():
+    options = wc.simplify_config(config(), CONFIG)
+    options['enabled'] = stage('simplify') is not None
+    return options
 
 
 def repo_dir(value, source):
@@ -470,7 +482,7 @@ def approve(name, approved_rev, *options):
     require(not routing, 'approve from a normal checkout without Git repository overrides: ' + ', '.join(sorted(routing)))
     require(not git('branch', '--show-current').startswith('execute-plan/'), 'never re-dispatch an implementation checkout')
     plan = plan_path(name)
-    for step in STAGES:
+    for step in (*STAGES, *OPTIONAL_STAGES):
         stage(step)
         stage_adapter(step)
     checks()
