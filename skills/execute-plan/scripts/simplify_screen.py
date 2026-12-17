@@ -60,6 +60,17 @@ def _changes(start, end):
             yield os.fsdecode(next(fields)), old, new, before, after, status
 
 
+def _has_shebang(oid):
+    # A documentation or asset blob may be large. Drain it without buffering it in memory.
+    with subprocess.Popen(['git', 'cat-file', 'blob', oid], stdout=subprocess.PIPE) as proc:
+        prefix = proc.stdout.read(2)
+        while proc.stdout.read(65536):
+            pass
+        if proc.wait():
+            raise ValueError(f'cannot inspect blob {oid}')
+    return prefix == b'#!'
+
+
 def _classify(path, old, new, before, after, status):
     """Return (is_code, structural_risk) without dereferencing special modes."""
     modes = {old, new}
@@ -75,7 +86,7 @@ def _classify(path, old, new, before, after, status):
         return True, False
     # Even an apparent document can be a script, including on the deleted side.
     for mode, oid in ((old, before), (new, after)):
-        if mode != '000000' and _git('cat-file', 'blob', oid).stdout.startswith(b'#!'):
+        if mode != '000000' and _has_shebang(oid):
             return True, False
     return False, False
 

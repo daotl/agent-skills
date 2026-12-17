@@ -897,7 +897,7 @@ elif node == 'implement':
     Path('U1.txt').write_text('implemented\n', encoding='utf-8')
     subprocess.run(['git', 'add', 'U1.txt'], check=True)
     subprocess.run(['git', 'commit', '-qm', 'implement U1'], check=True)
-    print(json.dumps({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['fixture-worker 1.0'], 'blocker': None}))
+    print(json.dumps({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['fixture-worker 1.0'], 'blocker': None, 'handoff': None}))
 elif node == 'code_review':
     print(json.dumps(report(
         'unable to complete security check',
@@ -1061,6 +1061,7 @@ elif node == 'implement':
         'status': 'blocked',
         'not_published': True,
         'verification': 'blocked: dependency registry unreachable',
+        'handoff': None,
         'skills': ['fixture-worker 1.0'],
         'blocker': {{
             'category': 'environment_unavailable',
@@ -1111,7 +1112,7 @@ elif node == 'implement':
         self.assertEqual(ev['run_id'], run_id)
         self.assertEqual(ev['notification_kind'], 'technical_failure', ev)
         self.assertEqual(ev['decisions'], [])
-        self.assertEqual(ev['stuck_node'], 'modules.verified')
+        self.assertEqual(ev['stuck_node'], 'modules.impl_verified')
         self.assertEqual(ev['technical_details']['stage_blocker']['category'], 'environment_unavailable')
         self.assertEqual(ev['branch'], d.branch(str(self.plan), self.base_rev))
         self.assertTrue(ev['recovery_options'])

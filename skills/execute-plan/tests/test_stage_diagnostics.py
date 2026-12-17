@@ -452,8 +452,10 @@ class StageDiagnosticsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'dirty module checkout'):
             d.implementation_route()
 
-        # Also verify raw non-JSON piped directly into `implemented` CLI lands in unknown_state with log preserved
-        raw_impl = self.run_cli('implemented', stdin_text='plain stdout crash log\nno json here\n')
+        # An explicit retry must preserve both the previous stop and any new raw output.
+        retry = self.run_cli('resume-stage', '--from', 'implement', '--note', 'inspected preserved edits')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        raw_impl = self.run_cli('impl-verified', stdin_text='plain stdout crash log\nno json here\n')
         self.assertNotEqual(raw_impl.returncode, 0)
         self.assertIn('unknown_state', raw_impl.stderr)
         self.assertIn('状态不明，需检查', raw_impl.stderr)
@@ -497,7 +499,8 @@ class StageDiagnosticsTest(unittest.TestCase):
 
         # Verification command fails (exit 2) -> verification_failed with captured exit code & stderr
         with self.assertRaisesRegex(ValueError, r'implementation blocked \[verification_failed / 验证失败\]'):
-            d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ran locally'})
+            d.impl_verified(dict(status='complete', not_published=True, verification='ran locally',
+                                 skills=[], blocker=None, handoff=None))
         v_rec = d.load('stage-blocker')
         self.assertEqual(v_rec['category'], 'verification_failed')
         self.assertEqual(v_rec['process']['exit_code'], 2)
@@ -516,8 +519,10 @@ class StageDiagnosticsTest(unittest.TestCase):
         verified_res = self.run_cli('resume-stage', '--from', 'verified', '--note', 'env restored')
         self.assertEqual(verified_res.returncode, 0, verified_res.stderr)
         verified_json = json.loads(verified_res.stdout)
-        self.assertEqual(verified_json['status'], 'verified')
-        self.assertEqual(verified_json['next_step'], 'modules.review_code')
+        self.assertEqual(verified_json['status'], 'impl_verified')
+        self.assertEqual(verified_json['next_step'], 'modules.simplify_route')
+        self.assertEqual(d.simplify_route(), 'skip')
+        d.simplify_skip()
         self.assertEqual(d.head(), u2_commit)
         self.assertEqual(Path('u2.txt').read_text(), 'u2-committed-work\n')
 
@@ -763,12 +768,17 @@ class StageDiagnosticsTest(unittest.TestCase):
             d.implemented('crash mid implement')
         self.assertEqual(d.load('stage-blocker')['resume_from'], 'modules.implement')
 
-        # Explicit --from verified works even if prior raw_receipt had malformed skills
+        # Clean commits alone never substitute for a bound implementation receipt.
         bad_blocker = d.load('stage-blocker')
         bad_blocker['raw_receipt'] = {'skills': [123]}
         d.store('stage-blocker', bad_blocker)
-        v_res = sd.prepare_stage_resume(d, resume_from='verified')
-        self.assertEqual(v_res['status'], 'verified')
+        with self.assertRaisesRegex(ValueError, 'saved complete receipt'):
+            sd.prepare_stage_resume(d, resume_from='verified')
+        sd.prepare_stage_resume(d, resume_from='implement')
+        d.impl_verified(dict(status='complete', not_published=True, verification='checked',
+                             skills=[], blocker=None, handoff=None))
+        self.assertEqual(d.simplify_route(), 'skip')
+        d.simplify_skip()
 
         # Already verified module cannot be forced back to --from implement OR --from verified (even if dirty!)
         with self.assertRaisesRegex(ValueError, 'already verified'):
@@ -1058,7 +1068,7 @@ class StageDiagnosticsTest(unittest.TestCase):
         wf_text = WORKFLOW_YAML.read_text(encoding='utf-8')
         # Verify implement & fix_code output_format schemas follow OpenAI/Codex strict mode.
         self.assertIn('required: [complete, evidence, blocker]', wf_text)
-        self.assertIn('required: [status, not_published, verification, skills, blocker]', wf_text)
+        self.assertIn('required: [status, not_published, verification, skills, blocker, handoff]', wf_text)
         self.assertIn('blocker: &stage_blocker', wf_text)
         self.assertIn('blocker: *stage_blocker', wf_text)
         self.assertIn('required: [category, reason, questions, unblock_condition, retryable]', wf_text)
@@ -1119,7 +1129,13 @@ class StageDiagnosticsTest(unittest.TestCase):
         self.assertEqual(set(req), set(props))
         self.assertEqual(set(props), set(sd.BLOCKER_FIELDS))
 
-        impl_objs = [o for o in objects if 'not_published' in o[1]]
+        for field in ('proof_tests', 'routing', 'mode_used'):
+            matches = [o for o in objects if field in o[1]]
+            self.assertEqual(len(matches), 1, field)
+            required, properties, additional = matches[0]
+            self.assertEqual(additional, 'false')
+            self.assertEqual(set(required), set(properties))
+        impl_objs = [o for o in objects if 'handoff' in o[1]]
         self.assertEqual(len(impl_objs), 1)
         self.assertEqual(impl_objs[0][2], 'false')
         self.assertEqual(set(impl_objs[0][0]), set(impl_objs[0][1]))

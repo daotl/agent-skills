@@ -11,7 +11,10 @@ from acceptance_cli import GIT_OVERRIDES, absolute, require, validate_run_uuid
 import linked_run as lr
 
 
+_SIMPLIFY_STAGES = frozenset({'simplify', 'simplify_verified', 'simplify_method', 'simplify_route',
+                              'simplify_skipped', 'reuse_impl_verified'})
 _MODULE_RESUME_STAGES = frozenset({
+    'impl_verified', *_SIMPLIFY_STAGES,
     'implement', 'verified', 'fix_code', 'fix_verified', 'code_commit', 'code_action', 'code_receipt',
 })
 _FIX_RESUME_STAGES = frozenset({
@@ -19,7 +22,9 @@ _FIX_RESUME_STAGES = frozenset({
 })
 
 _STAGE_COMPATIBILITY = {
-    'implement': frozenset({'implement', 'verified'}),
+    'implement': frozenset({'implement', 'verified', 'impl_verified'}),
+    'impl_verified': frozenset({'implement', 'impl_verified'}),
+    **{leaf: _SIMPLIFY_STAGES for leaf in _SIMPLIFY_STAGES},
     'verified': frozenset({'implement', 'verified'}),
     'implementation_route': _MODULE_RESUME_STAGES,
     'reuse_verified': _MODULE_RESUME_STAGES,
@@ -36,16 +41,17 @@ _STAGE_COMPATIBILITY = {
 }
 
 _DRIVER_BLOCKER_GATED_LEAVES = frozenset({
+    'impl_verified', 'reuse_impl_verified', 'simplify_route', 'simplify_method', 'simplify_skipped', 'simplify_verified',
     'verified', 'fix_verified', 'implementation_route', 'reuse_verified',
     'code_route', 'fix_method', 'final_scope', 'sizing_base', 'partition',
     'plan_receipt', 'code_receipt',
 })
-_AGENT_BLOCKER_LEAVES = frozenset({'implement', 'fix_code', 'size_modules'})
+_AGENT_BLOCKER_LEAVES = frozenset({'simplify', 'implement', 'fix_code', 'size_modules'})
 
 _PLAN_RECOVERY_LEAVES = frozenset({'plan_receipt', 'plan_sha', 'plan_method', 'plan_commit'})
 _CODE_RECOVERY_LEAVES = frozenset({
     'code_receipt', 'code_sha', 'review_method', 'implementation_route',
-    'reuse_verified', 'verified', 'code_action', 'code_commit', 'code_route',
+    'reuse_verified', 'verified', 'impl_verified', 'code_action', 'code_commit', 'code_route',
     'fix_sha', 'fix_context', 'resume_fix', 'start_fix', 'fix_method', 'final_scope',
 })
 
