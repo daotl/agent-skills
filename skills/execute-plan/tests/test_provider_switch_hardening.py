@@ -119,20 +119,8 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
         wf_text = (d.WORKFLOWS / wc.WORKFLOW_SUBPATH).read_text(encoding='utf-8')
         self.assertIn('external_review, role_routes]', wf_text)
         self.assertIn('role_routes:', wf_text)
-        # Validate bundled workflow YAML schema via Archon (with a routed copy so empty ARCHON_HOME validates schema)
-        with tempfile.TemporaryDirectory() as tmp:
-            wf_dir = Path(tmp) / 'assets' / '.archon' / 'workflows'
-            wf_dir.mkdir(parents=True)
-            routed = wc.render_workflow_route(wf_text, {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'})
-            (wf_dir / 'execute-plan.yaml').write_text(routed, encoding='utf-8')
-            val_env = {**os.environ, 'ARCHON_HOME': tmp, 'DATABASE_URL': '', 'ARCHON_TELEMETRY_DISABLED': '1'}
-            val = subprocess.run(
-                ['archon', 'validate', 'workflows', 'execute-plan', '--workflow-source', str(Path(tmp) / 'assets')],
-                capture_output=True, text=True, env=val_env,
-            )
-            self.assertEqual(val.returncode, 0, val.stdout + val.stderr)
-            self.assertNotIn('unknown key', (val.stdout + val.stderr).lower())
-            self.assertNotIn('schema', (val.stdout + val.stderr).lower())
+        routed = wc.render_workflow_route(wf_text, {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'})
+        self.assert_valid_workflow_schema(routed)
         # Verify the actual YAML output_format: &review block declares strict-mode nullable role_routes
         # and both plan_review and code_review reference it (&review / *review).
         block_start = wf_text.index('output_format: &review')

@@ -96,6 +96,25 @@ def _pi_only_with_standalone_agy_cli(provider, *, model=None, effort=None, **_kw
 
 
 class ProviderSwitchTestBase(unittest.TestCase):
+    def assert_valid_workflow_schema(self, text):
+        # Empty Archon homes have no agy plugin. Validate a copy with a built-in
+        # provider, leaving the pinned route and the rest of the YAML untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / 'assets'
+            workflow = assets / wc.WORKFLOW_SUBPATH
+            workflow.parent.mkdir(parents=True)
+            self.assertEqual(text.count('\nprovider: agy\n'), 1)
+            workflow.write_text(text.replace('\nprovider: agy\n', '\nprovider: opencode\n'), encoding='utf-8')
+            result = subprocess.run(
+                ['archon', 'validate', 'workflows', 'execute-plan', '--workflow-source', str(assets)],
+                capture_output=True, text=True,
+                env={**os.environ, 'ARCHON_HOME': tmp, 'DATABASE_URL': '', 'ARCHON_TELEMETRY_DISABLED': '1'},
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertNotIn('unknown key', output.lower())
+            self.assertNotIn('schema', output.lower())
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.repo = self.root / 'repo'

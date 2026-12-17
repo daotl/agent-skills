@@ -5,7 +5,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -142,15 +141,7 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
         self.assertEqual(wc.read_workflow_max_iterations(sw_wf_text, 'review_code'), 20)
         self.assertEqual(wc.read_workflow_max_iterations(sw_wf_text, 'final_review'), 20)
 
-        # Verify real Archon validates the route-rendered workflow YAML (no schema/syntax errors!)
-        with tempfile.TemporaryDirectory() as ah_tmp:
-            val_env = {**os.environ, 'ARCHON_HOME': ah_tmp, 'DATABASE_URL': '', 'ARCHON_TELEMETRY_DISABLED': '1'}
-            val = subprocess.run(
-                ['archon', 'validate', 'workflows', 'execute-plan', '--workflow-source', str(sw_runtime / 'assets')],
-                capture_output=True, text=True, env=val_env,
-            )
-            self.assertEqual(val.returncode, 0, val.stdout + val.stderr)
-            self.assertNotIn('unknown key', (val.stdout + val.stderr).lower())
+        self.assert_valid_workflow_schema(sw_wf_text)
 
         # 3. Seed and execute inside child run: round 16 review -> fix_code (on Gemini High!) -> round 17 clean -> advance U5 -> U2!
         env_child = dict(
