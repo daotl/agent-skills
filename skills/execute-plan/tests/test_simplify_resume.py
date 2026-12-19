@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import test_stage_diagnostics as fixture
 from test_stage_diagnostics import d, sd
+import stage_gates as stg
 
 
 class SimplifyResumeTest(unittest.TestCase):
@@ -47,7 +48,7 @@ class SimplifyResumeTest(unittest.TestCase):
             self.waive(context='stale')
         receipt = dict(status='complete', not_published=True, blocker=None)
         d.store('impl-handoff', dict(self.binding, pending_head=d.head(), pending_receipt=receipt))
-        with patch.object(sd, 'run_impl_verified', create=True, side_effect=ValueError('gate failed')) as gate:
+        with patch.object(stg, 'run_impl_verified', side_effect=ValueError('gate failed')) as gate:
             for target in ('verified', 'impl_verified'):
                 with self.assertRaisesRegex(ValueError, 'gate failed'):
                     sd.prepare_stage_resume(d, resume_from=target)
@@ -73,6 +74,44 @@ class SimplifyResumeTest(unittest.TestCase):
         self.assertTrue(sd.matching_stage_resume(d, self.ctx, 'simplify')['dirty'])
         self.assertEqual(Path('source.py').read_text(), 'unfinished')
 
+    def test_worker_checkpoint_precedes_implementation_retirement(self):
+        self.check_redispatch(False)
+
+    def test_worker_checkpoint_precedes_simplify_retirement(self):
+        self.check_redispatch(True)
+
+    def check_redispatch(self, simplify):
+        if simplify:
+            self.checkpoint()
+        key = 'simplify-screen' if simplify else 'impl-handoff'
+        target = 'simplify' if simplify else 'implement'
+        receipt = dict(status='complete', not_published=True, blocker=None)
+        original = dict(self.screen if simplify else self.binding, pending_head=d.head(), pending_receipt=receipt)
+        d.store(key, original)
+        store = d.store
+
+        def fail_write(name, value):
+            if name == 'stage-resume':
+                raise OSError('interrupted')
+            store(name, value)
+
+        with patch.object(d, 'store', fail_write), self.assertRaises(OSError):
+            sd.prepare_stage_resume(d, resume_from=target)
+        self.assertEqual(d.load(key), original)
+        unlink = Path.unlink
+
+        def fail_cleanup(path, *args, **kwargs):
+            if path == d.file_for(key):
+                raise OSError('interrupted')
+            unlink(path, *args, **kwargs)
+
+        with patch.object(Path, 'unlink', fail_cleanup), self.assertRaises(OSError):
+            sd.prepare_stage_resume(d, resume_from=target)
+        self.assertEqual(d.load(key), original)
+        self.assertEqual(d.load('stage-resume')['target'], target)
+        sd.prepare_stage_resume(d, resume_from=target)
+        self.assertFalse(d.file_for(key).exists())
+
     def test_failed_gate_requires_bound_receipt(self):
         self.checkpoint()
         self.commit('changed')
@@ -82,7 +121,7 @@ class SimplifyResumeTest(unittest.TestCase):
                                   ('environment_unavailable', 'modules.simplify_verified')]:
             sd.record_stage_blocker(d, stage='modules.simplify_verified', category=category, reason='timeout')
             self.assertEqual(sd.stage_status(d)['first_unverified_step'], default)
-            with patch.object(sd, 'run_simplify_verified', create=True, side_effect=ValueError('gate failed')) as gate:
+            with patch.object(stg, 'run_simplify_verified', side_effect=ValueError('gate failed')) as gate:
                 with self.assertRaisesRegex(ValueError, 'gate failed'):
                     sd.prepare_stage_resume(d, resume_from=None if category == 'environment_unavailable' else 'simplify_verified')
                 gate.assert_called_once_with(d, receipt, resume=True)

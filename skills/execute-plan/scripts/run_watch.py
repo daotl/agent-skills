@@ -11,10 +11,14 @@ from acceptance_cli import GIT_OVERRIDES, absolute, require, validate_run_uuid
 import linked_run as lr
 
 
+_RECONCILE_STAGES = frozenset({
+    'start_reconcile', 'resume_reconcile', 'impl_reconcile_method',
+    'impl_reconcile', 'impl_reconcile_verified', 'impl_done',
+})
 _SIMPLIFY_STAGES = frozenset({'simplify', 'simplify_verified', 'simplify_method', 'simplify_route',
                               'simplify_skipped', 'reuse_impl_verified'})
 _MODULE_RESUME_STAGES = frozenset({
-    'impl_verified', *_SIMPLIFY_STAGES,
+    'impl_verified', *_RECONCILE_STAGES, *_SIMPLIFY_STAGES,
     'implement', 'verified', 'fix_code', 'fix_verified', 'code_commit', 'code_action', 'code_receipt',
 })
 _FIX_RESUME_STAGES = frozenset({
@@ -24,6 +28,7 @@ _FIX_RESUME_STAGES = frozenset({
 _STAGE_COMPATIBILITY = {
     'implement': frozenset({'implement', 'verified', 'impl_verified'}),
     'impl_verified': frozenset({'implement', 'impl_verified'}),
+    **{leaf: _RECONCILE_STAGES | frozenset({'implement', 'impl_verified'}) for leaf in _RECONCILE_STAGES},
     **{leaf: _SIMPLIFY_STAGES for leaf in _SIMPLIFY_STAGES},
     'verified': frozenset({'implement', 'verified'}),
     'implementation_route': _MODULE_RESUME_STAGES,
@@ -41,17 +46,18 @@ _STAGE_COMPATIBILITY = {
 }
 
 _DRIVER_BLOCKER_GATED_LEAVES = frozenset({
-    'impl_verified', 'reuse_impl_verified', 'simplify_route', 'simplify_method', 'simplify_skipped', 'simplify_verified',
+    'impl_verified', 'start_reconcile', 'resume_reconcile', 'impl_reconcile_method', 'impl_reconcile_verified', 'impl_done',
+    'reuse_impl_verified', 'simplify_route', 'simplify_method', 'simplify_skipped', 'simplify_verified',
     'verified', 'fix_verified', 'implementation_route', 'reuse_verified',
     'code_route', 'fix_method', 'final_scope', 'sizing_base', 'partition',
     'plan_receipt', 'code_receipt',
 })
-_AGENT_BLOCKER_LEAVES = frozenset({'simplify', 'implement', 'fix_code', 'size_modules'})
+_AGENT_BLOCKER_LEAVES = frozenset({'simplify', 'implement', 'impl_reconcile', 'fix_code', 'size_modules'})
 
 _PLAN_RECOVERY_LEAVES = frozenset({'plan_receipt', 'plan_sha', 'plan_method', 'plan_commit'})
 _CODE_RECOVERY_LEAVES = frozenset({
     'code_receipt', 'code_sha', 'review_method', 'implementation_route',
-    'reuse_verified', 'verified', 'impl_verified', 'code_action', 'code_commit', 'code_route',
+    'reuse_verified', 'verified', 'impl_verified', 'impl_reconcile_verified', 'code_action', 'code_commit', 'code_route',
     'fix_sha', 'fix_context', 'resume_fix', 'start_fix', 'fix_method', 'final_scope',
 })
 
@@ -642,6 +648,14 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         replacement = _read_artifact_json(dir_fd, 'execute-plan-replacement.json', artifact_errors)
         stage_blocker_doc = _read_artifact_json(dir_fd, 'execute-plan-stage-blocker.json', artifact_errors)
         scope_doc = _read_artifact_json(dir_fd, 'execute-plan-scope.json', artifact_errors)
+        reconcile = {}
+        if status == 'failed' and dir_fd is not None:
+            try:
+                os.lstat('execute-plan-impl-verified.json', dir_fd=dir_fd)
+            except FileNotFoundError:
+                reconcile = _as_dict(_read_artifact_json(dir_fd, 'execute-plan-impl-reconcile.json', artifact_errors))
+            except OSError as exc:
+                artifact_errors.append(str(exc))
         switch_doc = _read_artifact_json(dir_fd, 'execute-plan-switch.json', artifact_errors)
     finally:
         if dir_fd is not None:
@@ -799,6 +813,18 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
 
     active_recovery = recovery if recovery_applies(stuck_node, node_error, recovery) else None
     active_blocker = stage_blocker_active if stage_blocker_applies(stuck_node, node_error, stage_blocker_active, current_scope=current_scope) else None
+
+    # An interrupted blocker write may leave the decision only in the active reconciliation checkpoint.
+    attempt = _as_dict(reconcile.get('attempt_blocker'))
+    route_blocked = (_leaf_node(stuck_node) == 'implementation_route'
+                     and 'reconciliation blocked; run resume-stage --from impl_reconcile' in node_error)
+    if (not active_blocker and (_leaf_node(stuck_node) in _RECONCILE_STAGES or route_blocked)
+            and _stage_namespace(stuck_node) in (None, 'modules')
+            and current_scope and reconcile.get('scope') == current_scope
+            and scope_doc.get('base') and reconcile.get('base') == scope_doc['base']
+            and attempt.get('category') == 'human_decision_required'):
+        active_blocker = dict(attempt, stage='modules.impl_reconcile', module=current_scope,
+                              decision_questions=attempt.get('questions'))
 
     decisions = []
     decision_source = None

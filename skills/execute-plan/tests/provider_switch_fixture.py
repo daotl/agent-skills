@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fixture_env import isolate_fixture_env
+from fixture_env import finish_code, isolate_fixture_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d
@@ -432,7 +432,7 @@ class ProviderSwitchTestBase(unittest.TestCase):
                 rep = d.review_receipt('code', c_sha, self._report(findings=[f'U5 finding round {i}']))
                 self.assertEqual(d.review_action(c_sha, rep), 'fix')
                 Path('u5.txt').write_text(f'u5 v{i}\n', encoding='utf-8')
-                self.assertEqual(d.finish('code', c_sha, rep, f'fixed round {i}'), 'again')
+                self.assertEqual(finish_code(d, c_sha, rep, f'fixed round {i}'), 'again')
 
             r16_head = d.begin('code')
             patch_sha = pi.compute_authoritative_patch_digest(d, u5_base, r16_head)
@@ -774,7 +774,7 @@ class ProviderSwitchTestBase(unittest.TestCase):
             self.assertFalse(d.file_for('partial-review').exists())
             Path('u1.txt').write_text('u1 fixed\n', encoding='utf-8')
             d.store('partial-review', {'kind': 'code', 'scope': 'U1', 'base': u1_base, 'head': c1, 'patch_sha256': u1_stale_patch, 'roles': []})
-            self.assertEqual(d.finish('code', c1, r1, 'fixed u1'), 'again')
+            self.assertEqual(finish_code(d, c1, r1, 'fixed u1'), 'again')
             self.assertFalse(d.file_for('partial-review').exists())
             c2 = d.begin('code')
             r2 = d.review_receipt('code', c2, self._report())

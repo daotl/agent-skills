@@ -11,7 +11,7 @@ from provider_route import PEER_POLICY_REJECTION_REASONS
 
 
 PENDING = ('run', 'plan', 'startup', 'plan-round', 'plan-attempt', 'plan-start', 'recovery', 'replacement', 'plan-commit')
-DOWNSTREAM = ('partition-commit', 'partition', 'modules-state', 'scope', 'completed', 'skipped', 'jump', 'jump-commit', 'switch', 'impl-verified', 'impl-handoff', 'simplify-screen', 'simplify', 'implemented', 'verified', 'verification', 'clean', 'code-commit')
+DOWNSTREAM = ('partition-commit', 'partition', 'modules-state', 'scope', 'completed', 'skipped', 'jump', 'jump-commit', 'switch', 'impl-reconcile', 'impl-verified', 'impl-handoff', 'simplify-screen', 'simplify', 'implemented', 'verified', 'verification', 'fix-evidence', 'clean', 'code-commit')
 
 
 def has_downstream_artifacts(d, *, include_acceptance_commit=False):

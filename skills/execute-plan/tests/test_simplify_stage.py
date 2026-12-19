@@ -28,7 +28,18 @@ class SimplifyStageTest(unittest.TestCase):
         d.git('commit', '-qm', 'implement parser')
         handoff = dict(simplified_through=None, proof_tests=[], settled_decision_conflicts=[
             dict(decision='parser', evidence='verified', routing='proceeded-and-flagged')]) if ce else None
-        d.impl_verified(dict(status='complete', not_published=True, verification='tested',
+        ev = [dict(
+            target='U1',
+            behavior_changed=True,
+            existing_tests_inspected=[],
+            tests_added_or_changed=[],
+            tests_reused_unchanged=[],
+            red_or_characterization=None,
+            commands_run=[dict(command='python3 -m py_compile parser.py', outcome='ok')],
+            exception_reason='minimal fixture module',
+        )]
+        d.impl_verified(dict(status='complete', not_published=True, behavior_change=True,
+                             verification='tested', verification_evidence=ev,
                              skills=['compound-engineering 1 (ce-work)'] if ce else [], blocker=None, handoff=handoff))
         self.assertFalse(d.file_for('verified').exists())
         self.assertEqual(d.implementation_route(), 'simplify')
@@ -61,8 +72,21 @@ class SimplifyStageTest(unittest.TestCase):
         Path('cli.py').write_text('pass\n')
         d.git('add', 'cli.py')
         d.git('commit', '-qm', 'CLI')
-        d.impl_verified(dict(status='complete', not_published=True, verification='tests', skills=[],
-                             blocker=None, handoff=None))
+        d.impl_verified(dict(
+            status='complete', not_published=True, behavior_change=True,
+            verification='tests',
+            verification_evidence=[dict(
+                target='U2,U3',
+                behavior_changed=True,
+                existing_tests_inspected=[],
+                tests_added_or_changed=[],
+                tests_reused_unchanged=[],
+                red_or_characterization=None,
+                commands_run=[dict(command='python3 -m py_compile cli.py', outcome='ok')],
+                exception_reason='minimal fixture module',
+            )],
+            skills=[], blocker=None, handoff=None,
+        ))
         self.assertEqual(d.simplify_route(), 'skip')
 
     def test_no_op_reuses_checks(self):

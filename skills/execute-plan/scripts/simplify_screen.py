@@ -10,11 +10,12 @@ import subprocess
 
 
 _REGULAR_OR_ABSENT = {'000000', '100644', '100755'}
-_NON_CODE = frozenset('''
+_NON_CODE_SUFFIXES = frozenset('''
     .md .mdx .markdown .rst .txt .adoc .csv .tsv .json .jsonl .toml .yaml .yml
     .ini .cfg .conf .env .properties .lock .xml
     .png .gif .jpg .jpeg .webp .ico .svg .pdf .woff .woff2 .ttf .mp3 .mp4
 '''.split())
+_NON_CODE_NAMES = frozenset({'.gitignore', '.gitattributes', '.env', 'go.sum'})
 _RISK_GLOBS = (
     '*auth*', '*secret*', '*credential*', '*crypto*', '*password*', '*token*',
     '*payment*', '*billing*', '*persist*', '*migration*', '*schema*', '*concurren*',
@@ -50,9 +51,17 @@ def coverage_base(base, impl_head, simplified_through):
     return oid, None
 
 
-def _changes(start, end):
+def iter_changes(start, end, *, history=False):
+    """Yield raw changes between trees, or against every parent of every appended commit."""
     # With renames off each raw record has exactly one unquoted, NUL-delimited path.
-    raw = _git(*_DIFF, '--raw', '-z', '--no-abbrev', start, end, '--').stdout
+    options = (*_DIFF[1:], '--raw', '-z', '--no-abbrev')
+    if history:
+        # Endpoint diffs hide reverted edits. -m also exposes changes introduced by merge resolution.
+        args = ('log', '--format=', '--no-notes', '--no-show-signature', '--no-decorate', '--root', '-m',
+                *options, f'{start}..{end}')
+    else:
+        args = ('diff', *options, start, end)
+    raw = _git(*args, '--').stdout
     fields = iter(raw.split(b'\0'))
     for header in fields:
         if header:
@@ -60,7 +69,8 @@ def _changes(start, end):
             yield os.fsdecode(next(fields)), old, new, before, after, status
 
 
-def _has_shebang(oid):
+def has_shebang_blob(oid):
+    """Return True if a Git blob starts with a shebang prefix."""
     # A documentation or asset blob may be large. Drain it without buffering it in memory.
     with subprocess.Popen(['git', 'cat-file', 'blob', oid], stdout=subprocess.PIPE) as proc:
         prefix = proc.stdout.read(2)
@@ -71,22 +81,44 @@ def _has_shebang(oid):
     return prefix == b'#!'
 
 
-def _classify(path, old, new, before, after, status):
+def is_structural_code_path(path):
+    """Return True for config/workflow/hook/OpenAPI paths that always carry structural risk."""
+    name = PurePosixPath(path.lower())
+    return (
+        'workflows' in name.parts
+        or 'hooks' in name.parts
+        or name.name == '.gitlab-ci.yml'
+        or (name.suffix in {'.yaml', '.yml', '.json'} and 'openapi' in name.name)
+    )
+
+
+def _is_code_path_name(path):
+    """Return True when path name/suffix indicates code rather than non-code data or docs."""
+    name = PurePosixPath(path.lower())
+    return name.suffix not in _NON_CODE_SUFFIXES and name.name not in _NON_CODE_NAMES
+
+
+def classify_change(
+    path, old, new, before, after, status, *,
+    code_name_fn=_is_code_path_name, structural_fn=is_structural_code_path, deferred_blobs=None,
+):
     """Return (is_code, structural_risk) without dereferencing special modes."""
     modes = {old, new}
     if status not in ('A', 'D', 'M') or not modes <= _REGULAR_OR_ABSENT:
         return True, True
     if '100755' in modes:
         return True, old != new
-    name = PurePosixPath(path.lower())
-    if ('workflows' in name.parts or 'hooks' in name.parts or name.name == '.gitlab-ci.yml'
-            or (name.suffix in {'.yaml', '.yml', '.json'} and 'openapi' in name.name)):
+    if structural_fn(path):
         return True, True
-    if name.suffix not in _NON_CODE and name.name not in {'.gitignore', '.gitattributes', '.env', 'go.sum'}:
+    if code_name_fn(path):
         return True, False
     # Even an apparent document can be a script, including on the deleted side.
     for mode, oid in ((old, before), (new, after)):
-        if mode != '000000' and _has_shebang(oid):
+        if mode == '000000':
+            continue
+        if deferred_blobs is not None:
+            deferred_blobs.add(oid.encode('ascii'))
+        elif has_shebang_blob(oid):
             return True, False
     return False, False
 
@@ -125,8 +157,8 @@ def screen(base, impl_head, simplified_through, conflicts, config):
     elif start == impl_head and simplified_through is not None and note is None:
         action, reason = 'skip', 'already_simplified'
     else:
-        for path, old, new, before, after, status in _changes(start, impl_head):
-            is_code, risk = _classify(path, old, new, before, after, status)
+        for path, old, new, before, after, status in iter_changes(start, impl_head):
+            is_code, risk = classify_change(path, old, new, before, after, status)
             if is_code:
                 code.append(path)
                 if {old, new} <= _REGULAR_OR_ABSENT:

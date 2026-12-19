@@ -19,12 +19,12 @@ from acceptance_cli import (
 )
 import linked_run as lr
 from plan_acceptance import run_identity, validate_git
+from provider_checkpoint import seed_module_checkpoints
 from provider_inspect import (
     VALID_SCOPES,
     decode_token,
     inspect_switch,
-    seed_simplify,
-    simplify_fields,
+    module_checkpoint_fields,
     token_for_binding,
 )
 from provider_preflight import evaluate_live_probe
@@ -482,7 +482,7 @@ def _stage_and_claim_switch(d, root, gitdir, ctx, state, args, env, call_run):
             'partition': state['partition'], 'completed': state['completed'], 'skipped': state['skipped'],
             'scope_ctx': state['scope_ctx'], 'verified': state['verified'],
             'implemented': state['implemented'], 'verification': state['verification'],
-            'stage_blocker': state['stage_blocker'], **simplify_fields(state),
+            'stage_blocker': state['stage_blocker'], **module_checkpoint_fields(state),
             'modules_state': state['modules_state'], 'has_modules_state': state['has_modules_state'],
             'fix_receipt': state['fix_receipt'], 'stage_resume': state['stage_resume'],
             'partial_review': state['partial_review'], 'evidence_reuse': ctx['evidence_reuse'],
@@ -950,7 +950,7 @@ def seed_switch(d, plan, rev, switch_id):
         ):
             if record.get(rec_key) is not None:
                 d.store(art_key, record[rec_key])
-        seed_simplify(d, record)
+        seed_module_checkpoints(d, record)
         if record.get('verified') is not None:
             d.store('verified', record['verified'])
         if record.get('fix_receipt') is not None:

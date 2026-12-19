@@ -292,6 +292,32 @@ class RunWatchUnitTests(unittest.TestCase):
         self.assertEqual(out['technical_details']['stage_blocker']['category'], 'verification_failed')
         self.assertNotIn('recovery', out['technical_details'])
 
+    def test_checkpoint_questions_require_current_unverified_reconciliation(self):
+        run, artifacts = _make_run_record(self.tmp, first_failed_node='modules.impl_reconcile_verified',
+                                          node_error='interrupted blocker publication')
+        scope = dict(scope='U1', base='a' * 40)
+        (artifacts / 'execute-plan-scope.json').write_text(json.dumps(scope))
+        rec = {**scope, 'attempt_blocker': dict(category='human_decision_required', questions=['Which parser?'])}
+        path = artifacts / 'execute-plan-impl-reconcile.json'
+        for stale in ({'scope': 'U2'}, {'base': 'b' * 40}):
+            path.write_text(json.dumps({**rec, **stale}))
+            self.assertEqual(self._inspect(run)['decisions'], [])
+        path.write_text(json.dumps(rec))
+        self.assertEqual(self._inspect(run)['decisions'], ['Which parser?'])
+        (artifacts / 'execute-plan-impl-verified.json').write_text(json.dumps(['U1', scope['base'], 'c' * 40]))
+        self.assertEqual(self._inspect(run)['decisions'], [])
+
+    def test_route_question_requires_specific_blocker_error(self):
+        scope = dict(scope='U1', base='a' * 40)
+        rec = {**scope, 'attempt_blocker': dict(category='human_decision_required', questions=['Which parser?'])}
+        for error, decisions in [('unrelated Git failure', []),
+                                 ('reconciliation blocked; run resume-stage --from impl_reconcile', ['Which parser?'])]:
+            root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+            run, artifacts = _make_run_record(root, first_failed_node='modules.implementation_route', node_error=error)
+            (artifacts / 'execute-plan-scope.json').write_text(json.dumps(scope))
+            (artifacts / 'execute-plan-impl-reconcile.json').write_text(json.dumps(rec))
+            self.assertEqual(self._inspect(run)['decisions'], decisions)
+
     def test_stage_blocker_nodes_namespaces_and_pre_stage_gates(self):
         cases = [
             ('modules.verified', 'modules.implement', 'U2', 'human_decision_required', ['Should column X allow NULL?'], 'human_decision_required'),
@@ -305,6 +331,10 @@ class RunWatchUnitTests(unittest.TestCase):
             ('partition', 'size_modules', 'partition', 'human_decision_required', ['Split U3 separately?'], 'human_decision_required'),
             ('sizing_base', 'size_modules', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
             ('modules.verified', 'modules.implement', 'U2', 'environment_unavailable', [], 'technical_failure'),
+            ('modules.impl_reconcile_verified', 'modules.impl_reconcile', 'U2', 'missing_input', [], 'technical_failure'),
+            ('modules.impl_reconcile_verified', 'modules.impl_reconcile_verified', 'U2', 'environment_unavailable', [], 'technical_failure'),
+            ('modules.impl_reconcile', 'modules.impl_reconcile', 'U2', 'missing_input', [], 'technical_failure'),
+            ('modules.implementation_route', 'modules.impl_reconcile', 'U2', 'missing_input', [], 'technical_failure'),
         ]
         for stuck_node, blocker_stage, mod, cat, qs, expected_kind in cases:
             with self.subTest(stuck_node=stuck_node, blocker_stage=blocker_stage, cat=cat):
@@ -937,7 +967,7 @@ elif node == 'implement':
     Path('U1.txt').write_text('implemented\n', encoding='utf-8')
     subprocess.run(['git', 'add', 'U1.txt'], check=True)
     subprocess.run(['git', 'commit', '-qm', 'implement U1'], check=True)
-    print(json.dumps({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['fixture-worker 1.0'], 'blocker': None, 'handoff': None}))
+    print(json.dumps({'status': 'complete', 'not_published': True, 'behavior_change': False, 'verification': 'ok', 'verification_evidence': [], 'skills': ['fixture-worker 1.0'], 'blocker': None, 'handoff': None}))
 elif node == 'code_review':
     print(json.dumps(report(
         'unable to complete security check',
@@ -947,7 +977,7 @@ elif node == 'code_review':
         coverage_complete=False,
     )))
 elif node == 'fix_code':
-    print(json.dumps({'complete': True, 'evidence': 'fixed', 'blocker': None}))
+    print(json.dumps({'complete': True, 'behavior_change': False, 'evidence': 'fixed', 'verification_evidence': [], 'blocker': None}))
 '''
         worktree, runtime = self._prepare_worktree_and_runtime('detached-lifecycle', agent_code)
         driver = SKILL / 'scripts' / 'execute_plan.py'
@@ -1100,7 +1130,9 @@ elif node == 'implement':
     print(json.dumps({{
         'status': 'blocked',
         'not_published': True,
+        'behavior_change': False,
         'verification': 'blocked: dependency registry unreachable',
+        'verification_evidence': [],
         'handoff': None,
         'skills': ['fixture-worker 1.0'],
         'blocker': {{

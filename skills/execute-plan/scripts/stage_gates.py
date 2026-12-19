@@ -1,0 +1,991 @@
+"""Implementation, reconciliation, simplification, and fix verification gates."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+from git_scene import check_split_index, hash_path_entry, index_entries_digest
+import simplify_gates as sg
+import stage_blockers as sb
+import verification_evidence as ve
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _write_verification(d, scope, base, rev, ran, reported, *, evidence=None):
+    d.store('verification', dict(scope=scope, base=base, sha=rev,
+                                 **d.pm.verification_record(ran, reported, evidence=evidence)))
+
+
+def record_verify_exception(d, exc, *, stage, module, base, fix_digest=None, raw_receipt=None):
+    """Only a completed failing command can establish eligibility for explicit rework."""
+    if isinstance(exc, subprocess.CalledProcessError):
+        command = shlex.join(exc.cmd) if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd)
+        code, stdout, stderr = exc.returncode, exc.stdout, exc.stderr
+        failed = code > 0
+        reason = f'verification command failed (exit {code}): {command}'
+    else:
+        command, code = getattr(exc, 'filename', None), 126 if isinstance(exc, PermissionError) else 127
+        stdout, stderr, failed = None, str(exc), False
+        reason = f'verification command unavailable: {exc}'
+    return sb.record_stage_blocker(
+        d, stage=stage, module=module, base=base, raw_receipt=raw_receipt, reason=reason,
+        category='verification_failed' if failed else 'environment_unavailable',
+        candidate_digest=fix_digest, failed_fix_digest=fix_digest if failed else None,
+        process=dict(exit_code=code, command=command, stdout=stdout, stderr=stderr, log_path=None),
+    )
+
+
+def _run_verify_with_diagnostics(d, paths, *, stage, module, base, raw_receipt=None, prefix='implementation blocked'):
+    try:
+        return d.verify(paths)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        rec = record_verify_exception(d, exc, stage=stage, module=module, base=base, raw_receipt=raw_receipt)
+        raise ValueError(sb.format_blocker_error(rec, d.file_for('stage-blocker'), prefix=prefix)) from exc
+
+
+def _check_module_commit(d, scope, base, rev, *, stage, raw_receipt, process, run_checks=True, recovery_paths=(), saved_checks=None):
+    """Apply checkout guards even when reusing an unchanged commit's checks."""
+    def stop(reason, category='unknown_state', prefix=None):
+        sb.fail_stage(d, prefix=prefix or reason, stage=stage, module=scope, category=category,
+                      reason=reason, raw_receipt=raw_receipt, process=process, base=base)
+
+    simplify = stage == 'modules.simplify_verified'
+    try:
+        dirty = d.dirty()
+        anc = subprocess.run(['git', 'merge-base', '--is-ancestor', base, 'HEAD'], capture_output=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        stop(f'cannot inspect module checkout: {exc}', 'environment_unavailable')
+    if dirty:
+        actor = 'simplifier' if simplify else 'implementer'
+        stop(f'the {actor} must commit its work and return a clean tree')
+    if anc.returncode not in (0, 1):
+        stop(f'cannot inspect module ancestry (exit {anc.returncode})', 'environment_unavailable')
+    if anc.returncode == 1:
+        stop('HEAD is not descended from module base; inspect commit history before continuing',
+             prefix='implementation blocked')
+    try:
+        paths = d.cumulative()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        stop(f'cannot enumerate committed paths: {exc}', 'environment_unavailable')
+    protected_hits = sb.protected_paths_for(d, paths)
+    if not paths or protected_hits:
+        reason = ('empty implementation: no net changes committed beyond module base'
+                  if not paths else f'modified protected workflow/plan artifacts: {", ".join(protected_hits)}')
+        if protected_hits and stage == 'modules.impl_verified' and not d.file_for('impl-verified').exists():
+            # Restoration changes HEAD. Keep the rejected input in diagnostics, not as a replayable gate.
+            blocker = sb.record_stage_blocker(d, stage=stage, module=scope, category='verification_failed',
+                                              reason=reason, raw_receipt=raw_receipt, process=process, base=base)
+            pending = sb.optional_artifact(d, 'impl-handoff') or {}
+            if pending.get('pending_head') == rev and pending.get('pending_receipt') == raw_receipt:
+                d.file_for('impl-handoff').unlink()
+            raise ValueError(sb.format_blocker_error(blocker, d.file_for('stage-blocker'), prefix='implementation blocked'))
+        stop(reason, 'verification_failed', 'empty implementation or modified workflow/plan artifacts')
+    # A protected commit needs a corrective commit, not replay of a missing proof file.
+    if stage == 'modules.impl_verified' and run_checks and raw_receipt.get('handoff'):
+        try:
+            sg.inspect_proof_files(raw_receipt['handoff']['proof_tests'])
+        except ve.EvidenceInspectionError as exc:
+            _inspection_blocked(d, d.load('scope'), stage, raw_receipt, process, exc)
+        except ValueError as exc:
+            stop(str(exc), prefix='implementation blocked')
+    ran = None
+    if saved_checks is not None and saved_checks == ['git diff --check', *map(shlex.join, d.selected_checks(paths))]:
+        ran = saved_checks
+    elif run_checks:
+        ran = _run_verify_with_diagnostics(
+            d, paths | recovery_paths if recovery_paths else paths,
+            stage=stage, module=scope, base=base, raw_receipt=raw_receipt,
+            prefix='simplify blocked' if simplify else 'implementation blocked',
+        )
+    try:
+        d.require_branch()
+        if d.head() != rev or d.dirty():
+            raise ValueError('verification changed the implementation')
+        d.require_canonical_plan(rev)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        stop(str(exc), 'environment_unavailable')
+    except ValueError as exc:
+        stop(str(exc), 'verification_failed')
+    return ran
+
+
+def verify_module_commit(
+    d,
+    scope,
+    base,
+    rev,
+    *,
+    skills,
+    reported_verification,
+    resolution,
+    raw_receipt=None,
+    process=None,
+):
+    """Publish a single-phase verification for legacy Python callers."""
+    ran = _check_module_commit(d, scope, base, rev, stage='modules.verified',
+                               raw_receipt=raw_receipt, process=process)
+    d.store('implemented', [scope, skills])
+    _write_verification(d, scope, base, rev, ran, reported_verification)
+    d.store('verified', [scope, base, rev])
+    d.file_for('stage-resume').unlink(missing_ok=True)
+    sb.clear_active_blocker(
+        d,
+        resolution=resolution,
+        expected_stages=('modules.implement', 'modules.verified'),
+    )
+    return ran
+
+
+def run_implemented(d, receipt, *, process=None):
+    """Validate implementation receipt, persist blocker diagnostics on any stop, and verify commit."""
+    d.require_branch()
+    rev = d.head()
+    if d.pending_review('code'):
+        d.recovered_report()
+    scope_ctx = d.load('scope')
+    scope, base = scope_ctx['scope'], scope_ctx['base']
+
+    parsed, skills, _ = _work_receipt(d, receipt, scope, base, rev, 'modules.verified', process)
+    verification_text = parsed['verification']
+    verify_module_commit(
+        d,
+        scope,
+        base,
+        rev,
+        skills=skills,
+        reported_verification=verification_text,
+        resolution='verified',
+        raw_receipt=parsed,
+        process=process,
+    )
+    return 'verified'
+
+
+def _work_receipt(d, receipt, scope, base, rev, gate, process, *, reconcile=False):
+    """Share executor failure reporting, without imposing new fields on legacy callers."""
+    simplify = gate == 'modules.simplify_verified'
+    agent = 'modules.simplify' if simplify else ('modules.impl_reconcile' if reconcile else 'modules.implement')
+    actor = 'simplifier' if simplify else ('evidence reconciler' if reconcile else 'implementer')
+    label = 'simplify' if simplify else ('implementation reconciliation' if reconcile else 'implementation')
+    parsed, raw_text, parse_error = sb.parse_raw_receipt(receipt)
+
+    def stop(reason, category='unknown_state', stage=gate, **kwargs):
+        if reconcile and d.file_for('impl-reconcile').exists() and not d.file_for('impl-verified').exists():
+            rec = d.load('impl-reconcile')
+            if isinstance(rec, dict) and sb.PENDING_INPUT.isdisjoint(rec) and 'attempt_blocker' not in rec:
+                # A rejected receipt has no pending gate input to prevent automatic redispatch.
+                if parsed and parsed.get('verification_evidence'):
+                    rec['latest_attempt'] = parsed
+                attempt = dict(category=category, reason=reason, **kwargs)
+                if questions := sb.receipt_questions(parsed):
+                    attempt.update(category='human_decision_required', questions=questions)
+                d.store('impl-reconcile', {**rec, 'attempt_blocker': attempt})
+        sb.fail_stage(d, prefix=f'{label} blocked', stage=stage, module=scope, category=category,
+                      reason=reason, raw_receipt=parsed, process=process, base=base, **kwargs)
+
+    if parse_error is not None:
+        stop(f'{actor} returned no usable structured receipt: {parse_error}', stage=agent, raw_output=raw_text)
+    try:
+        blocker = sb.validate_blocker_payload(parsed.get('blocker'))
+    except ValueError as exc:
+        stop(f'invalid blocker payload in {label} receipt: {exc}', stage=agent)
+
+    handoff = None
+    status = parsed.get('status')
+    if gate != 'modules.verified':
+        try:
+            skills = sg.validate_receipt(d, parsed, simplify=simplify, blocker_fields=sb.BLOCKER_FIELDS)
+            if not simplify:
+                handoff = sg.handoff(d, parsed, scope, base, rev, inspect_files=False, resolve=False)
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+            stop(str(exc))
+        if handoff and status == 'complete':
+            questions = [f"{c['decision']}: {c['evidence']}" for c in handoff['settled_decision_conflicts']
+                         if c['routing'] == 'blocker']
+            if questions:
+                stop('blocking settled decision conflicts', 'human_decision_required', questions=questions)
+
+    text = parsed.get('summary' if simplify else 'verification')
+    text = text if isinstance(text, str) else ''
+    if status == 'complete' and blocker is not None:
+        stop(f'contradictory {label} receipt: status=complete with non-null blocker')
+    if status != 'complete':
+        if blocker is not None:
+            stop(stage=agent, **blocker)
+        reason = text.strip() or f'{actor} returned status={status!r} without details'
+        stop(reason, sb.classify_text_blocker(reason, default='unknown_state'), stage=agent)
+    if parsed.get('not_published') is not True:
+        stop(f'{actor} reported not_published=false (publication or push guard violated)', 'verification_failed')
+    if not text.strip():
+        stop(f'{actor} reported status=complete without verification evidence', 'missing_input')
+    if gate == 'modules.verified':
+        try:
+            skills = d.used(parsed)
+        except ValueError as exc:
+            stop(str(exc), 'missing_input')
+    return parsed, skills, handoff
+
+
+def _gate_context(d, resume):
+    d.require_branch()
+    ctx = d.load('scope')
+    sb.require_no_pending_waiver(d)
+    if not resume:
+        sb.check_blocking_before_stage(d, ctx)
+    _require(ctx['scope'] != 'final-plan', 'module verification requires an active module')
+    _require(not d.pending_review('code'), 'cannot verify during a pending code review')
+    return ctx, ctx['scope'], ctx['base'], d.head()
+
+
+def _bind_gate_input(d, key, data, receipt, head, *, resume, replay):
+    """Only explicit agent redispatch may replace an earlier attempt's saved input."""
+    prior = d.load(key) if d.file_for(key).exists() else {}
+    _require(isinstance(prior, dict), f'invalid {key} artifact')
+    # Redispatch clears old bindings in prepare_stage_resume. A resume marker is never overwrite authority.
+    pending = (not sb.PENDING_INPUT.isdisjoint(prior)
+               or (key == 'impl-handoff' and d.file_for(key).exists()))
+    if resume or replay or pending:
+        _require(prior.get('pending_head') == head and prior.get('pending_receipt') == receipt
+                 and all(k in prior and prior[k] == v for k, v in data.items()),
+                 f'{key} pending receipt does not match the active scope, base, impl_head and HEAD')
+    if not replay:
+        if key == 'impl-handoff':
+            # Bind decisions with the pending input before retiring the implementation checkpoint.
+            checkpoint = sb.scoped_instructions(d, sb.optional_artifact(d, 'stage-resume'), 'implement',
+                                                data['scope'], data['base'], head)
+            instructions = prior.get('instructions')
+            if checkpoint:
+                instructions = '\nImplementation decision: ' + checkpoint['note']
+                if checkpoint.get('supplemental_note'):
+                    instructions += '\n' + checkpoint['supplemental_note']
+            if instructions:
+                data = {**data, 'instructions': instructions}
+        d.store(key, {**data, 'pending_head': head, 'pending_receipt': receipt})
+        if key == 'impl-reconcile' and receipt.get('handoff'):
+            sg.inspect_proof_files(receipt['handoff']['proof_tests'])
+
+
+def _publish_gate(d, key, marker, stages):
+    d.file_for('stage-resume').unlink(missing_ok=True)
+    sb.clear_active_blocker(d, resolution=key, expected_stages=stages)
+    d.store(key, marker)
+
+
+def _merge_handoff_proofs(handoff, *extra_sources):
+    proof_tests, unrep = ve.merge_proof_records(
+        (handoff['proof_tests'], handoff.get('has_unrepresentable_proof_tests')),
+        *extra_sources,
+    )
+    if unrep:
+        # The prompt cannot represent every path; the verification gate still needs exact names.
+        exact = set(handoff.get('exact_proof_tests', handoff['proof_tests']))
+        for paths, _ in extra_sources:
+            exact.update(paths or ())
+        regular = ve.regular_tree_paths(handoff['impl_head'], exact)
+        return {**handoff, 'proof_tests': [], 'has_unrepresentable_proof_tests': True,
+                'exact_proof_tests': sorted(p for p in regular if ve.is_test_like_path(p))}
+    regular = ve.regular_tree_paths(handoff['impl_head'], proof_tests)
+    proof_tests = [p for p in proof_tests if p in regular and ve.is_test_like_path(p)]
+    validated = sg.validate_proof_paths(proof_tests)
+    if validated != handoff['proof_tests']:
+        return {**handoff, 'proof_tests': validated}
+    return handoff
+
+
+def _apply_evidence_proof_tests(handoff, ev):
+    return _merge_handoff_proofs(
+        handoff,
+        (ev.get('proof_tests'), ev.get('has_unrepresentable_proof_tests') or ev.get('incomplete_proof')),
+    )
+
+
+def _restore_merged_handoff(d, handoff, parsed, scope, base, rev):
+    prior_handoff = sb.optional_artifact(d, 'impl-handoff')
+    if (isinstance(prior_handoff, dict)
+            and prior_handoff.get('pending_head') == rev
+            and prior_handoff.get('pending_receipt') == parsed):
+        saved_v = sb.optional_artifact(d, 'verification')
+        saved_ev = saved_v.get('evidence') if d.pm.matches_verification(saved_v, scope, base, rev) else None
+        if not isinstance(saved_ev, dict) and any(prior_handoff.get(k) != handoff.get(k) for k in (
+                'proof_tests', 'has_unrepresentable_proof_tests', 'exact_proof_tests')):
+            saved_ev = _validate_module_evidence(d, d.load('scope'), parsed, base, rev)
+        if isinstance(saved_ev, dict):
+            candidate = _apply_evidence_proof_tests(handoff, saved_ev)
+            if (prior_handoff.get('proof_tests') == candidate['proof_tests']
+                    and bool(prior_handoff.get('has_unrepresentable_proof_tests'))
+                    == bool(candidate.get('has_unrepresentable_proof_tests'))):
+                return candidate
+    return handoff
+
+
+def _merge_conflicts(*groups):
+    return list({
+        (item['decision'], item['evidence'], item['routing']): item for group in groups for item in group
+    }.values())
+
+
+def _reconcile_handoff(handoff, prior_handoff, ev):
+    merged = dict(handoff)
+    prior_through = prior_handoff['simplified_through']
+    if merged['simplified_through'] is None and prior_through is not None:
+        prior = sg.resolve_coverage({**merged, 'simplified_through': prior_through})
+        if prior['fallback_note'] is None:
+            merged = prior
+    merged['settled_decision_conflicts'] = _merge_conflicts(
+        prior_handoff['settled_decision_conflicts'], merged['settled_decision_conflicts'])
+    prior_proof = prior_handoff.get('exact_proof_tests', prior_handoff['proof_tests'])
+    prior_proof = [p for p in prior_proof if ve.is_existing_regular_file(p)]
+    return _merge_handoff_proofs(
+        merged,
+        (prior_proof, prior_handoff.get('has_unrepresentable_proof_tests')),
+        (ev.get('proof_tests'), ev.get('has_unrepresentable_proof_tests') or ev.get('incomplete_proof')),
+    )
+
+
+def _inspection_blocked(d, ctx, gate, parsed, process, exc):
+    sb.fail_stage(d, prefix='evidence inspection blocked', stage=gate, module=ctx['scope'],
+                  category='environment_unavailable', reason=str(exc), raw_receipt=parsed,
+                  process=process, base=ctx['base'], resume_from=gate)
+
+
+def _validate_module_evidence(d, ctx, parsed, base, rev, recovered=(), deleted=(), prior_proof=()):
+    try:
+        paths = d.cumulative()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ve.EvidenceInspectionError(f'cannot enumerate committed paths: {exc}') from exc
+    return ve.validate_complete(
+        parsed,
+        paths,
+        base=base,
+        head=rev,
+        recovery_paths=recovered, recovery_deletions=deleted, prior_proof=prior_proof,
+        refs=ctx.get('refs'),
+        excluded_refs=[ref for group in ctx.get('other_modules', []) for ref in group['refs']],
+        require_unit_coverage=True,
+        protected_fn=d.protected,
+    )
+
+
+def _publish_impl_verification(d, *, scope, base, rev, ran, parsed, ev, final_handoff,
+                               skills, stages):
+    _write_verification(d, scope, base, rev, ran, parsed['verification'], evidence=ev)
+    d.store('impl-handoff', {**final_handoff, 'pending_head': rev, 'pending_receipt': parsed})
+    d.store('implemented', [scope, skills])
+    _publish_gate(d, 'impl-verified', [scope, base, rev], stages)
+
+
+def run_impl_verified(d, receipt, *, process=None, resume=False):
+    """Validate a strict implementation receipt and publish the checkpoint (or route to 1-shot reconciliation)."""
+    ctx, scope, base, rev = _gate_context(d, resume)
+    gate = 'modules.impl_verified'
+    parsed, skills, handoff = _work_receipt(d, receipt, scope, base, rev, gate, process, reconcile=False)
+    replay = d.file_for('impl-verified').exists()
+
+    # Idempotent replay when already routed to impl-reconcile (finish any interrupted cleanup).
+    if not replay and d.file_for('impl-reconcile').exists() and not d.file_for('stage-resume').exists():
+        rec = d.load('impl-reconcile')
+        if (isinstance(rec, dict) and rec.get('scope') == scope and rec.get('base') == base
+                and rec.get('prior_head') == rev and rec.get('prior_receipt') == parsed
+                and sb.PENDING_INPUT.isdisjoint(rec)):
+            _check_module_commit(d, scope, base, rev, stage=gate, raw_receipt=parsed,
+                                 process=process, run_checks=False)
+            d.file_for('impl-handoff').unlink(missing_ok=True)
+            sb.clear_active_blocker(d, resolution='impl_reconcile', expected_stages=('modules.implement', gate))
+            return 'reconcile'
+
+    try:
+        if replay:
+            _require(d.require_impl_checkpoint()['impl_head'] == rev, 'cannot replace a verified implementation')
+        else:
+            _require(not d.file_for('verified').exists(), 'cannot restart implementation after verification')
+            _require(
+                not d.file_for('impl-reconcile').exists(),
+                'active impl-reconcile state; run impl-verified --reconcile or resume-stage --from implement',
+            )
+        handoff = _restore_merged_handoff(d, handoff, parsed, scope, base, rev)
+        _bind_gate_input(d, 'impl-handoff', handoff, parsed, rev, resume=resume, replay=replay)
+        handoff = sg.resolve_coverage(handoff)
+        if replay:
+            saved = d.load('impl-handoff')
+            _require(all(saved.get(k) == handoff[k] for k in ('effective_base', 'fallback_note')),
+                     'verified handoff coverage changed')
+    except ve.EvidenceInspectionError as exc:
+        _inspection_blocked(d, ctx, gate, parsed, process, exc)
+    except (ValueError, OSError, KeyError) as exc:
+        sb.fail_stage(d, prefix='implementation blocked', stage=gate, module=scope, category='unknown_state',
+                      reason=str(exc), raw_receipt=parsed, process=process, base=base)
+
+    ran = _check_module_commit(d, scope, base, rev, stage=gate, raw_receipt=parsed,
+                               process=process, run_checks=not replay)
+    if replay:
+        return 'impl-verified'
+
+    try:
+        ev = _validate_module_evidence(d, ctx, parsed, base, rev)
+    except ve.EvidenceInspectionError as exc:
+        _inspection_blocked(d, ctx, gate, parsed, process, exc)
+    except ve.EvidenceValidationError as exc:
+        sb.clear_active_blocker(d, resolution='impl_reconcile', expected_stages=('modules.implement', gate))
+        instructions = d.load('impl-handoff').get('instructions', '')
+        d.file_for('stage-resume').unlink(missing_ok=True)
+        d.store('impl-reconcile', {
+            'scope': scope,
+            'base': base,
+            'prior_head': rev,
+            'ran': ran,
+            'issues': exc.issues,
+            'prior_receipt': parsed,
+            'prior_handoff': handoff,
+            'prior_skills': skills,
+            'instructions': instructions,
+        })
+        d.file_for('impl-handoff').unlink(missing_ok=True)
+        return 'reconcile'
+
+    try:
+        final_handoff = _apply_evidence_proof_tests(handoff, ev)
+    except ve.EvidenceInspectionError as exc:
+        _inspection_blocked(d, ctx, gate, parsed, process, exc)
+    _publish_impl_verification(
+        d, scope=scope, base=base, rev=rev, ran=ran, parsed=parsed, ev=ev,
+        final_handoff=final_handoff,
+        skills=skills, stages=('modules.implement', gate),
+    )
+    return 'impl-verified'
+
+
+def run_impl_reconcile_verified(d, receipt, *, process=None, resume=False):
+    """Validate a 1-shot evidence reconciliation receipt, preserve prior_head ancestry, and publish the checkpoint."""
+    ctx, scope, base, rev = _gate_context(d, resume)
+    gate = 'modules.impl_reconcile_verified'
+    prefix = 'implementation reconciliation blocked'
+    active = sb.optional_artifact(d, 'impl-reconcile')
+    _require(not isinstance(active, dict) or not active.get('attempt_blocker'),
+             'reconciliation blocked; run resume-stage --from impl_reconcile')
+    parsed, skills, handoff = _work_receipt(d, receipt, scope, base, rev, gate, process, reconcile=True)
+    replay = d.file_for('impl-verified').exists()
+
+    if replay:
+        try:
+            _require(d.require_impl_checkpoint()['impl_head'] == rev, 'cannot replace a verified implementation')
+            prior_handoff = sb.optional_artifact(d, 'impl-handoff')
+            _require(
+                isinstance(prior_handoff, dict)
+                and prior_handoff.get('scope') == scope
+                and prior_handoff.get('base') == base
+                and prior_handoff.get('impl_head') == rev
+                and prior_handoff.get('pending_head') == rev
+                and prior_handoff.get('pending_receipt') == parsed,
+                'impl-handoff pending receipt does not match the active scope, base, impl_head and HEAD',
+            )
+        except (ValueError, OSError, KeyError) as exc:
+            sb.fail_stage(d, prefix=prefix, stage=gate, module=scope, category='unknown_state',
+                          reason=str(exc), raw_receipt=parsed, process=process, base=base)
+        _check_module_commit(d, scope, base, rev, stage=gate, raw_receipt=parsed,
+                             process=process, run_checks=False)
+        d.file_for('impl-reconcile').unlink(missing_ok=True)
+        return 'impl-verified'
+
+    try:
+        _require(not d.file_for('verified').exists(), 'cannot restart implementation after verification')
+        _require(d.file_for('impl-reconcile').exists(), 'missing impl-reconcile state for reconciliation gate')
+        rec = sb.validate_reconcile_identity(
+            d, d.load('impl-reconcile'), scope=scope, base=base, rev_re=d._REV_RE,
+        )
+        rec_base = {k: v for k, v in rec.items() if k not in sb.PENDING_INPUT}
+        # Bind validated flags with the attempt, even when evidence is empty or driver checks fail.
+        conflicts = _merge_conflicts(rec.get('attempt_conflicts', []), handoff['settled_decision_conflicts'])
+        if sb.PENDING_INPUT.isdisjoint(rec):
+            if conflicts:
+                rec_base['attempt_conflicts'] = conflicts
+            rec_base['attempt_skills'] = list(dict.fromkeys(rec.get('attempt_skills', []) + skills))
+        _bind_gate_input(d, 'impl-reconcile', rec_base, parsed, rev, resume=resume, replay=False)
+        sb.require_reconcile_ancestry(base, rec['prior_head'], rev)
+        sb.require_prior_coverage(rec)
+        handoff = sg.resolve_coverage(handoff)
+    except ve.EvidenceInspectionError as exc:
+        _inspection_blocked(d, ctx, gate, parsed, process, exc)
+    except (ValueError, OSError, KeyError) as exc:
+        sb.fail_stage(d, prefix=prefix, stage=gate, module=scope, category='unknown_state',
+                      reason=str(exc), raw_receipt=parsed, process=process, base=base)
+
+    head_changed = rev != rec['prior_head']
+    recovered = surviving = deleted = ()
+    if head_changed:
+        try:
+            non_test = sb.disallowed_reconcile_paths(d, rec, rev)
+            recovered, surviving, deleted = ve.recovery_changes(rec['prior_head'], rev)
+        except (ve.EvidenceInspectionError, OSError, subprocess.CalledProcessError) as exc:
+            _inspection_blocked(d, ctx, gate, parsed, process, exc)
+        if non_test:
+            d.store('impl-reconcile', rec_base)
+            sb.fail_stage(
+                d,
+                prefix=prefix,
+                stage=gate,
+                module=scope,
+                category='verification_failed',
+                reason=ve.rejection_reason(non_test),
+                unblock_condition=(
+                    'Inspect prior_head..HEAD; evidence reconciliation may only append minimal missing tests. '
+                    'If production code must change, run resume-stage --from implement to rework and re-verify the module.'
+                ),
+                raw_receipt=parsed,
+                process=process,
+                base=base,
+            )
+    ran = _check_module_commit(d, scope, base, rev, stage=gate, raw_receipt=parsed, process=process,
+                               recovery_paths=recovered, saved_checks=None if head_changed else rec.get('ran'))
+
+    try:
+        prior = rec['prior_handoff']
+        ev = _validate_module_evidence(d, ctx, parsed, base, rev, surviving, deleted,
+                                       prior.get('exact_proof_tests', prior['proof_tests']))
+    except ve.EvidenceInspectionError as exc:
+        _inspection_blocked(d, ctx, gate, parsed, process, exc)
+    except ve.EvidenceValidationError as exc:
+        # Keep the bound input until the blocker itself prevents automatic redispatch.
+        blocker = sb.record_stage_blocker(
+            d,
+            stage='modules.impl_reconcile',
+            module=scope,
+            category='missing_input',
+            reason=f'verification_evidence still incomplete after reconciliation: {exc}',
+            unblock_condition=(
+                'Inspect base..HEAD and the missing verification_evidence details, run relevant checks '
+                '(adding minimal missing tests as an appended commit only if a test gap exists), '
+                'then run resume-stage --from impl_reconcile and resume.'
+            ),
+            raw_receipt=parsed,
+            process=process,
+            base=base,
+            evidence_only_recovery=True,
+        )
+        if parsed.get('verification_evidence'):
+            rec_base['latest_attempt'] = parsed
+        d.store('impl-reconcile', {**rec_base, 'issues': exc.issues})
+        raise ValueError(sb.format_blocker_error(
+            blocker, d.file_for('stage-blocker'), prefix='implementation evidence reconciliation blocked',
+        )) from exc
+
+    try:
+        handoff['settled_decision_conflicts'] = conflicts
+        final_handoff = _reconcile_handoff(handoff, rec['prior_handoff'], ev)
+    except ve.EvidenceInspectionError as exc:
+        _inspection_blocked(d, ctx, gate, parsed, process, exc)
+    except ValueError as exc:
+        sb.fail_stage(d, prefix=prefix, stage=gate, module=scope, category='unknown_state',
+                      reason=str(exc), raw_receipt=parsed, process=process, base=base)
+
+    history = [rec[key]['verification_evidence'] for key in ('prior_receipt', 'latest_attempt')
+               if rec.get(key, {}).get('verification_evidence')]
+    if history:
+        ev['observation_history'] = history
+    final_skills = list(dict.fromkeys(rec['prior_skills'] + rec_base.get('attempt_skills', skills)))
+    _publish_impl_verification(
+        d, scope=scope, base=base, rev=rev, ran=ran, parsed=parsed, ev=ev,
+        final_handoff=final_handoff, skills=final_skills,
+        stages=('modules.implement', 'modules.impl_verified', 'modules.impl_reconcile', gate),
+    )
+    d.file_for('impl-reconcile').unlink(missing_ok=True)
+    return 'impl-verified'
+
+
+def run_simplify_verified(d, receipt, *, process=None, resume=False):
+    """Promote a matching no-op or a reverified descendant, never just a commit."""
+    _, scope, base, rev = _gate_context(d, resume)
+    gate = 'modules.simplify_verified'
+    parsed, skills, _ = _work_receipt(d, receipt, scope, base, rev, gate, process)
+    replay = d.file_for('verified').exists()
+    try:
+        implementation = d.require_impl_checkpoint()
+        impl_head = implementation['impl_head']
+        binding = dict(scope=scope, base=base, impl_head=impl_head)
+        screen = d.load('simplify-screen')
+        _require(isinstance(screen, dict) and screen.get('action') == 'run'
+                 and all(screen.get(k) == v for k, v in binding.items()),
+                 'missing or stale simplify-screen run decision')
+        changed = rev != impl_head
+        _require(parsed['changed'] == changed, 'simplify changed must agree with HEAD != impl_head')
+        outcome = dict(**binding, head=rev, status='applied' if changed else 'no_op',
+                       reason=parsed['summary'], mode_used=parsed['mode_used'])
+        if replay:
+            _require(d.load('verified') == [scope, base, rev] and d.load('simplify') == outcome,
+                     'cannot replace an existing verification or simplify outcome')
+        if replay or not changed:
+            _require(d.pm.saved_verification(d.load('verification'), scope, base, rev),
+                     'missing matching verification evidence')
+        _bind_gate_input(d, 'simplify-screen', screen, parsed, rev, resume=resume, replay=replay)
+    except (ValueError, OSError, KeyError) as exc:
+        sb.fail_stage(d, prefix='simplify blocked', stage=gate, module=scope, category='unknown_state',
+                      reason=str(exc), raw_receipt=parsed, process=process, base=base)
+    ran = _check_module_commit(d, scope, base, rev, stage=gate, raw_receipt=parsed,
+                               process=process, run_checks=changed and not replay)
+    if not replay:
+        if changed:
+            prior_ev = (sb.optional_artifact(d, 'verification') or {}).get('evidence')
+            proof = set(implementation.get('exact_proof_tests', implementation.get('proof_tests', [])))
+            for entry in (prior_ev or {}).get('entries', []):
+                proof.update(entry['tests_added_or_changed'])
+                proof.update(entry['tests_reused_unchanged'])
+            try:
+                surviving = ve.regular_tree_paths(impl_head, proof)
+                lost = surviving and surviving.intersection(d.git_paths(
+                    'diff', '--no-renames', '--name-only', '-z', impl_head, rev))
+            except (ve.EvidenceInspectionError, OSError, subprocess.CalledProcessError) as exc:
+                _inspection_blocked(d, d.load('scope'), gate, parsed, process, exc)
+            if lost:
+                sb.fail_stage(d, prefix='simplify blocked', stage=gate, module=scope, category='verification_failed',
+                              reason='restore changed proof tests: ' + ', '.join(sorted(lost)),
+                              raw_receipt=parsed, process=process, base=base)
+            _write_verification(d, scope, base, rev, ran, parsed['summary'], evidence=prior_ev)
+        merged = list(dict.fromkeys(d.load('implemented')[1] + skills))
+        d.store('implemented', [scope, merged])
+        d.store('simplify', outcome)
+        _publish_gate(d, 'verified', [scope, base, rev], ('modules.simplify', gate))
+    return 'verified'
+
+
+def _fix_snapshot(d, original):
+    """Freeze every original edit. Only additional regular test paths may vary on retry."""
+    files = {}
+    for path in sorted(d.dirty()):
+        if (original is not None and path not in original['files']
+                and ve.is_reconciliation_test(path) and ve.is_existing_regular_file(path)
+                and ve.regular_in_tree('HEAD', path, allow_absent=True)):
+            continue
+        files[path] = hash_path_entry(Path(path))
+    # A staged change can differ from both HEAD and the file on disk.
+    return {'files': files, 'index': index_entries_digest()}
+
+
+def fix_recovery_paths(saved, changes):
+    snapshot = saved.get('non_test_snapshot')
+    return changes - snapshot['files'].keys() if snapshot else ()
+
+
+def check_fix_snapshot(d, *, capture=None, verified_index=None, resume=False):
+    """Keep the original scene on the findings receipt, independent of transient resume state."""
+    saved = sb.optional_artifact(d, 'fix-receipt')
+    if saved and 'capture_digest' in saved:
+        _require(resume and saved['capture_digest'] == sb.worktree_digest(d),
+                 'restore the unchanged original fix and run resume-stage --from fix to retry snapshot capture')
+        saved.pop('capture_digest')
+        capture = (sb.optional_artifact(d, 'stage-blocker') or {}).get('raw_receipt') or {}
+    elif not saved or 'non_test_snapshot' not in saved:
+        _require(not sb.fix_lock_required(d), 'missing fix-receipt snapshot; restore the original checkpoint before resuming')
+        if not saved or capture is None:
+            return False
+    ctx = d.load('scope')
+    _require((saved['scope'], saved['base'], saved['sha']) == (ctx['scope'], ctx['base'], d.head()),
+             'stale fix receipt for evidence-only recovery')
+    original = saved.get('non_test_snapshot')
+    if original is None:
+        check_split_index(d)
+    current = _fix_snapshot(d, original)
+    if 'non_test_snapshot' in saved:
+        before, after = original['files'], current['files']
+        changed = [p for p in before if before[p] != after.get(p)]
+        _require(not changed, 'evidence-only recovery changed non-test files or original test edits; '
+                 'restore frozen paths: ' + ', '.join(changed))
+        extra = {p: ve.recovery_path_issue(p) or 'not a regular test file on both sides'
+                 for p in after.keys() - before.keys()}
+        _require(not extra, 'evidence-only recovery changed non-test files: ' + ve.rejection_reason(extra))
+        _require(current['index'] == original['index'] or current['index'] in saved.get('verified_index', []),
+                 'evidence-only recovery changed the index; restore the exact original or verified staging '
+                 'for all fix paths; stage or unstage as needed without discarding working-tree edits')
+    if capture is not None:
+        saved.setdefault('non_test_snapshot', current)
+        sb.save_fix_observations(d, saved, capture.get('verification_evidence'))
+    if verified_index is not None:
+        # Write ahead of live git add. Only the exact verified index can replace the original.
+        d.store('fix-receipt', {**saved, 'verified_index': [current['index'], verified_index]})
+    return True
+
+
+def _capture_completed_fix(d, receipt, stage, scope, base):
+    try:
+        check_fix_snapshot(d, capture=receipt)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        saved = d.load('fix-receipt')
+        guidance = 'Preserve this checkout and restore the original checkpoint from backup before resuming.'
+        if not sb.fix_lock_state(d, saved)['locked']:
+            try:
+                # A whole-scene binding permits recapture, never edits before the original is frozen.
+                saved['capture_digest'] = sb.worktree_digest(d)
+                d.store('fix-receipt', saved)
+                guidance = 'Keep the original fix and index unchanged; restore Git access and run resume-stage --from fix.'
+            except (OSError, subprocess.CalledProcessError):
+                pass
+        sb.fail_stage(d, prefix='fix blocked', stage=stage, module=scope, base=base, raw_receipt=receipt,
+                      evidence_only_recovery=True, category='environment_unavailable', unblock_condition=guidance,
+                      reason=f'cannot capture original fix snapshot: {exc}')
+
+
+def fix_candidate(changes):
+    """Build a candidate tree and index digest in a temporary index without mutating live .git/index."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, 'GIT_INDEX_FILE': str(Path(tmp) / 'index')}
+        subprocess.run(['git', 'read-tree', 'HEAD'], env=env, check=True)
+        subprocess.run(['git', '--literal-pathspecs', 'add', '-A', '--', *sorted(changes)], env=env, check=True)
+        candidate = subprocess.check_output(['git', 'write-tree'], env=env, text=True).strip()
+        return candidate, index_entries_digest(env)
+
+
+def verify_candidate(d, changes, candidate, verify_stage, scope, base, before_digest):
+    try:
+        paths = d.cumulative() | changes
+    except (OSError, subprocess.CalledProcessError) as exc:
+        sb.record_stage_blocker(d, stage=verify_stage, module=scope, base=base,
+                                category='environment_unavailable', candidate_digest=before_digest,
+                                reason=f'cannot collect Git verification paths: {exc}')
+        raise
+    try:
+        return d.verify(paths, candidate)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        record_verify_exception(d, exc, stage=verify_stage, fix_digest=before_digest, module=scope, base=base)
+        raise
+
+
+def validate_fix_for_commit(d, scope, base, reviewed, changes, candidate, before_digest, saved_fix, evidence):
+    saved_fe = d.load('fix-evidence')
+    _require(isinstance(saved_fe, dict) and (saved_fe.get('scope'), saved_fe.get('base'), saved_fe.get('sha'))
+             == (scope, base, reviewed) and isinstance(saved_fe.get('evidence'), dict),
+             'stale or mismatched fix-evidence artifact; re-run fix verification before committing')
+    _require(saved_fe.get('worktree_digest') == before_digest,
+             'working tree changed since check-fix; re-run fix verification before committing')
+    fix_ev = saved_fe['evidence']
+    _require(fix_ev == ve.validate_complete(
+        dict(behavior_change=fix_ev.get('behavior_change'), verification_evidence=fix_ev.get('entries')),
+        changes, head=candidate, protected_fn=d.protected,
+        recovery_paths=fix_recovery_paths(saved_fix, changes)), 'invalid fix-evidence; re-run check-fix')
+    _require(saved_fix.get('accepted_fix') == fix_digest(saved_fe, evidence),
+             'invalid fix-evidence; re-run check-fix before committing')
+    return saved_fe, fix_ev
+
+
+def finalize_fix_verification(d, reviewed, changes, saved_fe, fix_ev, saved_fix, before_digest, verified_index, ran, evidence, prior_ev):
+    _require(d.head() == reviewed and sb.worktree_digest(d) == before_digest,
+             'verification changed the candidate; inspect the checkout before committing')
+    _require(d.load('fix-evidence') == saved_fe and d.load('fix-receipt') == saved_fix,
+             'fix-evidence or receipt changed during verification; re-run check-fix')
+    check_fix_snapshot(d, verified_index=verified_index)
+    if saved_fe.get('observation_history'):
+        fix_ev['observation_history'] = saved_fe['observation_history']
+    cumulative_ev = ve.merge_evidence(ve.retire_proof(prior_ev, changes, reviewed), fix_ev)
+    return d.pm.verification_record(ran, evidence, evidence=cumulative_ev)
+
+
+def prepare_fix_candidate(d, changes, scope, base, *, capture=None):
+    stage = 'final_review.fix_code' if scope == 'final-plan' else 'modules.fix_code'
+    try:
+        if d.working_changes() != changes:
+            sb.fail_stage(d, prefix='fix blocked', stage=stage, module=scope, base=base, raw_receipt=capture,
+                          category='unknown_state', reason='working-tree changes disagree with staged paths; '
+                          'inspect the index before resuming')
+        try:
+            check_split_index(d)
+        except ValueError as exc:
+            sb.fail_stage(d, prefix='fix blocked', stage=stage, module=scope, base=base, raw_receipt=capture,
+                          category='unknown_state', reason=str(exc))
+        candidate, index = fix_candidate(changes)
+        actual = d.git_paths('diff', '--no-renames', '--name-only', '-z', 'HEAD', candidate)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        if capture is not None:
+            _capture_completed_fix(d, capture, stage, scope, base)
+        sb.fail_stage(d, prefix='fix blocked', stage=stage, module=scope, base=base, raw_receipt=capture,
+                      category='environment_unavailable', reason=f'cannot prepare verification index: {exc}')
+    if changes != actual:
+        sb.fail_stage(d, prefix='fix blocked', stage=stage, module=scope, base=base, category='unknown_state',
+                      reason='working paths disagree with candidate diff; reconcile staged and unstaged changes: '
+                             + ', '.join(sorted(changes ^ actual)))
+    return candidate, index
+
+
+def fix_digest(result, reported):
+    # Workflow stdout transport may strip surrounding whitespace from the reported summary.
+    summary = reported.strip() if isinstance(reported, str) else reported
+    return hashlib.sha256(json.dumps([result, summary], sort_keys=True).encode()).hexdigest()
+
+
+def run_check_fix(d, reviewed, raw_fix, *, process=None):
+    """Validate fix_code output, recording rich blocker diagnostics on failure or unstructured output."""
+    d.require_branch()
+    scope_ctx = d.load('scope')
+    scope, base = scope_ctx['scope'], scope_ctx['base']
+    stage_name = 'final_review.fix_code' if scope == 'final-plan' else 'modules.fix_code'
+    if d.head() != reviewed:
+        sb.fail_stage(
+            d,
+            prefix='stale fix receipt; HEAD changed during fix',
+            stage=stage_name,
+            module=scope,
+            category='unknown_state',
+            reason=f'stale fix receipt: expected HEAD {reviewed}, observed {d.head()}',
+            process=process,
+            base=base,
+        )
+
+    saved = None
+    prior_fe = None
+    if d.file_for('fix-evidence').exists():
+        prior_fe = d.load('fix-evidence')
+        saved = d._matching_fix_receipt(inspect_snapshot=False)
+        _require(not prior_fe.get('evidence_only_recovery') or 'non_test_snapshot' in saved,
+                 'missing fix-receipt snapshot; restore the original checkpoint')
+
+    # Restoration is mandatory before resume. Never freeze edits the operator must undo.
+    parsed, raw_text, parse_error = sb.parse_raw_receipt(raw_fix)
+
+    def fail_fix(reason, category, **kwargs):
+        # Record blocker before clearing stale fix-evidence so scoped instructions survive failure.
+        rec = sb.record_stage_blocker(d, stage=stage_name, module=scope, category=category,
+                                      reason=reason, raw_receipt=parsed, process=process, base=base, **kwargs)
+        d.file_for('fix-evidence').unlink(missing_ok=True)
+        raise ValueError(sb.format_blocker_error(rec, d.file_for('stage-blocker'), prefix='fix blocked'))
+
+    for attempt in range(2):
+        try:
+            changes = d.dirty()
+            break
+        except (OSError, subprocess.CalledProcessError) as exc:
+            if attempt:
+                fail_fix(f'cannot inspect fix paths: {exc}', 'environment_unavailable',
+                         evidence_only_recovery=bool(parsed and parsed.get('complete') is True))
+    if sb.protected_paths_for(d, changes):
+        fail_fix('restore protected paths before resuming the fix', 'verification_failed')
+
+    if parse_error is not None:
+        fail_fix(f'fixer returned no usable structured receipt: {parse_error}', 'unknown_state',
+                 raw_output=raw_text)
+
+    try:
+        locked = check_fix_snapshot(d)
+    except (ve.EvidenceInspectionError, OSError, subprocess.CalledProcessError) as exc:
+        fail_fix(str(exc), 'environment_unavailable')
+    except ValueError as exc:
+        fail_fix(str(exc), 'unknown_state',
+                 unblock_condition=f'{exc}; run resume-stage --from fix after correction')
+    completed = parsed.get('complete') is True
+    if completed and changes:
+        if saved is None:
+            saved = d._matching_fix_receipt(inspect_snapshot=False)
+        # Reject no-op paths before freezing a snapshot the operator could not repair.
+        try:
+            prepare_fix_candidate(d, changes, scope, base, capture=parsed)
+        except BaseException:
+            if prior_fe is not None:
+                d.file_for('fix-evidence').unlink(missing_ok=True)
+            raise
+
+    def stop(reason, category='unknown_state', **kwargs):
+        # All rejected completed candidates share one lock boundary regardless of which field was invalid.
+        if completed and changes:
+            _capture_completed_fix(d, parsed, stage_name, scope, base)
+        fail_fix(reason, category, **kwargs)
+
+    try:
+        blocker_info = sb.validate_blocker_payload(parsed.get('blocker'))
+    except ValueError as exc:
+        stop(f'invalid blocker payload in fix receipt: {exc}')
+    if completed and blocker_info is not None:
+        stop('contradictory fix receipt: complete=true with non-null blocker')
+    if completed and not changes:
+        stop('fixer reported complete without edits; resume-stage --from fix to apply findings', 'missing_input')
+
+    fix_fields = {'complete', 'behavior_change', 'evidence', 'verification_evidence', 'blocker'}
+    if (set(parsed) != fix_fields or type(parsed.get('complete')) is not bool
+            or type(parsed.get('behavior_change')) is not bool
+            or not isinstance(parsed.get('verification_evidence'), list)):
+        stop(f'fix receipt requires exactly {", ".join(sorted(fix_fields))} with boolean complete/behavior_change and list verification_evidence')
+
+    evidence = parsed.get('evidence') if isinstance(parsed.get('evidence'), str) else ''
+    if completed and evidence.strip():
+        if sb.needs_decision(sb.optional_artifact(d, 'stage-blocker')):
+            if prior_fe is not None:
+                d.file_for('fix-evidence').unlink(missing_ok=True)
+            _require(False, 'pending human decision; run resume-stage --from fix --note before continuing')
+        recovered = fix_recovery_paths(saved, changes)
+        try:
+            structured = ve.validate_complete(parsed, changes, protected_fn=d.protected, recovery_paths=recovered)
+        except ValueError as exc:
+            category, reason = 'unknown_state', f'invalid verification_evidence in fix receipt: {exc}'
+            guidance = None
+            if isinstance(exc, ve.EvidenceInspectionError):
+                category, reason = 'environment_unavailable', str(exc)
+            elif isinstance(exc, ve.EvidenceValidationError):
+                category, reason = 'missing_input', f'fix verification_evidence incomplete: {exc}'
+                guidance = ('Preserve the uncommitted fix edits without rewriting them; inspect the diff, run relevant checks '
+                            '(adding minimal regression tests only if a test gap exists), then run resume-stage --from fix '
+                            'and supply complete behavior_change and verification_evidence.')
+            stop(reason, category, unblock_condition=guidance)
+        digest = sb.worktree_digest(d)
+        checkpoint = (sb.scoped_instructions(d, sb.optional_artifact(d, 'stage-resume'), 'fix_code', scope, base, reviewed)
+                      or sb.fix_instructions(d, scope, base, {'head': reviewed}, digest))
+        instructions = {k: checkpoint[k] for k in ('note', 'supplemental_note') if k in checkpoint}
+        if (isinstance(prior_fe, dict)
+                and (prior_fe.get('scope'), prior_fe.get('base'), prior_fe.get('sha'),
+                     prior_fe.get('worktree_digest'), prior_fe.get('evidence_only_recovery'))
+                == (scope, base, reviewed, digest, locked)
+                and prior_fe.get('evidence') == structured
+                and saved.get('accepted_fix') == fix_digest(prior_fe, evidence)):
+            if prior_fe.get('instructions', {}) != instructions:
+                updated = {**prior_fe, 'instructions': instructions}
+                d.store('fix-evidence', updated)
+                d.store('fix-receipt', {**saved, 'accepted_fix': fix_digest(updated, evidence)})
+            d.file_for('stage-resume').unlink(missing_ok=True)
+            sb.clear_active_blocker(d, resolution='fix_verified')
+            return evidence
+        history = [saved[key] for key in ('prior_verification_evidence', 'latest_verification_evidence')
+                   if saved.get(key)]
+        if locked:
+            sb.save_fix_observations(d, saved, structured['entries'])
+        history.extend(saved.get('rework_history', []))
+        result = {
+            'instructions': instructions,
+            'observation_history': history,
+            'scope': scope,
+            'base': base,
+            'sha': reviewed,
+            'worktree_digest': digest,
+            'evidence_only_recovery': locked,
+            'evidence': structured,
+        }
+        d.store('fix-evidence', result)
+        d.store('fix-receipt', {**saved, 'accepted_fix': fix_digest(result, evidence)})
+        d.file_for('stage-resume').unlink(missing_ok=True)
+        sb.clear_active_blocker(d, resolution='fix_verified')
+        return evidence
+
+    if completed:
+        stop('fixer reported complete=true without fix/verification evidence', 'missing_input')
+    if blocker_info is not None:
+        if locked and blocker_info['category'] == 'verification_failed':
+            # Only a failure of configured driver checks can support rework. No commit-ready evidence here.
+            _require(changes, 'inconsistent locked candidate')
+            if parsed['verification_evidence']:
+                sb.save_fix_observations(d, d._matching_fix_receipt(), parsed['verification_evidence'])
+            digest = sb.worktree_digest(d)
+            prior_notes = sb.fix_instructions(d, scope, base, {'head': reviewed}, digest)
+            candidate, _ = prepare_fix_candidate(d, changes, scope, base)
+            d.store('fix-evidence', dict(
+                instructions={k: prior_notes[k] for k in ('note', 'supplemental_note') if k in prior_notes},
+                scope=scope, base=base, sha=reviewed, worktree_digest=digest, evidence_only_recovery=True,
+            ))
+            try:
+                verify_candidate(d, changes, candidate, stage_name, scope, base, digest)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                record = d.load('stage-blocker')
+                raise ValueError(sb.format_blocker_error(record, d.file_for('stage-blocker'), prefix='fix blocked')) from exc
+            d.file_for('fix-evidence').unlink()
+        stop(**blocker_info)
+    reason = evidence.strip() or 'fixer returned complete=False without details'
+    category = sb.classify_text_blocker(reason, default='unknown_state')
+    stop(reason, category, questions=[reason] if category == 'human_decision_required' else [])

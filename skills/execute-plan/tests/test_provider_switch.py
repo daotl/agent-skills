@@ -9,6 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from fixture_env import finish_code
 from provider_switch_fixture import (
     JUMP_RUN,
     ROOT_RUN,
@@ -181,7 +182,7 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
             fix_prompt = d.workflow_stage('fix')
             self.assertIn('agy/gemini-4-neon-high', fix_prompt)
             Path('u5.txt').write_text('u5 v16 fixed by gemini high\n', encoding='utf-8')
-            self.assertEqual(d.finish('code', c_sha, r16_rep, 'fixed round 16 on Gemini High'), 'again')
+            self.assertEqual(finish_code(d, c_sha, r16_rep, 'fixed round 16 on Gemini High'), 'again')
 
             # Round 17 clean closes U5 — stale partial-review reuse instructions must NOT persist!
             r17_sha = d.begin('code')
@@ -730,7 +731,7 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
             self.assertEqual(Path('u1.txt').read_text(encoding='utf-8'), 'v0 partially fixed\n')
             # Complete the fix and run normal commit gate
             Path('u1.txt').write_text('v1 fully fixed\n', encoding='utf-8')
-            self.assertEqual(d.finish('code', c_sha, d.fix_receipt(), 'verified fix'), 'again')
+            self.assertEqual(finish_code(d, c_sha, d.fix_receipt(), 'verified fix'), 'again')
             # Next iteration reviews the new fix commit (not stuck in fix)
             self.assertEqual(d.code_route(), 'review')
 

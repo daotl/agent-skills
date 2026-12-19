@@ -16,7 +16,7 @@ sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(TESTS))
 import execute_plan as d  # noqa: E402
 import provider_switch as ps  # noqa: E402
-from fixture_env import isolate_fixture_env  # noqa: E402
+from fixture_env import finish_code, isolate_fixture_env  # noqa: E402
 
 
 def git(*args, cwd=None):
@@ -184,7 +184,7 @@ class ReviewPatchContextTest(unittest.TestCase):
         self.assertTrue(d.file_for('review-patch').exists())
 
         Path('u1.txt').write_text('u1 fixed\n', encoding='utf-8')
-        self.assertEqual(d.finish('code', reviewed, rep, 'fixed'), 'again')
+        self.assertEqual(finish_code(d, reviewed, rep, 'fixed'), 'again')
         self.assertFalse(d.file_for('review-patch').exists())
         self.assertNotIn('Authoritative code-review patch', d.workflow_stage('code_review'))
         r2 = d.begin('code')
@@ -225,7 +225,7 @@ class ReviewPatchContextTest(unittest.TestCase):
         self.assertEqual(d.review_receipt('code', reviewed, supplied)['_recovery_token'], token)
         self.assertEqual(d.review_action(reviewed, rec_rep), 'fix')
         Path('u1.txt').write_text('u1 fixed after recovery\n', encoding='utf-8')
-        self.assertEqual(d.finish('code', reviewed, rec_rep, 'fixed'), 'again')
+        self.assertEqual(finish_code(d, reviewed, rec_rep, 'fixed'), 'again')
         self.assertFalse(d.file_for('review-patch').exists())
 
     def test_tampering_symlinks_receipt_recovery_and_repair_patch_fail_closed(self):

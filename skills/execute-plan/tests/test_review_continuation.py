@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fixture_env import isolate_fixture_env
+from fixture_env import finish_code, isolate_fixture_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d
@@ -152,7 +152,7 @@ class ReviewContinuationTest(unittest.TestCase):
                 rep = d.review_receipt('code', c_sha, self._report(findings=[f'issue {i}']))
                 self.assertEqual(d.review_action(c_sha, rep), 'fix')
                 Path('u1.txt').write_text(f'v{i}\n')
-                self.assertEqual(d.finish('code', c_sha, rep, f'fixed {i}'), 'again')
+                self.assertEqual(finish_code(d, c_sha, rep, f'fixed {i}'), 'again')
         return d.head()
 
     def _setup_final_exhausted(self, *, rounds=5):
@@ -185,7 +185,7 @@ class ReviewContinuationTest(unittest.TestCase):
                 rep = d.review_receipt('code', c_sha, self._report(findings=[f'integration {i}']))
                 self.assertEqual(d.review_action(c_sha, rep), 'fix')
                 Path('integrated.txt').write_text(f'v{i}\n')
-                self.assertEqual(d.finish('code', c_sha, rep, f'integrated fix {i}'), 'again')
+                self.assertEqual(finish_code(d, c_sha, rep, f'integrated fix {i}'), 'again')
         return d.head()
 
     def _archon_run(self, run_id, *, first_node, prior_limit, artifacts, home,
@@ -402,7 +402,7 @@ class ReviewContinuationTest(unittest.TestCase):
             rep6 = d.review_receipt('code', sha6, self._report(findings=['issue 6']))
             self.assertEqual(d.review_action(sha6, rep6), 'fix')
             Path('u1.txt').write_text('v6\n')
-            self.assertEqual(d.finish('code', sha6, rep6, 'fixed 6'), 'again')
+            self.assertEqual(finish_code(d, sha6, rep6, 'fixed 6'), 'again')
 
             sha7 = d.begin('code')
             rep7 = d.review_receipt('code', sha7, self._report())
@@ -422,7 +422,7 @@ class ReviewContinuationTest(unittest.TestCase):
                 r = d.review_receipt('code', s, self._report(findings=[f'u2 issue {i}']))
                 self.assertEqual(d.review_action(s, r), 'fix')
                 Path('u2.txt').write_text(f'u2-v{i}\n')
-                self.assertEqual(d.finish('code', s, r, f'u2 fix {i}'), 'again')
+                self.assertEqual(finish_code(d, s, r, f'u2 fix {i}'), 'again')
 
         # Archon records outer_iteration=1 for U2 inside child1!
         run_u2 = self._archon_run(CHILD_RUN, first_node='modules.review_code', prior_limit=5,
@@ -506,7 +506,7 @@ class ReviewContinuationTest(unittest.TestCase):
                 rep = d.review_receipt('code', sha, self._report(findings=[f'integration {i}']))
                 self.assertEqual(d.review_action(sha, rep), 'fix')
                 Path('integrated.txt').write_text(f'v{i}\n')
-                self.assertEqual(d.finish('code', sha, rep, f'integrated fix {i}'), 'again')
+                self.assertEqual(finish_code(d, sha, rep, f'integrated fix {i}'), 'again')
 
         # Chained final_review -> final_review accumulates used_rounds (5 + 2 = 7).
         run2 = self._archon_run(CHILD_RUN, first_node='final_review', prior_limit=2,

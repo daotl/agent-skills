@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 
+from git_scene import check_split_index
 from journal_commit import (
     build_append_prep,
     build_replace_prep,
@@ -13,6 +14,7 @@ from journal_commit import (
     finalize_staged_commit,
     finish_append_file,
     finish_replace_file,
+    inspect_pending_append,
     prepare_append_file,
     prepare_replace_file,
     raise_if_hook_pending,
@@ -138,10 +140,21 @@ def stage_journal_and_modules_commit(d, intent, *, intent_key, tmp_prefix, error
     validate_append_prep(d, prep, error)
     if has_modules:
         validate_replace_prep(d, prep, error, prefix='modules_')
-    d.require(d.head() == intent['parent']
-              and prep['candidate'] == d.git('rev-parse', f"{intent['parent']}^{{tree}}"), error)
+    d.require(d.head() == intent['parent'], error)
+    fix_paths = set()
+    if intent_key == 'code-commit' and intent['result'] == 'again':
+        d.require(not has_modules and prep.get('fix_binding') == _fix_binding(d), error)
+        fix_paths = d.git_paths('diff', '--no-renames', '--name-only', '-z', intent['parent'], prep['candidate'])
+        d.require(fix_paths and not any(map(d.protected, fix_paths)), error)
+    else:
+        d.require(prep['candidate'] == d.git('rev-parse', f"{intent['parent']}^{{tree}}"), error)
 
     pending = prepare_append_file(d, path, intent['parent'], prep, tmp_prefix, error)
+    if fix_paths:
+        # The index may contain the journal, but only the journal may still be unstaged.
+        unstaged = (d.git_paths('diff', '--no-renames', '--name-only', '-z') |
+                    d.git_paths('ls-files', '--others', '--exclude-standard', '-z'))
+        d.require(unstaged <= {str(path)}, error)
     if has_modules:
         next_state = intent['modules_state']
         prior = subprocess.check_output(['git', 'cat-file', 'blob', f"{intent['parent']}:{mpath}"])
@@ -155,7 +168,7 @@ def stage_journal_and_modules_commit(d, intent, *, intent_key, tmp_prefix, error
 
     require_safe_file(path, error)
     allowed_dirty = {str(path), str(mpath)} if has_modules else {str(path)}
-    d.require(d.head() == intent['parent'] and d.dirty() <= allowed_dirty, error)
+    d.require(d.head() == intent['parent'] and d.dirty() <= allowed_dirty | fix_paths, error)
     data, digest, entry, written = check_append_state(d, path, prep, error)
     if has_modules:
         _, mdigest = check_replace_state(d, mpath, prep, error, prefix='modules_')
@@ -190,26 +203,29 @@ def stage_journal_and_modules_commit(d, intent, *, intent_key, tmp_prefix, error
         d, candidate, stage_spec, files_ready, write_files, error,
         verify_tree=verify_tree, after_digests=after_digests,
     )
-    final_intent = {k: v for k, v in intent.items() if k != 'prepare'} | {
-        'tree': expected,
-        'modules_state': state,
-    }
+    final_intent = {k: v for k, v in intent.items() if k != 'prepare'} | {'tree': expected}
+    if not fix_paths:
+        final_intent['modules_state'] = state
     finalize_staged_commit(d, intent_key, final_intent, intent['parent'], expected, intent['subject'])
     return state
 
 
+def _fix_binding(d):
+    return {key: hashlib.sha256(d.file_for(key).read_bytes()).hexdigest()
+            for key in ('fix-receipt', 'fix-evidence')}
+
+
 def resume_code_prepare(d, intent):
-    """Continue only our exact clean code-review journal and modules-file update; never reset user edits."""
+    """Continue only the prepared candidate and journal; never reset user edits."""
     d.require_branch()
     ctx = d.load('scope')
     _, base, result, _ = validate_code_intent(d, intent, ctx)
     error = 'pending code commit no longer matches; inspect the checkout'
-    d.require(result == 'clean' and isinstance(intent.get('modules_state'), dict), error)
     d.require_canonical_plan(intent['parent'])
     d.git('merge-base', '--is-ancestor', base, intent['parent'])
     stage_journal_and_modules_commit(
         d, intent, intent_key='code-commit', tmp_prefix='.execute-plan-code-',
-        error=error, require_modules=True,
+        error=error, require_modules=result == 'clean',
     )
 
 
@@ -217,20 +233,63 @@ def resume_code_commit(d):
     d.require_branch()
     ctx = d.load('scope')
     intent = d.load('code-commit')
-    _, _, result, subject = validate_code_intent(d, intent, ctx)
+    _, _, _, subject = validate_code_intent(d, intent, ctx)
     if d.head() != intent['parent']:
         return
     if 'prepare' not in intent:
         raise_if_hook_pending(d, intent, 'code', subject,
                               'pending code review scope, base or result disagrees')
-    d.require(result == 'clean', 'pending code review scope, base or result disagrees')
     try:
         resume_code_prepare(d, intent)
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         raise d.git_failure(exc) from exc
 
 
-def committed_code_result(d):
+def pending_fix_publication(d, scope, observed):
+    """Classify publication without staging files or invoking hooks; replay checks the checkout."""
+    if not scope or not d.file_for('code-commit').exists():
+        return None
+    intent = d.load('code-commit')
+    if intent.get('result') != 'again' or intent.get('parent') != observed['head']:
+        return None
+    if 'prepare' not in intent:
+        return 'unknown_state', 'A fix commit hook may have run; inspect the hook outcome before continuing.'
+    try:
+        validate_code_intent(d, intent, scope)
+        prep = intent['prepare']
+        validate_append_prep(d, prep, 'invalid fix intent', require_blob=True)
+        d.require(prep.get('fix_binding') == _fix_binding(d), 'fix receipt or evidence changed')
+        path = d.code_journal()
+        pending, pending_exists, linked = inspect_pending_append(
+            d, path, intent['parent'], prep, '.execute-plan-code-', 'invalid pending journal temp file')
+        unstaged = set(observed['unstaged_paths']) | set(observed['untracked_paths'])
+        staged = d.git_paths('--no-optional-locks', 'diff', '--cached', '--no-renames', '--name-only', '-z', prep['candidate'])
+        allowed_unstaged = {str(path)} | ({pending.as_posix()} if pending_exists else set())
+        d.require(unstaged <= allowed_unstaged and staged <= {str(path)},
+                  'working files or index changed since preparation')
+        require_safe_file(path, 'unsafe journal path', expected_links=2 if linked else 1)
+        _, digest, _, _ = check_append_state(d, path, prep, 'journal changed since preparation')
+        if staged:
+            entry = d.git('--literal-pathspecs', 'ls-files', '--stage', '--', str(path))
+            d.require(digest == prep['after'] and entry.startswith(f"{prep['git_mode']} {prep['blob']} 0\t"),
+                      'staged journal changed since preparation')
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        return 'unknown_state', f'Restore the matching prepared fix artifacts: {exc}'
+    prefix = 'final_review' if scope['scope'] == 'final-plan' else 'modules.review_code'
+    return prefix + '.code_commit', 'Resume the workflow to replay the prepared fix; preserve the index and journal.'
+
+
+def landed_fix(d, scope, fix):
+    """Check a parent-bound fix receipt against the landed commit without publishing results."""
+    try:
+        intent = d.load('code-commit')
+        return (intent.get('parent') == fix.get('sha') and fix.get('scope') == scope.get('scope')
+                and fix.get('base') == scope.get('base') and committed_code_result(d, publish=False) == 'again')
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+        return False
+
+
+def committed_code_result(d, *, publish=True):
     d.require_branch()
     ctx = d.load('scope')
     intent = d.load('code-commit')
@@ -240,6 +299,8 @@ def committed_code_result(d):
     verify_committed_intent(d, intent, subject,
                             'HEAD does not match the pending code commit; inspect the checkout', rev)
     d.git('merge-base', '--is-ancestor', base, intent['parent'])
+    if not publish:
+        return result
     receipt = [scope, base, rev]
     if 'verification' in intent:
         d.store('verification', {'scope': scope, 'base': base, 'sha': rev, **intent['verification']})
@@ -328,7 +389,7 @@ def resume_plan_prepare(d, intent):
 
 
 def commit_review(d, path, entry, message, reviewed, plan_result=None, *, code_scope=None, accepted=None,
-                  verification=None):
+                  verification=None, fix_tree=None, fix_changes=None):
     legacy_no_modules = (
         ((d.file_for('continuation').exists() and d.load('continuation').get('has_modules_state') is False)
          or (d.file_for('jump').exists() and d.load('jump').get('has_modules_state') is False)
@@ -379,6 +440,24 @@ def commit_review(d, path, entry, message, reviewed, plan_result=None, *, code_s
             intent['decision'] = accepted
         d.store('acceptance-commit' if accepted else 'plan-commit', intent)
         d.resume_plan_prepare(intent)
+        return
+    if code_scope is not None and code_scope[2] == 'again':
+        scope, base, result = code_scope
+        # Only touch the live index after the journal and its Git filters passed preflight.
+        unstaged = (d.git_paths('diff', '--no-renames', '--name-only', '-z') |
+                    d.git_paths('ls-files', '--others', '--exclude-standard', '-z'))
+        check_split_index(d, unstaged)
+        if remaining := fix_changes & unstaged:
+            d.git('--literal-pathspecs', 'add', '-A', '--', *sorted(remaining))
+        d.require(not d.git_paths('diff', '--name-only', '-z')
+                  and not d.git_paths('ls-files', '--others', '--exclude-standard', '-z'),
+                  'verification changed the candidate; inspect the checkout before committing')
+        prep = build_append_prep(d, path, data, entry, blob=blob, extra={'fix_binding': _fix_binding(d)})
+        d.require(prep['candidate'] == fix_tree, 'verified fix candidate changed before journal publication')
+        intent = dict(parent=reviewed, subject=message, result=result, scope=scope, base=base,
+                      prepare=prep, verification=verification)
+        d.store('code-commit', intent)
+        resume_code_prepare(d, intent)
         return
     with path.open('ab') as f:
         f.write(entry)
