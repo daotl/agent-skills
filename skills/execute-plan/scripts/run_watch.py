@@ -11,47 +11,57 @@ from acceptance_cli import GIT_OVERRIDES, absolute, require, validate_run_uuid
 import linked_run as lr
 
 
+_RECONCILE_STAGES = frozenset({
+    'start_reconcile', 'resume_reconcile', 'impl_reconcile_method',
+    'impl_reconcile', 'impl_reconcile_verified', 'impl_done',
+})
 _SIMPLIFY_STAGES = frozenset({'simplify', 'simplify_verified', 'simplify_method', 'simplify_route',
                               'simplify_skipped', 'reuse_impl_verified'})
 _MODULE_RESUME_STAGES = frozenset({
-    'impl_verified', *_SIMPLIFY_STAGES,
-    'implement', 'verified', 'fix_code', 'fix_verified', 'code_commit', 'code_action', 'code_receipt',
+    'impl_verified', *_RECONCILE_STAGES, *_SIMPLIFY_STAGES,
+    'implement', 'verified', 'fix_code', 'fix_verified', 'code_review', 'code_commit', 'code_action', 'code_receipt',
 })
 _FIX_RESUME_STAGES = frozenset({
-    'fix_code', 'fix_verified', 'code_commit', 'code_action', 'code_receipt',
+    'fix_code', 'fix_verified', 'code_review', 'code_commit', 'code_action', 'code_receipt',
 })
 
 _STAGE_COMPATIBILITY = {
     'implement': frozenset({'implement', 'verified', 'impl_verified'}),
     'impl_verified': frozenset({'implement', 'impl_verified'}),
+    **{leaf: _RECONCILE_STAGES | frozenset({'implement', 'impl_verified'}) for leaf in _RECONCILE_STAGES},
     **{leaf: _SIMPLIFY_STAGES for leaf in _SIMPLIFY_STAGES},
     'verified': frozenset({'implement', 'verified'}),
     'implementation_route': _MODULE_RESUME_STAGES,
     'reuse_verified': _MODULE_RESUME_STAGES,
     'fix_code': frozenset({'fix_code', 'fix_verified'}),
-    'fix_verified': frozenset({'fix_code', 'fix_verified'}),
+    'fix_verified': frozenset({'fix_code', 'fix_verified', 'code_review', 'code_receipt'}),
     'code_route': _FIX_RESUME_STAGES,
+    'review_method': _FIX_RESUME_STAGES,
     'fix_method': _FIX_RESUME_STAGES,
-    'code_commit': frozenset({'code_commit', 'verified', 'fix_code', 'fix_verified'}),
-    'code_action': frozenset({'code_action', 'code_commit', 'verified', 'fix_code', 'fix_verified'}),
+    'code_receipt': frozenset({'code_review', 'code_receipt'}),
+    'code_commit': frozenset({'code_commit', 'verified', 'fix_code', 'fix_verified', 'code_review', 'code_receipt'}),
+    'code_action': frozenset({'code_action', 'code_commit', 'verified', 'fix_code', 'fix_verified', 'code_review', 'code_receipt'}),
     'final_scope': _FIX_RESUME_STAGES | frozenset({'final_review'}),
-    'size_modules': frozenset({'size_modules', 'partition'}),
-    'partition': frozenset({'size_modules', 'partition'}),
-    'sizing_base': frozenset({'size_modules', 'partition'}),
+    'plan_route': frozenset({'plan_review', 'plan_receipt', 'plan_commit'}),
+    'plan_method': frozenset({'plan_review', 'plan_receipt'}),
+    'plan_receipt': frozenset({'plan_review', 'plan_receipt'}),
+    **dict.fromkeys(('size_modules', 'partition', 'sizing_base', 'sizing_route', 'sizing_context'),
+                    frozenset({'size_modules', 'partition'})),
 }
 
 _DRIVER_BLOCKER_GATED_LEAVES = frozenset({
-    'impl_verified', 'reuse_impl_verified', 'simplify_route', 'simplify_method', 'simplify_skipped', 'simplify_verified',
+    'impl_verified', 'start_reconcile', 'resume_reconcile', 'impl_reconcile_method', 'impl_reconcile_verified', 'impl_done',
+    'reuse_impl_verified', 'simplify_route', 'simplify_method', 'simplify_skipped', 'simplify_verified',
     'verified', 'fix_verified', 'implementation_route', 'reuse_verified',
-    'code_route', 'fix_method', 'final_scope', 'sizing_base', 'partition',
-    'plan_receipt', 'code_receipt',
+    'code_route', 'review_method', 'fix_method', 'final_scope', 'sizing_base', 'sizing_route', 'sizing_context', 'partition',
+    'plan_route', 'plan_method', 'plan_receipt', 'code_receipt',
 })
-_AGENT_BLOCKER_LEAVES = frozenset({'simplify', 'implement', 'fix_code', 'size_modules'})
+_AGENT_BLOCKER_LEAVES = frozenset({'plan_review', 'simplify', 'implement', 'impl_reconcile', 'fix_code', 'code_review', 'size_modules'})
 
-_PLAN_RECOVERY_LEAVES = frozenset({'plan_receipt', 'plan_sha', 'plan_method', 'plan_commit'})
+_PLAN_RECOVERY_LEAVES = frozenset({'plan_route', 'plan_receipt', 'plan_sha', 'plan_method', 'plan_commit'})
 _CODE_RECOVERY_LEAVES = frozenset({
     'code_receipt', 'code_sha', 'review_method', 'implementation_route',
-    'reuse_verified', 'verified', 'impl_verified', 'code_action', 'code_commit', 'code_route',
+    'reuse_verified', 'verified', 'impl_verified', 'impl_reconcile_verified', 'code_action', 'code_commit', 'code_route',
     'fix_sha', 'fix_context', 'resume_fix', 'start_fix', 'fix_method', 'final_scope',
 })
 
@@ -360,6 +370,35 @@ def recovery_applies(stuck_node, node_error, recovery):
     return _has_recovery_error_marker(node_error)
 
 
+def _cooccurring_recovery_applies(stuck_node, recovery, active_blocker, current_scope):
+    """Match an active recovery.json when a co-occurring review stage-blocker short-circuited a pre-stage gate."""
+    if not (isinstance(recovery, dict) and isinstance(active_blocker, dict)):
+        return False
+    leaf = _leaf_node(stuck_node)
+    stuck_ns = _stage_namespace(stuck_node)
+    b_stage = str(active_blocker.get('stage') or '')
+    b_leaf = _leaf_node(b_stage)
+    kind = recovery.get('kind')
+    if kind == 'plan':
+        if leaf not in _PLAN_RECOVERY_LEAVES or stuck_ns not in (None, 'review_plan'):
+            return False
+        return b_stage.startswith('review_plan.') and b_leaf in ('plan_receipt', 'plan_review')
+    if kind == 'code':
+        if leaf not in _CODE_RECOVERY_LEAVES or stuck_ns == 'review_plan':
+            return False
+        if b_leaf not in ('code_receipt', 'code_review'):
+            return False
+        rec_scope = recovery.get('scope')
+        rec_name = rec_scope.get('scope') if isinstance(rec_scope, dict) else None
+        b_mod = active_blocker.get('module')
+        if rec_name and b_mod and rec_name != b_mod:
+            return False
+        if rec_name and current_scope and rec_name != current_scope:
+            return False
+        return True
+    return False
+
+
 def stage_blocker_applies(stuck_node, node_error, active, current_scope=None):
     if not isinstance(active, dict):
         return False
@@ -392,6 +431,9 @@ def stage_blocker_applies(stuck_node, node_error, active, current_scope=None):
             if blocker_module in ('partition', 'plan', 'final-plan'):
                 return False
             if isinstance(current_scope, str) and current_scope.strip() and blocker_module != current_scope:
+                return False
+        elif stuck_ns == 'review_plan':
+            if blocker_module != 'plan':
                 return False
 
     # Driver-gated bash nodes always embed diagnostics=<path> or execute-plan-stage-blocker.json
@@ -477,7 +519,7 @@ def _is_quota_failure(node_error, *, recovery_active=None, stage_blocker_active=
 
 
 def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
-                              recovery_active, stage_blocker_active, has_decisions):
+                              recovery_active, stage_blocker_active, has_decisions, decision_source=None):
     leaf = _leaf_node(stuck_node)
     is_quota = _is_quota_failure(
         node_error,
@@ -492,12 +534,40 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
 
     if recovery_active is not None:
         kind = recovery_active.get('kind')
+        blocker_has_instructions = (
+            isinstance(stage_blocker_active, dict)
+            and isinstance(stage_blocker_active.get('instructions'), dict)
+            and bool(stage_blocker_active['instructions'].get('note'))
+        )
+        blocker_needs_resume = (
+            isinstance(stage_blocker_active, dict)
+            and (
+                stage_blocker_active.get('category') == 'human_decision_required'
+                or decision_source == 'stage_blocker'
+                or blocker_has_instructions
+            )
+        )
         if kind == 'plan':
             if has_decisions:
+                if blocker_needs_resume:
+                    return [
+                        'Ask the human the exact pending questions in decisions, record each answer in the plan draft as `Decision: <question> => <chosen behavior>`, run recovery-context + supply-review, then run `resume-stage --from plan_review --note "<decision>"` to clear the pending stage blocker.',
+                        'Or, after recording each pending answer in the plan draft as `Decision: <question> => <chosen behavior>` and with explicit human authorization to accept the draft and risks, run acceptance-context + accept-plan (do not run `resume-stage` after `accept-plan`; workflow resume clears the plan blocker and commits the acceptance).',
+                        f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+                    ]
                 return [
                     'Ask the human the exact pending questions in decisions, record each answer in the plan draft as `Decision: <question> => <chosen behavior>`, then run recovery-context + supply-review (or acceptance-context + accept-plan with explicit human authorization).',
                     f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
                 ]
+            if blocker_has_instructions:
+                opts = [
+                    'Inspect execute-plan-recovery.json, resolve prerequisites/missing review coverage, run recovery-context + supply-review, then run `resume-stage --from plan_review` to carry forward the recorded decision and clear the stage blocker.',
+                    'Or, with explicit human authorization to accept the draft and risks, run acceptance-context + accept-plan (do not run `resume-stage` after `accept-plan`).',
+                    f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+                ]
+                if is_quota:
+                    opts.insert(0, quota_switch_opt)
+                return opts
             if is_quota:
                 return [
                     f'Provider quota appears exhausted during blocked plan review at `{stuck_node or "unknown"}`. Do not blindly retry the exhausted subscription or switch models without authorization.',
@@ -509,10 +579,23 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
                 f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
             ]
         if has_decisions:
+            if blocker_needs_resume:
+                return [
+                    'Keep the reviewed code worktree clean/read-only. Ask the human the exact pending questions in decisions, run recovery-context + supply-review to resolve the blocked review receipt, AND run `resume-stage --from review --note "<decision>"` to record the decision and clear the stage blocker.',
+                    f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+                ]
             return [
-                'Ask the human the exact pending questions in decisions, apply any required changes, then run recovery-context + supply-review.',
+                'Keep the reviewed code worktree clean/read-only. Ask the human the exact pending questions in decisions, record any required code changes as findings in a fresh complete recovery review (never editing code or the approved plan during code review), then run recovery-context + supply-review.',
                 f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
             ]
+        if blocker_has_instructions:
+            opts = [
+                'Keep the reviewed code worktree clean/read-only. Inspect execute-plan-recovery.json, run recovery-context + supply-review, then run `resume-stage --from review` to carry forward the recorded decision and clear the stage blocker.',
+                f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+            ]
+            if is_quota:
+                opts.insert(0, quota_switch_opt)
+            return opts
         if kind == 'code' and not is_quota and 'review inputs changed; repeat recovery review' in node_error:
             return [
                 'The replacement is stale. Capture a new recovery-context token. For the CE adapter run '
@@ -642,6 +725,14 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         replacement = _read_artifact_json(dir_fd, 'execute-plan-replacement.json', artifact_errors)
         stage_blocker_doc = _read_artifact_json(dir_fd, 'execute-plan-stage-blocker.json', artifact_errors)
         scope_doc = _read_artifact_json(dir_fd, 'execute-plan-scope.json', artifact_errors)
+        reconcile = {}
+        if status == 'failed' and dir_fd is not None:
+            try:
+                os.lstat('execute-plan-impl-verified.json', dir_fd=dir_fd)
+            except FileNotFoundError:
+                reconcile = _as_dict(_read_artifact_json(dir_fd, 'execute-plan-impl-reconcile.json', artifact_errors))
+            except OSError as exc:
+                artifact_errors.append(str(exc))
         switch_doc = _read_artifact_json(dir_fd, 'execute-plan-switch.json', artifact_errors)
     finally:
         if dir_fd is not None:
@@ -799,6 +890,20 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
 
     active_recovery = recovery if recovery_applies(stuck_node, node_error, recovery) else None
     active_blocker = stage_blocker_active if stage_blocker_applies(stuck_node, node_error, stage_blocker_active, current_scope=current_scope) else None
+    if active_recovery is None and _cooccurring_recovery_applies(stuck_node, recovery, active_blocker, current_scope):
+        active_recovery = recovery
+
+    # An interrupted blocker write may leave the decision only in the active reconciliation checkpoint.
+    attempt = _as_dict(reconcile.get('attempt_blocker'))
+    route_blocked = (_leaf_node(stuck_node) == 'implementation_route'
+                     and 'reconciliation blocked; run resume-stage --from impl_reconcile' in node_error)
+    if (not active_blocker and (_leaf_node(stuck_node) in _RECONCILE_STAGES or route_blocked)
+            and _stage_namespace(stuck_node) in (None, 'modules')
+            and current_scope and reconcile.get('scope') == current_scope
+            and scope_doc.get('base') and reconcile.get('base') == scope_doc['base']
+            and attempt.get('category') == 'human_decision_required'):
+        active_blocker = dict(attempt, stage='modules.impl_reconcile', module=current_scope,
+                              decision_questions=attempt.get('questions'))
 
     decisions = []
     decision_source = None
@@ -858,6 +963,7 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         recovery_active=active_recovery,
         stage_blocker_active=active_blocker,
         has_decisions=bool(decisions),
+        decision_source=decision_source,
     )
     return base_result
 

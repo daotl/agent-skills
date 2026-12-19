@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import execute_plan as d
 import run_watch as rw
+import stage_blockers as sb
 from fixture_env import isolate_fixture_env
 
 RUN_ID = '11111111-1111-4111-8111-111111111111'
@@ -292,6 +293,67 @@ class RunWatchUnitTests(unittest.TestCase):
         self.assertEqual(out['technical_details']['stage_blocker']['category'], 'verification_failed')
         self.assertNotIn('recovery', out['technical_details'])
 
+    def test_checkpoint_questions_require_current_unverified_reconciliation(self):
+        run, artifacts = _make_run_record(self.tmp, first_failed_node='modules.impl_reconcile_verified',
+                                          node_error='interrupted blocker publication')
+        scope = dict(scope='U1', base='a' * 40)
+        (artifacts / 'execute-plan-scope.json').write_text(json.dumps(scope))
+        rec = {**scope, 'attempt_blocker': dict(category='human_decision_required', questions=['Which parser?'])}
+        path = artifacts / 'execute-plan-impl-reconcile.json'
+        for stale in ({'scope': 'U2'}, {'base': 'b' * 40}):
+            path.write_text(json.dumps({**rec, **stale}))
+            self.assertEqual(self._inspect(run)['decisions'], [])
+        path.write_text(json.dumps(rec))
+        self.assertEqual(self._inspect(run)['decisions'], ['Which parser?'])
+        (artifacts / 'execute-plan-impl-verified.json').write_text(json.dumps(['U1', scope['base'], 'c' * 40]))
+        self.assertEqual(self._inspect(run)['decisions'], [])
+
+    def test_route_question_requires_specific_blocker_error(self):
+        scope = dict(scope='U1', base='a' * 40)
+        rec = {**scope, 'attempt_blocker': dict(category='human_decision_required', questions=['Which parser?'])}
+        for error, decisions in [('unrelated Git failure', []),
+                                 ('reconciliation blocked; run resume-stage --from impl_reconcile', ['Which parser?'])]:
+            root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+            run, artifacts = _make_run_record(root, first_failed_node='modules.implementation_route', node_error=error)
+            (artifacts / 'execute-plan-scope.json').write_text(json.dumps(scope))
+            (artifacts / 'execute-plan-impl-reconcile.json').write_text(json.dumps(rec))
+            self.assertEqual(self._inspect(run)['decisions'], decisions)
+
+    def test_decision_marker_only_after_blocker_publication(self):
+        for node, stage in [('modules.impl_verified', 'modules.implement'),
+                            ('modules.review_code.fix_verified', 'modules.fix_code')]:
+            with self.subTest(node=node):
+                run, artifacts = _make_run_record(self.tmp / stage, first_failed_node=node)
+                os.environ['ARTIFACTS_DIR'] = str(artifacts)
+                d.store('scope', {'scope': 'U1', 'base': 'a' * 40})
+                scene = dict(head='a' * 40, base='a' * 40, dirty=False, commits_ahead=0,
+                             base_is_ancestor=True, changed_paths=[], protected_paths=[])
+
+                def stop(error):
+                    with patch.object(sb, 'observe_git_state', return_value=scene), self.assertRaises(error) as exc:
+                        sb.fail_stage(d, prefix='blocked', stage=stage, resume_from=stage,
+                                      category='human_decision_required', reason='Keep v1?')
+                    run['terminal_record']['nodes'][-1]['error'] = str(exc.exception)
+                    return self._inspect(run)
+
+                self.assertEqual(stop(ValueError)['decisions'], ['Keep v1?'])
+                store = d.store
+
+                def fail_primary(key, data):
+                    if key == 'stage-blocker':
+                        raise OSError('disk full')
+                    store(key, data)
+
+                with patch.object(d, 'store', fail_primary):
+                    stale = stop(OSError)
+                self.assertEqual(stale['notification_kind'], 'technical_failure')
+                self.assertEqual(stale['decisions'], [])
+                with patch.object(sb, '_write_evidence_file', side_effect=OSError('disk full')):
+                    current = stop(OSError)
+                self.assertIn('disk full', current['technical_details']['error'])
+                self.assertEqual(current['notification_kind'], 'human_decision_required')
+                self.assertEqual(current['decisions'], ['Keep v1?'])
+
     def test_stage_blocker_nodes_namespaces_and_pre_stage_gates(self):
         cases = [
             ('modules.verified', 'modules.implement', 'U2', 'human_decision_required', ['Should column X allow NULL?'], 'human_decision_required'),
@@ -304,7 +366,16 @@ class RunWatchUnitTests(unittest.TestCase):
             ('final_scope', 'final_review.fix_code', 'final-plan', 'human_decision_required', ['Keep legacy hook?'], 'human_decision_required'),
             ('partition', 'size_modules', 'partition', 'human_decision_required', ['Split U3 separately?'], 'human_decision_required'),
             ('sizing_base', 'size_modules', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
+            ('sizing_context', 'size_modules', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
+            ('sizing.sizing_context', 'size_modules', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
+            ('sizing.sizing_route', 'partition', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
+            ('sizing.size_modules', 'size_modules', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
+            ('sizing.partition', 'size_modules', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
             ('modules.verified', 'modules.implement', 'U2', 'environment_unavailable', [], 'technical_failure'),
+            ('modules.impl_reconcile_verified', 'modules.impl_reconcile', 'U2', 'missing_input', [], 'technical_failure'),
+            ('modules.impl_reconcile_verified', 'modules.impl_reconcile_verified', 'U2', 'environment_unavailable', [], 'technical_failure'),
+            ('modules.impl_reconcile', 'modules.impl_reconcile', 'U2', 'missing_input', [], 'technical_failure'),
+            ('modules.implementation_route', 'modules.impl_reconcile', 'U2', 'missing_input', [], 'technical_failure'),
         ]
         for stuck_node, blocker_stage, mod, cat, qs, expected_kind in cases:
             with self.subTest(stuck_node=stuck_node, blocker_stage=blocker_stage, cat=cat):
@@ -840,6 +911,8 @@ class DetachedArchonAcceptanceTests(unittest.TestCase):
             if m_prompt and current_id is not None:
                 indent = m_prompt.group(1)
                 cmd = f'{shlex.quote(sys.executable)} {shlex.quote(str(agent_path))} {shlex.quote(current_id)}'
+                if current_id == 'size_modules' and lines[i + 1].strip() == '$sizing_context.output':
+                    cmd = f'context=$sizing_context.output\n{indent}  printf %s "$context" | {cmd}'
                 out.append(f'{indent}bash: |\n{indent}  {cmd}\n')
                 i += 1
                 while i < len(lines):
@@ -889,6 +962,81 @@ class DetachedArchonAcceptanceTests(unittest.TestCase):
         thread.start()
         return thread
 
+    def _failed_sizing_run(self, mode):
+        self.env['SIZING_FIXTURE'] = mode
+        agent = r'''
+import json, os, sys
+from pathlib import Path
+if sys.argv[1] == 'plan_review':
+    print(json.dumps(dict(coverage_complete=True, findings=[], blockers=[], summary='clean',
+                          skills=[], missing_tasks=[], decisions=[], prerequisites=[])))
+elif sys.argv[1] == 'size_modules':
+    calls = Path(os.environ['ARTIFACTS_DIR']) / 'sizing-calls'
+    first = not calls.exists()
+    with calls.open('a') as log:
+        print(json.dumps(sys.stdin.read()), file=log)
+    if first and os.environ['SIZING_FIXTURE'] == 'question':
+        sys.exit('Keep U1?')
+    print(json.dumps(dict(modules=[dict(refs=['U2' if first else 'U1'], reason='unit', acceptance='works')])))
+else:
+    sys.exit('fixture stops after partition')
+'''
+        worktree, runtime = self._prepare_worktree_and_runtime('sizing', agent)
+        self._run(['archon', 'workflow', 'run', 'execute-plan', '--project', self.project['project']['id'],
+                   '--cwd', str(worktree), '--no-worktree', '--workflow-source', str(runtime / 'assets'),
+                   '--input', f'plan={self.plan}', '--input', f'rev={self.base_rev}', '--input', f'home={runtime}'], ok=False)
+        calls, = self.archon_home.rglob('sizing-calls')
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
+        self.env.update(ARTIFACTS_DIR=str(calls.parent), INPUTS_REV=self.base_rev)
+        driver = [sys.executable, str(runtime / 'scripts' / 'execute_plan.py')]
+        event = json.loads(self._run(driver + ['inspect-run', '--run', calls.parent.name], cwd=worktree))
+        expected = 'sizing.size_modules' if mode == 'question' else 'sizing.partition'
+        self.assertEqual(event['stuck_node'], expected, event)
+        if mode == 'coverage':
+            self.assertIn('cover every plan unit exactly once', event['technical_details']['error'])
+        return worktree, driver, calls
+
+    def test_sizing_resume_requires_and_forwards_decision(self):
+        wt, driver, calls = self._failed_sizing_run('question')
+        resume = ['archon', 'workflow', 'resume', calls.parent.name]
+        self._run(driver + ['record-stage-failure', 'sizing.size_modules', '--category', 'human_decision_required',
+                            '--question', 'Keep U1?'], cwd=wt)
+        self._run(resume, cwd=wt, ok=False)
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
+        self.assertFalse((calls.parent / 'execute-plan-partition.json').exists())
+        event = json.loads(self._run(driver + ['inspect-run', '--run', calls.parent.name], cwd=wt))
+        self.assertEqual(event['stuck_node'], 'sizing.sizing_context', event)
+        self.assertEqual(event['decisions'], ['Keep U1?'], event)
+        self._run(driver + ['resume-stage', '--from', 'size_modules', '--note', 'Keep U1 together'], cwd=wt)
+        self._run(resume, cwd=wt, ok=False)
+        first, second = calls.read_text().splitlines()
+        self.assertNotIn('Keep U1 together', first)
+        self.assertIn('Keep U1 together', second)
+        self.assertTrue((calls.parent / 'execute-plan-partition.json').exists())
+
+    def test_sizing_resume_replaces_rejected_coverage(self):
+        wt, driver, calls = self._failed_sizing_run('coverage')
+        partition = calls.parent / 'execute-plan-partition.json'
+        self.assertFalse(partition.exists())
+        self._run(driver + ['resume-stage', '--from', 'size_modules'], cwd=wt)
+        self._run(['archon', 'workflow', 'resume', calls.parent.name], cwd=wt, ok=False)
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.assertEqual(json.loads(partition.read_text())['modules'][0]['refs'], ['U1'])
+
+    def test_sizing_resume_replays_partition_after_commit_before_node_completion(self):
+        wt, driver, calls = self._failed_sizing_run('coverage')
+        # Simulate the interrupted node having committed before Archon recorded its completion.
+        rev = self._run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        proposal = {'modules': [dict(refs=['U1'], reason='saved', acceptance='works')]}
+        self._run(driver + ['prepare', rev], cwd=wt, input_text=json.dumps(proposal))
+        committed = self._run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        self.assertNotEqual(committed, rev)
+        self._run(['archon', 'workflow', 'resume', calls.parent.name], cwd=wt, ok=False)
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
+        self.assertEqual(self._run(['git', 'rev-parse', 'HEAD'], cwd=wt), committed)
+        scope = json.loads((calls.parent / 'execute-plan-scope.json').read_text())
+        self.assertEqual(scope['reason'], 'saved')
+
     def test_detached_decisions_resume_technical_failure_and_completion_notify_proactively(self):
         agent_code = r'''
 import json, os, subprocess, sys
@@ -937,7 +1085,7 @@ elif node == 'implement':
     Path('U1.txt').write_text('implemented\n', encoding='utf-8')
     subprocess.run(['git', 'add', 'U1.txt'], check=True)
     subprocess.run(['git', 'commit', '-qm', 'implement U1'], check=True)
-    print(json.dumps({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['fixture-worker 1.0'], 'blocker': None, 'handoff': None}))
+    print(json.dumps({'status': 'complete', 'not_published': True, 'behavior_change': False, 'verification': 'ok', 'verification_evidence': [], 'skills': ['fixture-worker 1.0'], 'blocker': None, 'handoff': None}))
 elif node == 'code_review':
     print(json.dumps(report(
         'unable to complete security check',
@@ -947,7 +1095,7 @@ elif node == 'code_review':
         coverage_complete=False,
     )))
 elif node == 'fix_code':
-    print(json.dumps({'complete': True, 'evidence': 'fixed', 'blocker': None}))
+    print(json.dumps({'complete': True, 'behavior_change': False, 'evidence': 'fixed', 'verification_evidence': [], 'blocker': None}))
 '''
         worktree, runtime = self._prepare_worktree_and_runtime('detached-lifecycle', agent_code)
         driver = SKILL / 'scripts' / 'execute_plan.py'
@@ -1100,7 +1248,9 @@ elif node == 'implement':
     print(json.dumps({{
         'status': 'blocked',
         'not_published': True,
+        'behavior_change': False,
         'verification': 'blocked: dependency registry unreachable',
+        'verification_evidence': [],
         'handoff': None,
         'skills': ['fixture-worker 1.0'],
         'blocker': {{

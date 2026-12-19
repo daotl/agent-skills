@@ -10,6 +10,12 @@ from acceptance_cli import REV_RE, archon, require, resolve_run
 import implement_context as ic
 import linked_run as lr
 from plan_acceptance import validate_git
+from provider_checkpoint import (
+    module_checkpoint_fields,
+    read_reconcile_evidence,
+    read_simplify_evidence,
+    resolve_final_findings_verification,
+)
 from provider_preflight import diagnose_stop, preflight_route
 from provider_route import (
     assess_peer_eligibility,
@@ -72,8 +78,7 @@ def compute_authoritative_patch_digest(d, base, head):
     """Compute the SHA-256 hex digest of the authoritative journal-free binary diff for base..head."""
     d.git('merge-base', '--is-ancestor', base, head)
     raw = subprocess.check_output(
-        ['git', '--no-optional-locks', 'diff', '--no-ext-diff', '--no-textconv', '--binary',
-         base, head, *d.review_pathspec()]
+        ['git', '--no-optional-locks', *d.REVIEW_DIFF, base, head, *d.review_pathspec()]
     )
     return hashlib.sha256(raw).hexdigest()
 
@@ -92,22 +97,51 @@ def _count_committed_plan_rounds(d, rev, head_sha):
     return sum(1 for line in raw.splitlines() if line == expected_subject)
 
 
+def _validate_switchable_blocker(d, blocker, *, expected_stage, scope_ctx, error_msg, reject_dirty=False):
+    require(blocker is None or isinstance(blocker, dict), 'invalid stage blocker')
+    if blocker is None or blocker.get('module') not in (None, scope_ctx['scope']):
+        return None
+    retry_policy = blocker.get('retry_policy')
+    require(not reject_dirty
+            and blocker.get('status') == 'blocked'
+            and not blocker.get('instructions')
+            and blocker.get('stage') == expected_stage
+            and blocker.get('category') not in ('verification_failed', 'human_decision_required', 'unknown_state')
+            and isinstance(retry_policy, dict) and retry_policy.get('safe_to_retry') is True,
+            error_msg)
+    sd.check_blocking_before_stage(d, scope_ctx, stage_prefix=expected_stage)
+    return blocker
+
+
 def _preserve_fix_stage_state(
     d, observed_git, stage_blocker_art, stage_resume_art, scope_ctx,
     *, review_route=None, review_peer_eligibility=None, review_was_switched=False,
 ):
     """Validate parent fix-receipt (stripping stale _recovery_token) and record historical review route provenance."""
-    preserved_stage_resume = None
-    if observed_git['dirty'] and isinstance(stage_blocker_art, dict) and stage_blocker_art.get('status') == 'blocked':
-        cp = sd.matching_stage_resume(d, scope_ctx, 'fix_code')
-        require(cp is not None,
-                'dirty fix stage has an active blocker; inspect with stage-status and run resume-stage before switching provider')
-        preserved_stage_resume = cp
-    elif isinstance(stage_resume_art, dict):
-        cp = sd.matching_stage_resume(d, scope_ctx, 'fix_code')
-        if cp is not None:
-            preserved_stage_resume = cp
+    fix_stage = 'final_review.fix_code' if scope_ctx['scope'] == 'final-plan' else 'modules.fix_code'
+    _validate_switchable_blocker(
+        d, stage_blocker_art, expected_stage=fix_stage, scope_ctx=scope_ctx,
+        reject_dirty=observed_git['dirty'],
+        error_msg=('dirty ' if observed_git['dirty'] else '') + 'fix stage has an active blocker; '
+                  'inspect with stage-status and run resume-stage before switching provider',
+    )
+    preserved_stage_resume = (sd.matching_stage_resume(d, scope_ctx, 'fix_code')
+                              if isinstance(stage_resume_art, dict) else None)
+    require(not (preserved_stage_resume or {}).get('rework_by'),
+            'active rework authorization cannot transfer to another run; finish the fix in this run')
     validated_fix = d._matching_fix_receipt()
+    lock = sd.fix_lock_state(d, validated_fix)
+    if lock['has_snapshot']:
+        require(preserved_stage_resume is not None,
+                'evidence-only fix requires resume-stage --from fix before switching provider')
+    ev_notes = sd.fix_instructions(d, scope_ctx['scope'], scope_ctx['base'], observed_git)
+    if ev_notes:
+        needed = {line for k in ('note', 'supplemental_note') for line in str(ev_notes.get(k) or '').splitlines() if line.strip()}
+        carried = {line for k in ('note', 'supplemental_note')
+                   for line in str((preserved_stage_resume or {}).get(k) or '').splitlines() if line.strip()}
+        require(preserved_stage_resume is not None and needed.issubset(carried),
+                'recorded fix decision in fix-evidence requires resume-stage --from fix '
+                '(pass --note "<decision>" if the worktree changed) before switching provider')
     if validated_fix.get('pre_switch_review') is True:
         prior_route = validated_fix.get('review_route')
     elif isinstance(review_route, dict) and (review_route.get('provider') or review_route.get('model')):
@@ -128,8 +162,9 @@ def _preserve_fix_stage_state(
         if validated_fix.get('pre_switch_review') is True
         else bool(review_was_switched)
     )
+    archived_fix = sd.archive_fix_evidence_dict(validated_fix, sd.optional_artifact(d, 'fix-evidence'))
     preserved_fix_receipt = {
-        **validated_fix,
+        **archived_fix,
         'report': d.canonical_report(validated_fix['report']),
         'pre_switch_review': True,
         'review_route': prior_route,
@@ -197,17 +232,19 @@ def _inspect_pre_partition_stage(d, pctx, *, plan_accepted_by_human):
             'chained switch_sizing HEAD no longer matches stored reviewed_sha_for_sizing; inspect checkout',
         )
 
-    committed_plan_paths = d.git_paths('diff', '--no-renames', '--name-only', '-z', rev, head)
+    committed_plan_paths = d.git_paths(*d.TREE_PATHS, rev, head)
     extra_committed = sorted(committed_plan_paths - allowed_plan_paths)
     require(not extra_committed,
             f'unexpected committed changes outside plan/journal before sizing: {", ".join(extra_committed)}')
 
     if plan_done:
+        require(not arts.get('stage-blocker'), 'resolve the sizing blocker with resume-stage before switching provider')
         require(not observed_git['dirty'],
                 'working tree or index is dirty at sizing stage; clean or inspect before switching provider')
         lr.canonical_plan_matches(plan, reviewed_sha_for_sizing, head, action_label='provider switch')
         return {
             'resume_mode': 'switch_sizing',
+            'stage_resume': sd.matching_stage_resume(d, {'scope': 'partition', 'base': head}, 'size_modules'),
             'first_unfinished_stage': 'size_modules',
             'active_scope': 'partition',
             'base_sha': reviewed_sha_for_sizing,
@@ -224,6 +261,43 @@ def _inspect_pre_partition_stage(d, pctx, *, plan_accepted_by_human):
         'parent run has a recorded uncommitted plan acceptance; '
         'resume the parent run once to commit accepted_by_human before switching provider',
     )
+    plan_stage_resume = sd.matching_stage_resume(d, {'scope': 'plan', 'base': rev}, 'plan_review')
+    blocker = arts['stage-blocker'] or {}
+    if isinstance(blocker, dict) and (blocker.get('module') in (None, 'plan')
+                                      or str(blocker.get('stage') or '').startswith('review_plan.')):
+        require(not sd.needs_decision(blocker),
+                'resolve the pending plan review decision before switching provider')
+        b_instr = blocker.get('instructions')
+        if isinstance(b_instr, dict) and b_instr.get('target') == 'plan_review':
+            answered = sd.scoped_instructions(d, b_instr, 'plan_review', 'plan', rev, head)
+            can_carry = (
+                bool(answered)
+                and str(blocker.get('stage') or '') == 'review_plan.plan_receipt'
+                and d.pending_review('plan')
+                and not d.file_for('replacement').exists()
+            )
+            require(can_carry, 'resolve the pending plan review decision before switching provider')
+            plan_obs = sd.observe_git_state(d, base=rev)
+            plan_stage_resume = {
+                'schema_version': sd.SCHEMA_VERSION,
+                'target': 'plan_review',
+                'resume_from': 'review_plan.plan_review',
+                'module': 'plan',
+                'base': rev,
+                'head': head,
+                'worktree_digest': sd.worktree_digest(d, plan_obs),
+                'dirty': plan_obs['dirty'],
+                'commits_ahead': plan_obs['commits_ahead'],
+                'changed_paths': plan_obs['changed_paths'],
+                'prior_blocker': None,
+                **sd.project_instructions(answered),
+            }
+        else:
+            require(not b_instr, 'resolve the pending plan review decision before switching provider')
+    recovery = arts['recovery'] or {}
+    plan_report = recovery.get('report') if isinstance(recovery, dict) and recovery.get('kind') == 'plan' else None
+    if isinstance(plan_report, dict) and plan_report.get('decisions'):
+        d.recovered_report()  # Only a valid replacement resolves the stopped plan receipt.
     uncommitted = set(
         observed_git['staged_paths'] + observed_git['unstaged_paths'] + observed_git['untracked_paths']
     )
@@ -240,6 +314,7 @@ def _inspect_pre_partition_stage(d, pctx, *, plan_accepted_by_human):
             'plan review round budget is exhausted; use acceptance-context / accept-plan instead of switching provider')
     return {
         'resume_mode': 'normal',
+        'stage_resume': plan_stage_resume,
         'first_unfinished_stage': 'review_plan.plan_review',
         'active_scope': 'plan',
         'base_sha': rev,
@@ -290,7 +365,50 @@ def _inspect_code_review_or_fix_stage(
         first_stage = fix_stage
         req_stages = ['fix_code', 'code_review'] + extra_impl
     else:
+        blocker = arts['stage-blocker'] or {}
+        resume = arts['stage-resume'] or {}
+        blocked_fix = blocker.get('module') in (None, active_scope) and str(blocker.get('stage')).endswith('.fix_code')
+        resumed_fix = resume.get('module') == active_scope and resume.get('target') == 'fix_code'
+        require(not (blocked_fix or resumed_fix),
+                'restore the matching fix-receipt before switching provider for a pending fix')
         require(not observed_git['dirty'], dirty_review_msg)
+        # Stop diagnosis may describe a quota failure even when the review still needs a decision.
+        decision = sd.review_decision_state(
+            d, scope_ctx, head,
+            blocker=arts['stage-blocker'], resume=arts['stage-resume'], recovery=arts['recovery'],
+        )
+        require(not decision['blocker_decision_pending'],
+                'run resume-stage before switching review provider; use --note for unanswered decisions')
+        require(not decision['stale_review_instructions'],
+                'restore the original review scope and HEAD before switching review provider')
+        if decision['recovery_decision_pending']:
+            d.recovered_report()  # Only a valid replacement resolves the stopped receipt.
+        if decision['blocker_has_review_instructions']:
+            can_carry = (
+                bool(decision['answered_review_instructions'])
+                and str(blocker.get('stage') or '').endswith('.code_receipt')
+                and d.pending_review('code')
+                and not d.file_for('replacement').exists()
+            )
+            require(can_carry,
+                    'run resume-stage before switching review provider; use --note for unanswered decisions')
+            rev_obs = sd.observe_git_state(d, base=base_sha)
+            preserved_stage_resume = {
+                'schema_version': sd.SCHEMA_VERSION,
+                'target': 'code_review',
+                'resume_from': review_stage,
+                'module': active_scope,
+                'base': base_sha,
+                'head': head,
+                'worktree_digest': sd.worktree_digest(d, rev_obs),
+                'dirty': rev_obs['dirty'],
+                'commits_ahead': rev_obs['commits_ahead'],
+                'changed_paths': rev_obs['changed_paths'],
+                'prior_blocker': None,
+                **sd.project_instructions(decision['answered_review_instructions']),
+            }
+        else:
+            preserved_stage_resume = sd.matching_stage_resume(d, scope_ctx, 'code_review')
         patch_digest = compute_authoritative_patch_digest(d, base_sha, head)
         first_stage = review_stage
         req_stages = ['code_review', 'fix_code'] + extra_impl
@@ -348,6 +466,11 @@ def _inspect_final_stage(d, pctx, *, groups, scopes, resolved, part_base):
         not observed_git['protected_paths'],
         f'protected paths modified in worktree: {", ".join(observed_git["protected_paths"])}',
     )
+    d._require_inherited_verification(scope_ctx, head, verification)
+    if head != last_boundary:
+        verification = resolve_final_findings_verification(
+            artifacts, 'final-plan', base_sha, head, verification,
+        )
     clean_art = lr.read_artifact(artifacts, 'clean', required=False)
     require(clean_art != ['final-plan', base_sha, head],
             'final-plan review already has a clean receipt at HEAD; resume to finish')
@@ -376,74 +499,6 @@ def _inspect_final_stage(d, pctx, *, groups, scopes, resolved, part_base):
         'verification': verification,
         **review_state,
     }
-
-
-SIMPLIFY_ARTIFACTS = ('impl-handoff', 'impl-verified', 'simplify-screen', 'simplify')
-
-
-def simplify_fields(record):
-    return {key: record[key] for name in SIMPLIFY_ARTIFACTS
-            if (key := name.replace('-', '_')) in record}
-
-
-def seed_simplify(d, record):
-    for key, value in simplify_fields(record).items():
-        d.store(key.replace('_', '-'), value)
-
-
-def read_simplify_evidence(d, artifacts, scope, base, head, implemented, verification, *, review):
-    """Validate the original checkpoint even when later fixes advanced the review HEAD."""
-    fields = {}
-    for name in SIMPLIFY_ARTIFACTS:
-        value = lr.read_artifact(artifacts, name, required=False)
-        if value is not None:
-            fields[name.replace('-', '_')] = value
-    if not fields:  # Legacy parent, or implementation has not finished yet.
-        return {}
-
-    handoff = fields.get('impl_handoff')
-    require(isinstance(handoff, dict), 'missing implementation checkpoint handoff')
-    impl = handoff.get('impl_head')
-    require(isinstance(impl, str) and REV_RE.fullmatch(impl) and impl != base
-            and fields.get('impl_verified') == [scope, base, impl],
-            'missing or mismatched implementation checkpoint; inspect stage-status and run resume-stage')
-    require(isinstance(implemented, list) and len(implemented) == 2 and implemented[0] == scope
-            and isinstance(implemented[1], list) and all(isinstance(s, str) for s in implemented[1])
-            and d.pm.saved_verification(verification, scope, base, head if review else impl),
-            'implementation checkpoint lacks matching skills or verification')
-    lr.require_approved_ancestor(d, base, impl)
-    effective = handoff.get('effective_base')
-    require(isinstance(effective, str) and REV_RE.fullmatch(effective)
-            and isinstance(handoff.get('proof_tests'), list)
-            and isinstance(handoff.get('settled_decision_conflicts'), list)
-            and all(isinstance(c, dict) and c.get('routing') == 'proceeded-and-flagged'
-                    for c in handoff['settled_decision_conflicts']), 'invalid implementation handoff')
-    if effective != base:
-        lr.require_approved_ancestor(d, base, effective)
-        lr.require_approved_ancestor(d, effective, impl)
-    for key in ('impl_handoff', 'simplify_screen', 'simplify'):
-        if key in fields:
-            doc = fields[key]
-            require(isinstance(doc, dict) and (doc.get('scope'), doc.get('base'), doc.get('impl_head'))
-                    == (scope, base, impl), f'mismatched {key} checkpoint')
-    screen = fields.get('simplify_screen')
-    if screen is not None:
-        require(screen.get('action') in ('run', 'skip'), 'invalid simplify screen')
-    outcome = fields.get('simplify')
-    if review:
-        require(screen is not None and outcome is not None, 'incomplete simplify checkpoint for review')
-        result = outcome.get('head')
-        status = outcome.get('status')
-        require(isinstance(result, str) and REV_RE.fullmatch(result)
-                and status in ('skipped', 'no_op', 'applied', 'skipped_by_human')
-                and (status == 'applied') == (result != impl), 'invalid simplify outcome')
-        lr.require_approved_ancestor(d, impl, result)
-        lr.require_approved_ancestor(d, result, head)
-    else:
-        require(outcome is None and (screen is None or screen.get('pending_receipt') is None),
-                'pending simplify gate; inspect stage-status and run resume-stage before switching provider')
-        lr.require_approved_ancestor(d, impl, head)
-    return fields
 
 
 def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, resolved, part_base, idx):
@@ -492,6 +547,18 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
             f'module {active_scope} already has a clean review at HEAD; resume to advance')
 
     review = verified == [active_scope, base_sha, head]
+    if review:
+        d._require_inherited_verification(scope_ctx, head, verification)
+        code_commit = lr.read_artifact(artifacts, 'code-commit', required=False)
+        if (isinstance(code_commit, dict) and code_commit.get('result') == 'again'
+                and (code_commit.get('scope'), code_commit.get('base')) == (active_scope, base_sha)
+                and 'prepare' not in code_commit and 'verification' in code_commit
+                and code_commit.get('parent') != head
+                and d.git('show', '--no-show-signature', '-s', '--format=%P%n%T', head).splitlines()
+                == [code_commit.get('parent'), code_commit.get('tree')]):
+            verification = resolve_final_findings_verification(
+                artifacts, active_scope, base_sha, head, verification, code_commit=code_commit,
+            )
     evidence = {} if transitioned else read_simplify_evidence(
         d, artifacts, active_scope, base_sha, head, implemented, verification, review=review,
     )
@@ -529,19 +596,26 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
     require(not observed_git['protected_paths'],
             f'protected paths modified in worktree: {", ".join(observed_git["protected_paths"])}')
     require(not evidence or verified is None, 'stale verified marker disagrees with simplify checkpoint')
-    target = 'simplify' if evidence else 'implement'
-    blocker = arts['stage-blocker']
-    require(blocker is None or isinstance(blocker, dict), 'invalid stage blocker')
-    if blocker is not None and blocker.get('module') not in (None, active_scope):
-        blocker = None
-    if blocker is not None:
-        require(blocker.get('stage') == f'modules.{target}'
-                and blocker.get('category') not in ('verification_failed', 'human_decision_required', 'unknown_state')
-                and isinstance(blocker.get('retry_policy'), dict) and blocker['retry_policy'].get('safe_to_retry') is True,
-                'blocked module; inspect stage-status and run resume-stage before switching provider')
-        sd.check_blocking_before_stage(d, scope_ctx, stage_prefix=f'modules.{target}')
+    reconcile_evidence = {} if (transitioned or evidence) else read_reconcile_evidence(
+        d, artifacts, active_scope, base_sha, head,
+    )
+    if evidence:
+        target = 'simplify'
+        required_head_stage = 'simplify'
+    elif reconcile_evidence:
+        require(sd.matching_stage_resume(d, scope_ctx, 'implement') is None,
+                'interrupted reconciliation cleanup; run resume-stage --from implement before switching provider')
+        target = 'impl_reconcile'
+        required_head_stage = 'implement'
+    else:
+        target = 'implement'
+        required_head_stage = 'implement'
+    blocker = _validate_switchable_blocker(
+        d, arts['stage-blocker'], expected_stage=f'modules.{target}', scope_ctx=scope_ctx,
+        error_msg='blocked module; inspect stage-status and run resume-stage before switching provider',
+    )
     preserved_stage_resume = None if transitioned else sd.matching_stage_resume(d, scope_ctx, target)
-    if observed_git['dirty'] or (not evidence and head != base_sha):
+    if observed_git['dirty'] or (not evidence and not reconcile_evidence and head != base_sha):
         require(preserved_stage_resume is not None,
                 'dirty or uncertain module checkout; inspect with stage-status and run resume-stage before switching provider')
     current_budget = pctx['original_limits']['code_review']
@@ -554,8 +628,9 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
         'current_budget': current_budget,
         'used_rounds': 0,
         'remaining_rounds': current_budget,
-        'required_stages': [target, 'code_review', 'fix_code'],
+        'required_stages': [required_head_stage, 'code_review', 'fix_code'],
         **evidence,
+        **reconcile_evidence,
         'stage_blocker': blocker,
         'scope_ctx': scope_ctx,
         'verified': verified,
@@ -691,9 +766,9 @@ def _build_switch_preview(
         'remaining_rounds': stage_info['remaining_rounds'],
         'original_limits': original_limits, 'completed': completed, 'skipped': skipped,
         'module_evidence': {key: stage_info.get(key) for key in (
-            'scope_ctx', 'implemented', 'verification', 'verified', 'stage_resume', 'stage_blocker',
+            'scope_ctx', 'implemented', 'verification', 'verified', 'stage_resume', 'stage_blocker', 'fix_receipt',
         )},
-        **simplify_fields(stage_info),
+        **module_checkpoint_fields(stage_info),
         'requested_route': requested_route, 'resolved_route': preflight['resolved'],
         'peer_eligibility': peer_eligibility, 'evidence_reuse': evidence_reuse,
         'plan_accepted_by_human': plan_accepted_by_human,
@@ -875,13 +950,14 @@ def inspect_switch(
             'arts': {
                 'scope': scope_ctx, 'verified': verified, 'implemented': implemented,
                 'verification': verification, 'fix-receipt': fix_receipt_art,
-                'stage-resume': stage_resume_art, 'stage-blocker': stage_blocker_art,
+                'stage-resume': stage_resume_art, 'stage-blocker': stage_blocker_art, 'recovery': recovery_art,
                 'acceptance': acceptance_art, 'acceptance-commit': acceptance_commit_art,
                 'plan-commit': plan_commit_art,
             },
         }
         if partition is None:
             stage_info = _inspect_pre_partition_stage(d, pctx, plan_accepted_by_human=plan_accepted_by_human)
+            preserved_stage_resume = stage_info.get('stage_resume')
             reviewed_sha_for_sizing = stage_info['reviewed_sha_for_sizing']
             plan_accepted_by_human = stage_info['plan_accepted_by_human']
         else:
@@ -910,6 +986,11 @@ def inspect_switch(
             preserved_fix_receipt = stage_info['fix_receipt']
             preserved_stage_resume = stage_info['stage_resume']
 
+        lock = sd.fix_lock_state(d, fix_receipt_art)
+        if lock['locked']:
+            require(not lock['capture_pending'] and not lock['missing_snapshot']
+                    and preserved_fix_receipt is not None and 'non_test_snapshot' in preserved_fix_receipt,
+                    'pending evidence-only recovery; restore the original fix receipt and resume before switching provider')
         required = stage_info['required_stages']
         if 'implement' in required and d.simplify_config()['enabled']:
             required.insert(required.index('implement') + 1, 'simplify')
@@ -989,7 +1070,7 @@ def inspect_switch(
         'modules_state': modules_state, 'has_modules_state': has_modules_state,
         'fix_receipt': preserved_fix_receipt, 'stage_resume': preserved_stage_resume,
         'stage_blocker': stage_info.get('stage_blocker'),
-        **simplify_fields(stage_info),
+        **module_checkpoint_fields(stage_info),
         'partial_review': partial_for_state, 'evidence_old_route': evidence_old_route,
         'prior_resolved_count': prior_resolved_count,
         'reviewed_sha_for_sizing': reviewed_sha_for_sizing, 'attempt_binding': attempt_binding,

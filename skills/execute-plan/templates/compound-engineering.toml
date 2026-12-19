@@ -46,9 +46,20 @@ Record HEAD as receipt_head before committing leftovers. Accept simplified_throu
 (40 or 64 hex digits matching the repository object format; reject symbolic refs and abbreviations). Verify it names \
 a commit satisfying base <= simplified_through <= receipt_head by ancestry; otherwise report null. \
 Recheck staged, unstaged and untracked files. Verify and commit only leftovers from this invocation attributable to the active module. \
-Require a clean tree and a nonempty module diff. Return handoff with simplified_through, proof_tests (repo-relative paths \
-from verification_evidence for added, changed, characterization and unchanged tests relied on, not merely inspected; \
-use [] if incomplete), and settled_decision_conflicts with decision, evidence and routing (blocker or proceeded-and-flagged). \
+Require a clean tree and a nonempty module diff. For both implementation and reconciliation, compare ce-work's \
+verification_evidence with every active ref. Independently verify omitted non-behavioral units: record a grounded \
+behavior_changed=false entry per omitted unit with actual commands_run and an exception_reason explaining why behavior \
+did not change. Preserve worker observations; never invent historical results. If coverage cannot be established, \
+report the blocker. Map behavior_change and the completed verification_evidence into the \
+structured receipt (one entry per active unit/deliverable with target, behavior_changed, repo-relative paths in \
+existing_tests_inspected / tests_added_or_changed / tests_reused_unchanged, red_or_characterization when applicable, \
+concrete commands_run [{command, outcome, status}] (status in passed|failed|not_run; at least one passed for completed verification), and exception_reason when tests are deliberately exempted or code changes are \
+non-behavioral). During evidence-only reconciliation invoke ce-work with mode:return-to-caller on the exact same resolved \
+plan path so its idempotency check inspects base..prior_head, fills missing verification_evidence (or appends minimal missing \
+tests without rewriting existing commits or production code), and returns without reimplementing. Return handoff with \
+simplified_through, proof_tests (repo-relative paths from verification_evidence for added, changed, characterization and \
+unchanged tests relied on, not merely inspected; use [] if incomplete; only [A-Za-z0-9_./+-] paths become proof-test: tokens), and settled_decision_conflicts with decision, \
+evidence and routing (blocker or proceeded-and-flagged). \
 Block with environment_unavailable if the installed CE contract lacks the required capabilities. Do not run an outer \
 simplification here. Report actual skills from plugin.json, including ce-work and any Phase 2 ce-simplify-code use \
 even when its coverage SHA is invalid, as "compound-engineering <version> (<skill>)"."""

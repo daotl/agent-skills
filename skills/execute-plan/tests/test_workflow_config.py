@@ -308,6 +308,81 @@ class WorkflowOverrideIntegrationTest(unittest.TestCase):
         return dict(coverage_complete=True, findings=list(findings), blockers=[], summary='review summary',
                     skills=['reviewer 1.0'], missing_tasks=[], decisions=[], prerequisites=[])
 
+    def start_sizing(self):
+        d.git('checkout', '-qb', d.branch(self.plan, self.sha))
+        self.enterContext(patch.dict(os.environ, INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(d.HOME)))
+        d.init()
+        sha = d.begin('plan')
+        d.finish('plan', sha, d.review_receipt('plan', sha, self.report()))
+        return d.sizing_base(), {'modules': [dict(refs=['U1'], reason='unit', acceptance='works')]}
+
+    def interrupt_partition(self, rev, proposal):
+        store = d.store
+
+        def interrupt(key, value):
+            if key == 'partition':
+                raise OSError('lost partition result')
+            store(key, value)
+
+        with patch.object(d, 'store', interrupt), self.assertRaisesRegex(OSError, 'lost partition result'):
+            d.prepare(proposal, rev)
+        self.assertNotEqual(d.head(), rev)
+
+    def test_recorded_partition_exit_resumes_only_publication(self):
+        rev, proposal = self.start_sizing()
+        self.interrupt_partition(rev, proposal)
+        landed = d.head()
+        sd.record_stage_failure_cli(d, ['sizing.partition', '--exit-code', '130'])
+        with self.assertRaisesRegex(ValueError, 'resume blocked'):
+            d.sizing_route(rev)
+        status = sd.stage_status(d)
+        self.assertTrue(status['plan_review_completed'])
+        self.assertFalse(status['partition_completed'])
+        self.assertEqual(status['first_unverified_step'], 'size_modules')
+        ready = sd.prepare_stage_resume(d)
+        self.assertEqual((ready['resume_from'], ready['base'], ready['head']), ('size_modules', rev, landed))
+        self.assertEqual(d.sizing_base(), rev)
+        self.assertEqual(d.sizing_route(rev), 'partitioned')
+        self.assertEqual(d.load('partition')['partition_sha'], landed)
+        self.assertEqual(d.head(), landed)
+        self.assertEqual(sd.stage_status(d)['first_unverified_step'], 'modules.select')
+
+    def test_landed_partition_requires_decision_and_exact_head(self):
+        rev, proposal = self.start_sizing()
+        self.interrupt_partition(rev, proposal)
+        sd.record_stage_failure_cli(d, ['sizing.partition', '--category', 'human_decision_required',
+                                        '--question', 'Keep U1?'])
+        with self.assertRaisesRegex(ValueError, 'pending human decision'):
+            d.sizing_route(rev)
+        with self.assertRaisesRegex(ValueError, '--note'):
+            sd.prepare_stage_resume(d)
+        d.git('commit', '--allow-empty', '-qm', 'unrelated')
+        self.assertFalse(sd.stage_status(d)['plan_review_completed'])
+        with self.assertRaises(ValueError):
+            sd.prepare_stage_resume(d, resume_from='size_modules', note='Keep U1')
+        self.assertTrue(d.file_for('stage-blocker').exists())
+        self.assertFalse(d.file_for('partition').exists())
+
+    def test_prepare_rechecks_sizing_blocker_and_replays_prepared_partition(self):
+        rev, proposal = self.start_sizing()
+        for node, stage in (('sizing_context', 'size_modules'), ('size_modules', 'size_modules'),
+                            ('partition', 'partition'), ('sizing_route', 'partition')):
+            blocker = sd.record_stage_failure_cli(d, [f'sizing.{node}', '--category', 'human_decision_required',
+                                                      '--question', 'Keep U1?'])
+            self.assertEqual(blocker['stage'], stage)
+            for receipt in (proposal, '{'):
+                with self.assertRaisesRegex(ValueError, 'pending human decision'):
+                    d.prepare(receipt, rev)
+                self.assertFalse(d.file_for('partition-commit').exists())
+            sd.prepare_stage_resume(d, note='Keep U1')
+        self.assertIn('Keep U1', d.workflow_stage('size_modules'))
+        self.interrupt_partition(rev, proposal)
+        committed = d.head()
+        self.assertEqual(d.sizing_route(rev), 'partitioned')
+        self.assertEqual(d.head(), committed)
+        self.assertEqual(d.load('partition')['modules'], proposal['modules'])
+        self.assertFalse(d.file_for('stage-resume').exists())
+
     def test_rendered_bundled_workflow_passes_real_archon_validate(self):
         raw = (d.WORKFLOWS / wc.WORKFLOW_SUBPATH).read_text()
         rendered = wc.render_workflow_yaml(raw, {'plan_review': 4, 'code_review': 20, 'final_review': 12})

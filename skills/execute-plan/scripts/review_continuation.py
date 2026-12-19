@@ -22,7 +22,12 @@ import implement_context as ic
 from journal_commit import verify_committed_intent
 import linked_run as lr
 from plan_acceptance import run_identity, validate_git
-from provider_inspect import read_simplify_evidence, seed_simplify, simplify_fields
+from provider_checkpoint import (
+    read_simplify_evidence,
+    resolve_final_findings_verification,
+    seed_simplify,
+    simplify_fields,
+)
 import workflow_config as wc
 
 
@@ -314,17 +319,11 @@ def inspect_run(d, run_id, add_rounds):
     elif target_kind == 'final':
         implemented = None
 
-    verification = lr.read_artifact(artifacts, 'verification', required=False)
-    if verification is not None:
-        require(isinstance(verification, dict)
-                and verification.get('scope') == scope_name
-                and verification.get('base') == base_sha
-                and verification.get('sha') == head,
-                'parent verification artifact disagrees with verified HEAD')
-        if 'verification' in code_commit:
-            expected_v = {'scope': scope_name, 'base': base_sha, 'sha': head, **code_commit['verification']}
-            require(verification == expected_v,
-                    'parent verification artifact disagrees with last committed findings verification')
+    verification = resolve_final_findings_verification(
+        artifacts, scope_name, base_sha, head,
+        lr.read_artifact(artifacts, 'verification', required=False),
+        code_commit=code_commit,
+    )
 
     if stored_parent is not None and stored_parent.get('_kind') == 'continuation':
         same_continued_scope = (
@@ -572,6 +571,7 @@ def seed_continuation(d, plan, rev, cont_id):
             'new_total_budget': record['new_total_budget'],
             'original_limits': record['original_limits'],
             'has_modules_state': record['has_modules_state'],
+            'has_verification': record.get('verification') is not None,
             **lr.inherited_route_fields(record),
         })
     return str(plan)

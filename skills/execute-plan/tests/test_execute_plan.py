@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fixture_env import isolate_fixture_env
+from fixture_env import check_fixture_fix, finish_code, isolate_fixture_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d  # noqa: E402
@@ -355,7 +355,7 @@ class ExecutePlanTest(unittest.TestCase):
         reviewed = d.begin('code')
         d.git('mv', str(self.plan), 'proposal.md')
         with self.assertRaisesRegex(ValueError, 'protected'):
-            d.finish('code', reviewed, self.report(findings=['rename']))
+            finish_code(d, reviewed, self.report(findings=['rename']))
         self.assertEqual(d.head(), reviewed)
 
     def test_verifier_cannot_change_file_with_same_name(self):
@@ -376,7 +376,7 @@ class ExecutePlanTest(unittest.TestCase):
                         target.unlink()
                         target.symlink_to('elsewhere')
                 with patch.object(d, 'verify', side_effect=mutate), self.assertRaises(ValueError):
-                    d.finish('code', reviewed, self.report(findings=['fix']))
+                    finish_code(d, reviewed, self.report(findings=['fix']))
                 self.assertEqual(d.head(), reviewed)
                 self.assertFalse(Path('docs/dev/plans/feature-code-review.md').exists())
 
@@ -409,7 +409,7 @@ class ExecutePlanTest(unittest.TestCase):
         for name in names:
             Path(name).write_bytes(b'fixed\n')
         self.assertEqual(d.dirty(), set(names))
-        self.assertEqual(d.finish('code', reviewed, self.report(findings=['add files'])), 'again')
+        self.assertEqual(finish_code(d, reviewed, self.report(findings=['add files'])), 'again')
         self.assertFalse(d.dirty())
         self.assertTrue(set(names).issubset(d.cumulative()))
         self.assertEqual(d.review_action(d.begin('code'), self.report()), 'clean')
@@ -529,10 +529,10 @@ class ExecutePlanTest(unittest.TestCase):
         reviewed = d.begin('code')
         path = Path('feature.md')
         path.write_text('fix\n')
-        self.assertEqual(d.finish('code', reviewed, self.report(findings=['fix'], summary='first  \nsecond')), 'again')
+        self.assertEqual(finish_code(d, reviewed, self.report(findings=['fix'], summary='first  \nsecond')), 'again')
         path.write_text('remaining whitespace  \n')
         with self.assertRaises(d.subprocess.CalledProcessError):
-            d.finish('code', d.head(), self.report(findings=['fix whitespace']))
+            finish_code(d, d.head(), self.report(findings=['fix whitespace']))
         path.write_text('fix\n'); d.git('add', 'feature.md')
         self.assertEqual(d.review_action(d.begin('code'), self.report()), 'clean')
 
@@ -569,11 +569,11 @@ class ExecutePlanTest(unittest.TestCase):
         path = Path('new.md')
         path.write_bytes(b'bad  \n')
         with self.assertRaises(d.subprocess.CalledProcessError):
-            d.finish('code', reviewed, self.report(findings=['missing file']))
+            finish_code(d, reviewed, self.report(findings=['missing file']))
         self.assertEqual(d.head(), reviewed)
         self.assertFalse(d.code_journal().exists())
         path.write_bytes(b'good\n')
-        self.assertEqual(d.finish('code', reviewed, self.report(findings=['missing file'])), 'again')
+        self.assertEqual(finish_code(d, reviewed, self.report(findings=['missing file'])), 'again')
 
     def test_new_approval_can_repeat_finding_from_inherited_log(self):
         path = Path('feature.md')
@@ -591,7 +591,7 @@ class ExecutePlanTest(unittest.TestCase):
             d.select()
             reviewed = d.begin('code')
             path.write_text(f'fix {round_no}\n')
-            self.assertEqual(d.finish('code', reviewed, self.report(findings=['same issue'])), 'again')
+            self.assertEqual(finish_code(d, reviewed, self.report(findings=['same issue'])), 'again')
             self.assertEqual(d.finish('code', d.begin('code'), self.report()), 'clean')
         self.assertEqual(d.code_journal().read_text().count('- same issue'), 2)
 
@@ -605,7 +605,7 @@ class ExecutePlanTest(unittest.TestCase):
         path.write_text('index only\n'); d.git('add', 'feature.md')
         path.write_text('original\n')
         with self.assertRaisesRegex(ValueError, 'working.tree'):
-            d.finish('code', reviewed, self.report(findings=['fix']))
+            finish_code(d, reviewed, self.report(findings=['fix']))
         self.assertEqual(d.head(), reviewed)
         self.assertEqual(d.git('show', ':feature.md'), 'index only')
         self.assertFalse(Path('docs/dev/plans/feature-code-review.md').exists())
@@ -618,7 +618,7 @@ class ExecutePlanTest(unittest.TestCase):
             raise KeyboardInterrupt
 
         with patch.object(d, 'commit_review', side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
-            d.finish('code', reviewed, report)
+            finish_code(d, reviewed, report)
         return d.head()
 
     def test_replay_landed_code_fix_then_clean(self):
@@ -755,10 +755,12 @@ class ExecutePlanTest(unittest.TestCase):
         effective = d.review_receipt('code', sha, fresh)
         self.assertEqual(d.review_action(sha, effective), 'fix')
         path.write_text('fixed feature\n')
+        evidence = check_fixture_fix(d, sha, effective)
         before = d.git('write-tree')
+
         def rejected(report):
             with self.assertRaises(ValueError):
-                d.finish('code', sha, report)
+                d.finish('code', sha, report, evidence)
             self.assertEqual(d.head(), sha)
             self.assertEqual(d.git('write-tree'), before)
             self.assertFalse(d.code_journal().exists())
@@ -780,7 +782,7 @@ class ExecutePlanTest(unittest.TestCase):
         patch_path.unlink()
         rejected(effective)
         patch_path.write_bytes(expected)
-        self.assertEqual(d.finish('code', sha, effective), 'again')
+        self.assertEqual(d.finish('code', sha, effective, evidence), 'again')
         self.assertFalse(d.pending_review('code'))
 
     def test_invalid_implementation_skills_cannot_mark_verified(self):
@@ -813,7 +815,7 @@ class ExecutePlanTest(unittest.TestCase):
     def test_empty_module_after_fix_cannot_pass(self):
         path, reviewed = self.start_review()
         path.unlink()
-        d.finish('code', reviewed, self.report(findings=['remove feature']))
+        finish_code(d, reviewed, self.report(findings=['remove feature']))
         fixed = d.begin('code')
         with self.assertRaisesRegex(ValueError, 'empty implementation'):
             d.review_action(fixed, self.report())
@@ -841,7 +843,7 @@ class ExecutePlanTest(unittest.TestCase):
             d.review_action(reviewed, self.report())
             self.assertEqual(check.call_count, 1)
             reviewed = d.begin('code'); path.write_text('fixed\n')
-            d.finish('code', reviewed, self.report(findings=['change']))
+            finish_code(d, reviewed, self.report(findings=['change']))
             d.review_action(d.begin('code'), self.report())
             self.assertEqual(check.call_count, 2)
             d.store('scope', {'scope': 'final-plan', 'base': self.sha, 'plan': str(self.plan)})
@@ -854,7 +856,7 @@ class ExecutePlanTest(unittest.TestCase):
         hook = hooks / 'pre-commit'; hook.write_text('#!/bin/sh\nexit 1\n'); hook.chmod(0o755)
         path.write_text('working fix\n')
         with self.assertRaisesRegex(ValueError, 'git status'):
-            d.finish('code', reviewed, self.report(findings=['fix']))
+            finish_code(d, reviewed, self.report(findings=['fix']))
         self.assertEqual(d.head(), reviewed)
         self.assertEqual(path.read_text(), 'working fix\n')
         with self.assertRaises(ValueError):
@@ -863,10 +865,10 @@ class ExecutePlanTest(unittest.TestCase):
     def test_file_directory_replacements_round_trip(self):
         path, reviewed = self.start_review()
         path.unlink(); path.mkdir(); child = path / 'part.txt'; child.write_text('part\n')
-        self.assertEqual(d.finish('code', reviewed, self.report(findings=['split'])), 'again')
+        self.assertEqual(finish_code(d, reviewed, self.report(findings=['split'])), 'again')
         self.assertEqual(d.git('show', 'HEAD:feature/part.txt'), 'part')
         reviewed = d.begin('code'); child.unlink(); path.rmdir(); path.write_text('combined\n')
-        self.assertEqual(d.finish('code', reviewed, self.report(findings=['combine'])), 'again')
+        self.assertEqual(finish_code(d, reviewed, self.report(findings=['combine'])), 'again')
         self.assertEqual(d.git('show', 'HEAD:feature'), 'combined')
         self.assertFalse(d.dirty())
 
@@ -880,7 +882,7 @@ class ExecutePlanTest(unittest.TestCase):
         d.implemented({'status': 'complete', 'not_published': True, 'verification': 'fixture'})
         first = d.begin('code')
         Path('feature.md').write_text('fixed')
-        self.assertEqual(d.finish('code', first, self.report(findings=['fix'])), 'again')
+        self.assertEqual(finish_code(d, first, self.report(findings=['fix'])), 'again')
         self.assertEqual(d.finish('code', d.begin('code'), self.report()), 'clean')
         self.assertEqual(ctx['base'], partition_sha)
         self.assertEqual(d.advance('U1'), 'again')
@@ -912,7 +914,7 @@ class ExecutePlanTest(unittest.TestCase):
         self.assertNotIn('code-review.md', patch_path.read_text())
         self.assertNotIn('plan-modules.md', patch_path.read_text())
         Path('adapter.md').write_text('works with feature')
-        self.assertEqual(d.finish('code', reviewed, self.report(findings=['integration'])), 'again')
+        self.assertEqual(finish_code(d, reviewed, self.report(findings=['integration'])), 'again')
         self.assertEqual(d.finish('code', d.begin('code'), self.report()), 'clean')
         log = Path('docs/dev/plans/feature-code-review.md').read_text()
         self.assertEqual(log.count('## final-plan @'), 2)

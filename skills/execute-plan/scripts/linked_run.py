@@ -575,9 +575,9 @@ def validate_preserved_commits_and_config(d, plan, rev, part_base, current_base,
     code_log, mod_log = str(code_log_path), str(mod_log_path)
     allowed_prior_journals = {code_log, mod_log}
 
-    committed_paths = d.git_paths('diff', '--no-renames', '--name-only', '-z', part_base, head)
+    committed_paths = d.git_paths(*d.TREE_PATHS, part_base, head)
     if current_base and current_base != part_base:
-        committed_paths |= d.git_paths('diff', '--no-renames', '--name-only', '-z', current_base, head)
+        committed_paths |= d.git_paths(*d.TREE_PATHS, current_base, head)
     protected_hits = sorted(
         p for p in committed_paths
         if p not in allowed_prior_journals and wc.is_protected_path(p, plan_prefix, extra_globs, ce_config=d.CE_CONFIG)

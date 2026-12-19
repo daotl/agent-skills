@@ -9,6 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from fixture_env import finish_code
 from provider_switch_fixture import (
     JUMP_RUN,
     ROOT_RUN,
@@ -33,6 +34,66 @@ import workflow_config as wc
 
 
 class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
+    def _stopped_review(self, *, final=False):
+        self.enterContext(patch.dict(os.environ, self._init_parent_module()))
+        for unit in ('U1', 'U5,U2'):
+            d.select()
+            Path('feature.txt').write_text(unit)
+            d.git('add', 'feature.txt')
+            d.git('commit', '-qm', f'implement {unit}')
+            d.implemented(dict(status='complete', not_published=True, verification='ok', skills=['ce-work']))
+            if not final:
+                break
+            self.assertEqual(d.review_action(d.begin('code'), self._report()), 'clean')
+            d.advance(unit)
+        if final:
+            self.assertEqual(d.final_scope(), 'required')
+        reviewed = d.begin('code')
+        runs = {ROOT_RUN: self._archon_run(
+            ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
+            first_node='final_review.code_review' if final else 'modules.review_code.code_receipt',
+        )}
+        return runs, reviewed
+
+    def _review_switch_preview(self, runs):
+        return ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter,
+        )[0]
+
+    def test_review_switch_refuses_pending_receipt_decisions_not_quota_or_replacement(self):
+        runs, reviewed = self._stopped_review()
+        self.assertIsNotNone(self._review_switch_preview(runs)['token'])
+        with self.assertRaisesRegex(ValueError, 'review incomplete'):
+            d.review_receipt('code', reviewed, self._report(decisions=['Keep legacy mode?']))
+        with self.assertRaisesRegex(ValueError, 'supply-review|supply a fresh review'):
+            self._review_switch_preview(runs)
+        d.supply_review(d.recovery_context(), self._report(summary='Keep legacy mode; reviewed again'))
+        self.assertIsNotNone(self._review_switch_preview(runs)['token'])
+
+    def test_final_review_switch_requires_answer_and_seeds_it_in_child_prompt(self):
+        runs, reviewed = self._stopped_review(final=True)
+        sd.record_stage_failure_cli(d, ['final_review.code_review', '--question', 'Keep legacy mode?'])
+        with self.assertRaisesRegex(ValueError, 'resume-stage'):
+            self._review_switch_preview(runs)
+        sd.prepare_stage_resume(d, note='Keep it for v1')
+        sd.record_stage_failure_cli(d, ['final_review.code_review', '--reason', 'quota exhausted'])
+        with self.assertRaisesRegex(ValueError, 'resume-stage'):
+            self._review_switch_preview(runs)
+        sd.prepare_stage_resume(d)  # Reuse the recorded decision, not a second answer.
+        _, result, artifacts, runtime = self._exec_and_seed_switch(
+            runs, ROOT_RUN, SWITCH_CHILD_RUN, 'agy', 'gemini-4-neon-high', 'high',
+        )
+        with patch.dict(os.environ, ARTIFACTS_DIR=str(artifacts), INPUTS_HOME=str(runtime),
+                        INPUTS_SWITCH=result['switch_id']), patch.object(d, 'HOME', runtime):
+            self.assertEqual(d.final_scope(), 'required')
+            self.assertEqual(d.begin('code'), reviewed)
+            prompt = d.workflow_stage('code_review')
+            self.assertIn('Keep legacy mode?', prompt)
+            self.assertIn('Keep it for v1', prompt)
+            self.assertEqual(d.review_action(reviewed, d.review_receipt('code', reviewed, self._report())), 'clean')
+            self.assertFalse(d.file_for('stage-resume').exists())
+
     def test_u5_round16_quota_exhaustion_preserves_four_roles_runs_eight_and_fix_on_gemini_high(self):
         fx = self._setup_agentgateway_u5_round16()
         runs = {JUMP_RUN: fx['jump_run_doc']}
@@ -181,7 +242,7 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
             fix_prompt = d.workflow_stage('fix')
             self.assertIn('agy/gemini-4-neon-high', fix_prompt)
             Path('u5.txt').write_text('u5 v16 fixed by gemini high\n', encoding='utf-8')
-            self.assertEqual(d.finish('code', c_sha, r16_rep, 'fixed round 16 on Gemini High'), 'again')
+            self.assertEqual(finish_code(d, c_sha, r16_rep, 'fixed round 16 on Gemini High'), 'again')
 
             # Round 17 clean closes U5 — stale partial-review reuse instructions must NOT persist!
             r17_sha = d.begin('code')
@@ -730,7 +791,7 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
             self.assertEqual(Path('u1.txt').read_text(encoding='utf-8'), 'v0 partially fixed\n')
             # Complete the fix and run normal commit gate
             Path('u1.txt').write_text('v1 fully fixed\n', encoding='utf-8')
-            self.assertEqual(d.finish('code', c_sha, d.fix_receipt(), 'verified fix'), 'again')
+            self.assertEqual(finish_code(d, c_sha, d.fix_receipt(), 'verified fix'), 'again')
             # Next iteration reviews the new fix commit (not stuck in fix)
             self.assertEqual(d.code_route(), 'review')
 

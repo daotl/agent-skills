@@ -201,7 +201,7 @@ def inspect_jump(d, run_id, target_raw):
     )
 
     if target_kind == 'final':
-        net_code = d.git_paths('diff', '--name-only', '-z', part_base, head,
+        net_code = d.git_paths(*d.TREE_DIFF, '--name-only', '-z', part_base, head,
                                '--', '.', f':(exclude){code_log}', f':(exclude){mod_log}')
         require(bool(net_code),
                 'cannot jump to final-plan:review with no committed code changes since partition base')

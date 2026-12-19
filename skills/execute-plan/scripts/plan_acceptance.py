@@ -11,7 +11,7 @@ from provider_route import PEER_POLICY_REJECTION_REASONS
 
 
 PENDING = ('run', 'plan', 'startup', 'plan-round', 'plan-attempt', 'plan-start', 'recovery', 'replacement', 'plan-commit')
-DOWNSTREAM = ('partition-commit', 'partition', 'modules-state', 'scope', 'completed', 'skipped', 'jump', 'jump-commit', 'switch', 'impl-verified', 'impl-handoff', 'simplify-screen', 'simplify', 'implemented', 'verified', 'verification', 'clean', 'code-commit')
+DOWNSTREAM = ('partition-commit', 'partition', 'modules-state', 'scope', 'completed', 'skipped', 'jump', 'jump-commit', 'switch', 'impl-reconcile', 'impl-verified', 'impl-handoff', 'simplify-screen', 'simplify', 'implemented', 'verified', 'verification', 'fix-evidence', 'clean', 'code-commit')
 
 
 def has_downstream_artifacts(d, *, include_acceptance_commit=False):
@@ -117,12 +117,17 @@ def context(d, failure=None):
     validate_git(d)
     d.require(not has_downstream_artifacts(d, include_acceptance_commit=True), 'plan review is no longer active')
     artifacts, hashes = {}, {}
-    for key in PENDING:
+    for key in (*PENDING, 'stage-blocker'):
         p = d.file_for(key)
         d.require(not p.is_symlink() and (not p.exists() or p.is_file()), 'unsafe review artifact: ' + key)
         if p.is_file():
             data = p.read_bytes()
-            artifacts[key], hashes[key] = json.loads(data), digest(data)
+            parsed = json.loads(data)
+            if key == 'stage-blocker':
+                if not (isinstance(parsed, dict) and (parsed.get('module') in (None, 'plan')
+                        or str(parsed.get('stage') or '').startswith('review_plan.'))):
+                    continue
+            artifacts[key], hashes[key] = parsed, digest(data)
     identity = run_identity(d)
     d.require(artifacts.get('run') == identity and artifacts['plan'] == os.environ.get('INPUTS_PLAN', artifacts['plan']),
               'not the original new plan review run/worktree')
@@ -131,7 +136,7 @@ def context(d, failure=None):
     d.git('merge-base', '--is-ancestor', identity['rev'], head)
     plan = d.plan_path(identity['plan'])
     path = str(plan)
-    staged_paths = d.git_paths('--no-optional-locks', 'diff', '--cached', '--no-renames', '--name-only', '-z')
+    staged_paths = d.git_paths('--no-optional-locks', *d.STAGED_DIFF_PATHS)
     changes = staged_paths | d.inspected_changes()
     d.require(changes <= {path}, 'workspace changed outside the plan')
     round_ = artifacts.get('plan-round')
@@ -243,7 +248,7 @@ def context(d, failure=None):
     for _ in range(committed_rounds):
         parent, subject = d.git('show', '--no-show-signature', '-s', '--format=%P%n%s', rev).split('\n', 1)
         d.require(len(parent.split()) == 1 and subject == 'plan review (plan): apply findings' and
-                  d.git_paths('diff', '--no-renames', '--name-only', '-z', parent, rev) == {path, journal_path},
+                  d.git_paths(*d.TREE_PATHS, parent, rev) == {path, journal_path},
                   'unexpected commit in plan review history')
         rev = parent
     d.require(rev == identity['rev'], 'review history does not start at the approved revision')
@@ -266,6 +271,18 @@ def context(d, failure=None):
         for question in (earlier.get('report') or {}).get('decisions', []):
             questions[question] = earlier['snapshot']
     questions.update(dict.fromkeys((report or {}).get('decisions', []), snapshot))
+    plan_blocker = artifacts.get('stage-blocker')
+    if isinstance(plan_blocker, dict) and plan_blocker.get('category') == 'human_decision_required':
+        b_questions = [q for q in (plan_blocker.get('decision_questions') or []) if isinstance(q, str) and q.strip()]
+        if not b_questions and isinstance(plan_blocker.get('reason'), str) and plan_blocker['reason'].strip():
+            b_questions = [plan_blocker['reason'].strip()]
+        head_baseline = dict(raw_sha256=digest(old), decision_lines=decision_lines(d, old.decode()))
+        blocker_baseline = (
+            snapshot if isinstance(snapshot, dict) and 'decision_lines' in snapshot and 'raw_sha256' in snapshot
+            else head_baseline
+        )
+        for question in b_questions:
+            questions.setdefault(question, blocker_baseline)
     current = decision_answers(decision_lines(d, text), questions)
     for question, baseline in questions.items():
         answers = current[question]
