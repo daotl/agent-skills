@@ -435,6 +435,8 @@ def _recovery_summary(recovery):
             out['coverage_complete'] = report['coverage_complete']
         if isinstance(report.get('external_review'), dict):
             out['external_review'] = _bound_value(report['external_review'])
+        if isinstance(report.get('artifact_failure'), dict):
+            out['artifact_failure_class'] = _bound_value(report['artifact_failure'].get('failure_class'))
     return out
 
 
@@ -511,6 +513,31 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
                 'Ask the human the exact pending questions in decisions, apply any required changes, then run recovery-context + supply-review.',
                 f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
             ]
+        if kind == 'code' and not is_quota and 'review inputs changed; repeat recovery review' in node_error:
+            return [
+                'The replacement is stale. Capture a new recovery-context token. For the CE adapter run '
+                'fresh-review-artifacts <token>, then recapture the token before review. Otherwise repeat the '
+                'configured review. Use supply-review with the new complete report.',
+            ]
+        if kind == 'code' and not is_quota and recovery_active.get('ce_artifacts') and not recovery_active.get('patch_repair'):
+            return [
+                'Resolve prerequisites, then use recovery-context and resume-review-artifacts <token> for CE to '
+                'verify retained evidence and recover only missing reviewers. Use supply-review only with a complete report.',
+                f'Resume the same run with `archon workflow resume {run_id}` after the replacement passes.',
+            ]
+        if kind == 'code' and not is_quota:
+            if recovery_active.get('fresh_ce_run'):
+                return [
+                    'Capture the current recovery-context token. Finish the fresh CE review; use '
+                    'record-review-failure for another delivery failure or supply-review for a complete report.',
+                ]
+            report = recovery_active.get('report')
+            if recovery_active.get('patch_repair') or (isinstance(report, dict) and report.get('artifact_failure')):
+                return [
+                    'Resolve prerequisites and capture a recovery-context token. For CE run fresh-review-artifacts '
+                    '<token>, then recapture the token before review. Otherwise repeat the configured review. '
+                    'Use supply-review only with a complete report.',
+                ]
         if is_quota:
             return [
                 f'Provider quota appears exhausted during blocked review at `{stuck_node or "unknown"}`. Do not blindly retry the exhausted subscription or switch models without authorization.',

@@ -42,7 +42,7 @@ nodes:
           output_format: &review
             type: object
             additionalProperties: false
-            required: [coverage_complete, findings, blockers, missing_tasks, decisions, prerequisites, summary, skills, external_review, role_routes]
+            required: [coverage_complete, findings, blockers, missing_tasks, decisions, prerequisites, summary, skills, artifact_failure, external_review, role_routes]
             properties:
               coverage_complete: {type: boolean}
               findings: {type: array, items: {type: string}}
@@ -52,6 +52,13 @@ nodes:
               prerequisites: {type: array, items: {type: string}}
               summary: {type: string, minLength: 1}
               skills: {type: array, items: {type: string}}
+              artifact_failure:
+                type: [object, 'null']
+                additionalProperties: false
+                required: [status, reason]
+                properties:
+                  status: {type: string, enum: [failed]}
+                  reason: {type: string}
               external_review:
                 type: [object, 'null']
                 additionalProperties: false

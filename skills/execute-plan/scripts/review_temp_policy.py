@@ -339,6 +339,56 @@ def allowed_review_temp_roots(driver, env=None, *, primary_base=None):
     return inspect_review_temp_roots(driver, env=env, primary_base=primary_base)['roots']
 
 
+def private_run_identity(driver, run_dir):
+    """Recheck the approved root and private, direct child without following a run symlink."""
+    if not is_safe_review_temp_base(run_dir):
+        return None
+    path = Path(run_dir)
+    if path.name == '..' or path.parent not in map(Path, allowed_review_temp_roots(driver)):
+        return None
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        return None
+    return [st.st_dev, st.st_ino]
+
+
+def create_private_review_run(driver, *, previous_run=None):
+    """Prefer validated TMPDIR, trying an alternative first after a failed run."""
+    roots = [Path(root) for root in reversed(allowed_review_temp_roots(driver))]
+    if isinstance(previous_run, str):
+        roots.sort(key=lambda root: root == Path(previous_run).parent)
+    for root in roots:
+        try:
+            root.mkdir(mode=0o700, exist_ok=True)
+            fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+            try:
+                st = os.fstat(fd)
+                if st.st_uid != os.getuid() or st.st_mode & stat.S_IWOTH:
+                    continue
+                leaf = 'ce-code-review-' + os.urandom(16).hex()
+                os.mkdir(leaf, mode=0o700, dir_fd=fd)
+                # Linux propagates setgid from a shared temp root even for mode 0700.
+                if st.st_mode & stat.S_ISGID:
+                    child = os.open(leaf, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=fd)
+                    try:
+                        if os.fstat(child).st_mode & stat.S_ISGID:
+                            os.fchmod(child, 0o700)
+                    finally:
+                        os.close(child)
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+        run_dir = str(root / leaf)
+        identity = private_run_identity(driver, run_dir)
+        if identity is not None:
+            return run_dir, identity
+    return None
+
+
 def review_temp_dir_note(driver, name, env=None, *, primary_base=None):
     """Render the out-of-worktree CE temporary review directory policy note for workflow_stage."""
     worktree_rule = (
@@ -379,5 +429,7 @@ def review_temp_dir_note(driver, name, env=None, *, primary_base=None):
         f'\nOut-of-worktree CE temporary review directory policy: {worktree_rule}, and external peer '
         'read-only permissions are never loosened on permission denial. Temporary review artifacts for '
         'Compound Engineering review skills are permitted ONLY outside the repository worktree under '
-        f'user-owned, non-symlink directories: {formatted} ({scope_detail}).'
+        f'user-owned, non-symlink directories: {formatted} ({scope_detail}). '
+        'Validation checks the parent driver environment only; it neither grants nor guarantees access '
+        'to the review orchestrator and does not guarantee child reviewer write access.'
     )

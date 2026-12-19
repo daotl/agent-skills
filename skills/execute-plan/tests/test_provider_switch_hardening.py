@@ -128,7 +128,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
         review_schema_block = wf_text[block_start:block_end]
         self.assertIn('additionalProperties: false', review_schema_block)
         self.assertIn(
-            'required: [coverage_complete, findings, blockers, missing_tasks, decisions, prerequisites, summary, skills, external_review, role_routes]',
+            'required: [coverage_complete, findings, blockers, missing_tasks, decisions, prerequisites, summary, skills, artifact_failure, external_review, role_routes]',
             review_schema_block,
         )
         rr_start = review_schema_block.index('role_routes:')

@@ -84,6 +84,46 @@ class RunWatchUnitTests(unittest.TestCase):
             return run
         return rw.inspect_run(RUN_ID, wait_event=wait_event, archon_fn=fake_archon)
 
+    def test_code_artifact_recovery_keeps_peer_outcome_separate(self):
+        run, artifacts = _make_run_record(
+            self.tmp, status='failed', first_failed_node='modules.review_code.code_receipt',
+            node_error='blocked review: inspect recovery artifact and supply a fresh review',
+        )
+        (artifacts / 'execute-plan-recovery.json').write_text(json.dumps({
+            'kind': 'code', 'scope': {'scope': 'U1'}, 'ce_artifacts': {'scope_id': 'bound'},
+            'report': {'artifact_failure': {'failure_class': 'artifact_incomplete'},
+                       'external_review': {'status': 'completed', 'usable_receipt': True}},
+        }), encoding='utf-8')
+        out = self._inspect(run)
+        details = out['technical_details']['recovery']
+        self.assertEqual(details['artifact_failure_class'], 'artifact_incomplete')
+        self.assertEqual(details['external_review']['status'], 'completed')
+        self.assertIn('resume-review-artifacts', out['recovery_options'][0])
+
+    def test_nonselective_ce_guidance_distinguishes_new_and_active_runs(self):
+        for change, command in [
+            ({'report': {'artifact_failure': {'failure_class': 'artifact_write_denied'}}}, 'fresh-review-artifacts'),
+            ({'patch_repair': 'new'}, 'fresh-review-artifacts'),
+            ({'fresh_ce_run': {'scope_id': 'active'}}, 'record-review-failure'),
+        ]:
+            with self.subTest(change=change):
+                options = rw._failure_recovery_options(
+                    RUN_ID, 'modules.review_code.code_receipt', 'blocked review', None,
+                    recovery_active={'kind': 'code', **change}, stage_blocker_active=None, has_decisions=False,
+                )
+                self.assertIn(command, options[0])
+                self.assertIn('recovery-context', options[0])
+                self.assertIn('supply-review', options[0])
+
+    def test_stale_ce_replacement_guides_fresh_not_selective_review(self):
+        options = rw._failure_recovery_options(
+            RUN_ID, 'modules.review_code.code_receipt', 'review inputs changed; repeat recovery review', None,
+            recovery_active={'kind': 'code', 'ce_artifacts': {'scope_id': 'prior'}},
+            stage_blocker_active=None, has_decisions=False,
+        )
+        self.assertIn('fresh-review-artifacts', options[0])
+        self.assertNotIn('resume-review-artifacts', options[0])
+
     def test_plan_receipt_with_decisions_triages_as_human_decision_required(self):
         questions = ['  Preserve legacy /v1\tflag? ', 'Use exponential backoff?']
         run, artifacts = _make_run_record(

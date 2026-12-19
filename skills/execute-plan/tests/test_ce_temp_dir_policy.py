@@ -131,6 +131,7 @@ class CETempDirPolicyTest(unittest.TestCase):
             (code_stage, 'the repository worktree remains strictly read-only'),
         ):
             self.assertIn(expected_rule, stage_text)
+            self.assertIn('does not guarantee child reviewer write access', stage_text)
             self.assertIn(f'{self.fake_tmp}/compound-engineering-{uid}/', stage_text)
             self.assertIn(f'{self.alt_tmpdir}/compound-engineering-{uid}/', stage_text)
             self.assertIn('matching /tmp/compound-engineering-$(id -u)/ or $TMPDIR/compound-engineering-$(id -u)/', stage_text)
@@ -616,6 +617,220 @@ class CETempDirPolicyTest(unittest.TestCase):
 
         receipt = d.review_receipt('code', sha, self._report())
         self.assertEqual(d.review_action(sha, receipt), 'clean')
+
+    def test_rerender_keeps_original_binding_and_never_restarts_populated_run(self):
+        self._start_code_review()
+        self.enterContext(patch.object(rtp, 'PRIMARY_TEMP_BASE', str(self.fake_tmp)))
+        initial = d.workflow_stage('code_review')
+        binding = d.load('review-patch')['ce_artifacts']
+        self.assertEqual(initial, d.workflow_stage('code_review'))
+        retained = Path(binding['run_dir']) / 'reviewer.json'
+        retained.write_text('evidence')
+        with self.assertRaisesRegex(ValueError, 'not empty'):
+            d.workflow_stage('code_review')
+        self.assertEqual(d.load('review-patch')['ce_artifacts'], binding)
+        self.assertEqual(retained.read_text(), 'evidence')
+
+    def test_no_retry_binding_without_valid_ce_missing_list(self):
+        sha = self._start_code_review()
+        self.enterContext(patch.object(rtp, 'PRIMARY_TEMP_BASE', str(self.fake_tmp)))
+        d.workflow_stage('code_review')
+        with self.assertRaisesRegex(ValueError, 'artifact_write_denied'):
+            d.review_receipt('code', sha, {'status': 'failed', 'reason': 'artifact_write_denied'})
+        self.assertNotIn('ce_artifacts', d.load('recovery'))
+        with self.assertRaisesRegex(ValueError, 'fresh review required'):
+            d.resume_review_artifacts(d.recovery_context())
+
+    def test_selective_ce_artifact_recovery_is_bound_to_original_review(self):
+        sha = self._start_code_review()
+        self.enterContext(patch.object(rtp, 'PRIMARY_TEMP_BASE', str(self.repo)))
+        self.enterContext(patch.dict(os.environ, TMPDIR=str(self.fake_tmp)))
+        prompt = d.workflow_stage('code_review')
+        binding = d.load('review-patch')['ce_artifacts']
+        run = Path(binding['run_dir'])
+        self.assertTrue(run.is_relative_to(self.fake_tmp / f'compound-engineering-{os.getuid()}'))
+        self.assertEqual(stat.S_IMODE(run.stat().st_mode), 0o700)
+        self.assertIn(f'run_dir:{run}', prompt)
+        self.assertIn('artifact_delivery:auto', prompt)
+        self.assertIn(f"scope_id:{binding['scope_id']}", prompt)
+        self.assertEqual(list(run.iterdir()), [])
+        retained = run / 'performance.json'
+        retained.write_text('retained')
+        wire = {'status': 'failed', 'reason': 'artifact_incomplete missing_reviewers=correctness,security'}
+        report = self._report(artifact_failure=wire, coverage_complete=False, missing_tasks=['correctness', 'security'],
+                              external_review={'status': 'completed', 'usable_receipt': True})
+        with self.assertRaisesRegex(ValueError, 'artifact_incomplete'):
+            d.review_receipt('code', sha, report)
+        saved = d.load('recovery')['report']
+        self.assertEqual(saved['artifact_failure'], dict(binding, failure_class='artifact_incomplete',
+                                                         missing_reviewers=['correctness', 'security']))
+        self.assertEqual(saved['external_review'], report['external_review'])
+        token = d.recovery_context()
+        with self.assertRaisesRegex(ValueError, 'blocked review'):
+            d.workflow_stage('code_review')
+        resume = subprocess.check_output(
+            [sys.executable, '-B', d.__file__, 'resume-review-artifacts', token], text=True,
+        )
+        self.assertIn('retry_reviewers:correctness,security', resume)
+        self.assertNotIn('retry_reviewers:performance', resume)
+        for key in ('base', 'patch_file', 'patch_sha256', 'reviewed_head'):
+            self.assertIn(d._format_review_token(key, d.load('review-patch')[key]), resume)
+        self.assertIn(f"scope_id:{binding['scope_id']}", resume)
+        self.assertIn(f'run_dir:{run}', resume)
+        self.assertEqual(retained.read_text(), 'retained')
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            d.resume_review_artifacts('stale')
+        original = run.rename(run.with_name('original'))
+        run.symlink_to(original)
+        with self.assertRaisesRegex(ValueError, 'unsafe|changed'):
+            d.resume_review_artifacts(token)
+        run.unlink()
+        original.rename(run)
+        d.supply_review(token, self._report(artifact_failure=None))
+        self.assertIn('Recovery replay', d.workflow_stage('code_review'))
+        self.assertEqual(d.dirty(), set())
+
+    def test_artifact_retry_rejects_wrong_identity_unsafe_ids_and_repaired_patch(self):
+        sha = self._start_code_review()
+        self.enterContext(patch.object(rtp, 'PRIMARY_TEMP_BASE', str(self.fake_tmp)))
+        d.workflow_stage('code_review')
+        binding = d.load('review-patch')['ce_artifacts']
+        failure = dict(binding, failure_class='artifact_write_denied', missing_reviewers=['security'])
+        with self.assertRaisesRegex(ValueError, 'artifact_write_denied'):
+            d.review_receipt('code', sha, '{"status":"failed","reason":"artifact_write_denied missing_reviewers=security"}')
+        record = d.load('recovery')
+        self.assertEqual(record['report']['artifact_failure'], failure)
+        for change in ({'run_dir': str(self.repo)}, {'scope_id': 'wrong'}, {'missing_reviewers': []},
+                       {'missing_reviewers': ['security', 'security']}, {'missing_reviewers': ['a run_dir:/tmp']}):
+            with self.subTest(change=change):
+                d.store('recovery', dict(record, report=self._report(artifact_failure={**failure, **change})))
+                with self.assertRaisesRegex(ValueError, 'fresh review required'):
+                    d.resume_review_artifacts(d.recovery_context())
+        d.store('recovery', record)
+        d.recovery_context('repair-patch')
+        with self.assertRaisesRegex(ValueError, 'fresh review required'):
+            d.resume_review_artifacts(d.recovery_context())
+
+    def test_no_safe_root_or_custom_method_never_dispatches_ce_run(self):
+        self._start_code_review()
+        with patch.object(rtp, 'PRIMARY_TEMP_BASE', str(self.repo)), patch.dict(os.environ, TMPDIR=str(self.repo)):
+            prompt = d.workflow_stage('code_review')
+            self.assertIn('No private CE run directory', prompt)
+            self.assertNotIn('run_dir:', prompt)
+        with patch.object(d, 'stage_adapter', return_value=None):
+            self.assertNotIn('artifact_delivery:auto', d.workflow_stage('code_review'))
+        self.assertNotIn('ce_artifacts', d.load('review-patch'))
+
+    def test_setgid_root_keeps_private_mode_and_rejects_parent(self):
+        self.enterContext(patch.object(rtp, 'PRIMARY_TEMP_BASE', str(self.fake_tmp)))
+        self.enterContext(patch.dict(os.environ, TMPDIR=''))
+        root = self.fake_tmp / f'compound-engineering-{os.getuid()}'
+        root.mkdir()
+        root.chmod(0o2700)
+        self.fake_tmp.chmod(0o700)
+        self.assertIsNone(rtp.private_run_identity(d, str(root / '..')))
+        run, _ = rtp.create_private_review_run(d)
+        self.assertEqual(stat.S_IMODE(Path(run).stat().st_mode), 0o700)
+
+    def _stopped_ce(self, missing='correctness,security'):
+        sha = self._start_code_review()
+        self.enterContext(patch.object(rtp, 'PRIMARY_TEMP_BASE', str(self.fake_tmp)))
+        d.workflow_stage('code_review')
+        reason = 'artifact_incomplete' + (' missing_reviewers=' + missing if missing else '')
+        with self.assertRaisesRegex(ValueError, 'artifact_incomplete'):
+            d.review_receipt('code', sha, self._report(
+                artifact_failure={'status': 'failed', 'reason': reason},
+                external_review={'status': 'completed', 'usable_receipt': True},
+            ))
+        return sha, d.recovery_context()
+
+    def test_denied_root_fresh_review_tries_other_validated_root(self):
+        sha = self._start_code_review()
+        self.enterContext(patch.object(rtp, 'PRIMARY_TEMP_BASE', str(self.fake_tmp)))
+        d.workflow_stage('code_review')
+        first = Path(d.load('review-patch')['ce_artifacts']['run_dir'])
+        self.assertTrue(first.is_relative_to(self.alt_tmpdir))
+        with self.assertRaisesRegex(ValueError, 'artifact_write_denied'):
+            d.review_receipt('code', sha, {'status': 'failed', 'reason': 'artifact_write_denied'})
+        d.fresh_review_artifacts(d.recovery_context())
+        second = Path(d.load('recovery')['fresh_ce_run']['run_dir'])
+        self.assertTrue(second.is_relative_to(self.fake_tmp))
+        self.assertTrue(first.is_dir())
+
+    def test_recovery_round_aborted_fresh_keeps_original_binding(self):
+        _, token = self._stopped_ce()
+        meta = d.load('review-patch')
+        with patch.object(d, '_review_stage', side_effect=ValueError('render failed')):
+            with self.assertRaisesRegex(ValueError, 'render failed'):
+                d.fresh_review_artifacts(token)
+        self.assertEqual(meta, d.load('review-patch'))
+        self.assertIn('retry_reviewers:correctness,security', d.resume_review_artifacts(token))
+
+    def test_non_ce_artifact_failure_defaults_to_null(self):
+        self.assertIn('artifact_failure=null', d.workflow_stage('plan_review'))
+        with patch.object(d, 'stage', return_value='Custom review'), patch.object(d, 'stage_adapter', return_value=None):
+            self.assertIn('artifact_failure=null', d.workflow_stage('code_review'))
+
+    def test_recovery_round_fresh_after_repair_preserves_evidence(self):
+        _, token = self._stopped_ce('')
+        old = Path(d.load('review-patch')['ce_artifacts']['run_dir']) / 'saved'
+        old.write_text('keep')
+        d.recovery_context('repair-patch')
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            d.fresh_review_artifacts(token)
+        before = d.recovery_context()
+        prompt = d.fresh_review_artifacts(before)
+        binding = d.load('recovery')['fresh_ce_run']
+        self.assertIn('run_dir:' + binding['run_dir'], prompt)
+        self.assertNotIn('retry_reviewers:', prompt)
+        self.assertNotEqual(before, d.recovery_context())
+        self.assertEqual(old.read_text(), 'keep')
+        d.record_review_failure(d.recovery_context(), {'status': 'failed', 'reason': 'artifact_incomplete missing_reviewers=security'})
+        self.assertIn('retry_reviewers:security', d.resume_review_artifacts(d.recovery_context()))
+
+    def test_recovery_round_narrows_only_with_current_token(self):
+        _, token = self._stopped_ce()
+        self.assertIn('retry_reviewers:correctness,security', d.resume_review_artifacts(token))
+        wire = {'status': 'failed', 'reason': 'artifact_incomplete missing_reviewers=security'}
+        with self.assertRaises(ValueError):
+            d.record_review_failure(token, self._report())
+        d.record_review_failure(token, self._report(artifact_failure=wire, external_review=None))
+        self.assertEqual(d.load('recovery')['report']['missing_tasks'], ['security'])
+        self.assertEqual(d.load('recovery')['report']['external_review']['status'], 'completed')
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            d.record_review_failure(token, wire)
+        new = d.recovery_context()
+        self.assertIn('retry_reviewers:security', d.resume_review_artifacts(new))
+        with self.assertRaises(ValueError):
+            d.record_review_failure(new, dict(wire, reason='artifact_incomplete missing_reviewers=other'))
+        self.assertFalse(d.file_for('replacement').exists())
+        d.supply_review(new, self._report())
+        with self.assertRaises(ValueError):
+            d.fresh_review_artifacts(new)
+
+    def test_recovery_round_replay_failure_preserves_history(self):
+        sha, token = self._stopped_ce()
+        d.supply_review(token, self._report())
+        wire = {'status': 'failed', 'reason': 'artifact_write_denied missing_reviewers=security'}
+        with self.assertRaisesRegex(ValueError, 'artifact_write_denied'):
+            d.review_receipt('code', sha, self._report(artifact_failure=wire))
+        record = d.load('recovery')
+        self.assertEqual(record['history'][-1]['replacement']['token'], token)
+        self.assertFalse(d.file_for('replacement').exists())
+        self.assertIn('retry_reviewers:security', d.resume_review_artifacts(d.recovery_context()))
+
+    def test_recovery_round_stale_replacement_can_start_fresh(self):
+        _, token = self._stopped_ce()
+        d.supply_review(token, self._report())
+        self.plan.chmod(self.plan.stat().st_mode ^ 0o020)
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            d.recovered_report()
+        with self.assertRaisesRegex(ValueError, 'replacement'):
+            d.record_review_failure(d.recovery_context(), {'status': 'failed', 'reason': 'artifact_incomplete missing_reviewers=security'})
+        self.assertTrue(d.file_for('replacement').exists())
+        self.assertIn('run_dir:', d.fresh_review_artifacts(d.recovery_context()))
+        self.assertEqual(d.load('recovery')['history'][-1]['replacement']['token'], token)
+        self.assertFalse(d.file_for('replacement').exists())
 
     def test_recovery_replay_omits_temp_dir_policy_note(self):
         sha = self._start_code_review()

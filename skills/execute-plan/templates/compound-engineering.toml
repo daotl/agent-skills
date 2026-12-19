@@ -4,6 +4,7 @@
 
 [adapters]
 implement = "ce-work"
+code_review = "ce-code-review"
 
 [stages]
 plan_review = """
@@ -66,6 +67,13 @@ as "compound-engineering <version> (ce-simplify-code)" using plugin.json."""
 
 code_review = """
 Load the actual ce-code-review SKILL.md from the assistant's normally installed Compound Engineering skills. \
+Pass the driver's exact artifact_delivery, run_dir and scope_id arguments below. If unavailable, stop with a \
+prerequisite blocker; never invent a directory or widen permissions. CE owns artifact delivery and verification. \
+For unresolved delivery failures set coverage_complete=false, name missing tasks and blockers, and return \
+artifact_failure with the exact CE status and reason, e.g. {"status":"failed","reason":"artifact_incomplete \
+missing_reviewers=correctness,security"} (or artifact_write_denied). Otherwise return artifact_failure=null. \
+Keep external_review independent. Only the initial run requires an empty directory. On recovery, repeat all \
+original arguments and add the driver's retry_reviewers list; never empty or replace the retained run. \
 Run it with mode:agent base:<the base SHA in the scope file> patch_file:<patch_file from \
 execute-plan-review-patch.json> patch_sha256:<patch_sha256 from execute-plan-review-patch.json> \
 reviewed_head:<reviewed_head from execute-plan-review-patch.json> and scope:<scope_token from \

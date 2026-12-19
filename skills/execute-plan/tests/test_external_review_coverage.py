@@ -64,6 +64,15 @@ class ExternalReviewCoverageTest(unittest.TestCase):
                        'skills': ['compound-engineering 3.40.0 (ce-work)']})
         return path, d.begin('code')
 
+    def test_artifact_failure_blocks_even_with_complete_independent_peer(self):
+        peer = {'status': 'completed', 'usable_receipt': True}
+        for failure in ('artifact_write_denied', 'artifact_incomplete'):
+            with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, failure):
+                d.validate_report(self.report(external_review=peer, artifact_failure={'failure_class': failure}))
+        with self.assertRaisesRegex(ValueError, 'invalid artifact_failure'):
+            d.validate_report(self.report(artifact_failure={'failure_class': 'permission_denied'}))
+        self.assertEqual(d.canonical_report(self.report(artifact_failure=None)), self.report())
+
     def test_end_turn_exit_5_zero_chunks_cannot_be_marked_completed(self):
         _, sha = self.start_code_review()
         for bad_ext, pattern in [
@@ -326,6 +335,7 @@ class ExternalReviewCoverageTest(unittest.TestCase):
             if 'external_review' in props or 'usable_receipt' in props:
                 self.assertEqual(additional_props, 'false', f'missing additionalProperties: false on {list(props)}')
             self.assertEqual(set(req), set(props.keys()), f'strict-mode mismatch: required={req} properties={list(props)}')
+        self.assertIn('required: [status, reason]', wf_text)
         ext_schemas = [(req, props) for req, props, _ in objects if 'usable_receipt' in props]
         self.assertEqual(len(ext_schemas), 1)
         ext_req, ext_props = ext_schemas[0]
