@@ -24,6 +24,7 @@ import plan_markdown as pmd
 import plan_modules as pm
 import provider_route as pr
 import review_commits as rc
+import review_fixes as rf
 import review_temp_policy as rtp
 import stage_diagnostics as sd
 import stage_gates as stg
@@ -141,7 +142,7 @@ EXTERNAL_REVIEW_FIELDS = {
 EXTERNAL_REVIEW_STATUSES = ('completed', 'local_fallback', 'failed', 'not_run')
 EXTERNAL_REVIEW_FAILURE_CLASSES = (
     'none', 'permission_denied', 'schema_invalid', 'interrupted',
-    'timeout', 'auth_failed', 'quota_exhausted', 'transport_unavailable', 'other',
+    'timeout', 'auth_failed', 'quota_exhausted', 'transport_unavailable', 'preflight_unavailable', 'other',
 )
 LOCAL_FALLBACK_NOTE = '本地替代，未获独立跨模型回执'
 
@@ -856,7 +857,9 @@ def select():
                           or sd.matching_stage_resume(sys.modules[__name__], saved, 'impl_reconcile') is not None
                           or sd.matching_stage_resume(sys.modules[__name__], saved, 'simplify') is not None
                           or sd.matching_stage_resume(sys.modules[__name__], saved, 'fix_code') is not None)
-            if not has_resume:
+            if rf.has_output(sys.modules[__name__]):
+                rf.checked_output(sys.modules[__name__])
+            elif not has_resume:
                 require(not dirty(), 'dirty module start')
             git('merge-base', '--is-ancestor', base, 'HEAD')
             return saved
@@ -1236,6 +1239,11 @@ def _normalize_ce_failure(report, binding):
 
 
 def _archive_code_stop(record):
+    if key := rf.active(sys.modules[__name__]):
+        require(record.get('fresh_ce_run') and record.get('report') is None,
+                'cannot replace an authorized fix cycle')
+        rf.retire_checkpoint(sys.modules[__name__], key)
+        record['retired_fix'] = key
     previous = load('recovery')
     history = previous.pop('history', [])
     entry = {'recovery': previous}
@@ -1662,7 +1670,15 @@ def implemented(receipt, *, process=None):
 
 
 def check_fix(reviewed, raw_fix, *, process=None):
-    return stg.run_check_fix(sys.modules[__name__], reviewed, raw_fix, process=process)
+    driver = sys.modules[__name__]
+    if not rf.active(driver):
+        return stg.run_check_fix(driver, reviewed, raw_fix, process=process)
+    with review_writer():
+        require(rf.active(driver) and not file_for('stage-blocker').exists(),
+                'fix-only grant retired or blocked; inspect stage-status')
+        evidence = stg.run_check_fix(driver, reviewed, raw_fix, process=process, publish=False)
+        rf.seal(driver, evidence)
+        return evidence
 
 
 def resume_code_commit():
@@ -1695,11 +1711,15 @@ def fix_sha():
 
 
 def fix_receipt():
+    if rf.active(sys.modules[__name__]):
+        return rf.ready(sys.modules[__name__])
     return _matching_fix_receipt()['report']
 
 
 def code_route():
     require_branch()
+    if rf.has_output(sys.modules[__name__]):
+        return rf.resume_output(sys.modules[__name__])
     if file_for('scope').exists():
         ctx = load('scope')
         fix_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'fix_code')
@@ -1715,6 +1735,8 @@ def code_route():
             return 'clean'
     if file_for('scope').exists():
         sd.check_blocking_before_stage(sys.modules[__name__], load('scope'), stage_prefix='fix_code')
+    if rf.active(sys.modules[__name__]):
+        return review_action(head(), recovered_report())
     return 'review'
 
 
@@ -1736,6 +1758,9 @@ def implementation_route():
     require_branch()
     require_canonical_plan(load('partition')['reviewed_sha'])
     ctx = load('scope')
+    if rf.has_output(sys.modules[__name__]):
+        rf.checked_output(sys.modules[__name__])
+        return 'review'
     resume_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'implement')
     impl_reconcile_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'impl_reconcile')
     fix_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'fix_code')
@@ -1793,6 +1818,8 @@ def pending_review(kind):
 
 
 def recovered_report(*, allow_code_fixes=False):
+    if rf.active(sys.modules[__name__]):
+        return rf.replay(sys.modules[__name__], edits=allow_code_fixes)
     require(file_for('replacement').exists(), 'blocked review: inspect recovery artifact and supply a fresh review')
     replacement = load('replacement')
     require(replacement['token'] == recovery_context(allow_code_fixes=allow_code_fixes), 'review inputs changed; repeat recovery review')
@@ -1816,7 +1843,8 @@ def implement_input(adapter=None):
 
 def workflow_stage(name):
     if name in ('plan_review', 'code_review') and pending_review(name.split('_')[0]):
-        recovered_report()
+        if '_fix_authorization' in recovered_report():
+            raise ValueError('fix-only decision; resume via code-route, do not dispatch reviewers')
         return ('Recovery replay: a complete replacement review is already supplied. Do not edit, dispatch or '
                 'redo reviews. Return the supplied report from execute-plan-replacement.json in ARTIFACTS_DIR; '
                 'return its report field exactly. If a new blocker arises, report it instead; the gate will stop.')
@@ -1864,6 +1892,8 @@ def workflow_stage(name):
             require((fix_cp.get('prior_blocker') or {}).get('evidence_only_recovery'),
                     'missing evidence-only recovery context; run resume-stage --from fix')
             method = ic.format_fix_recovery_prompt(method, load('fix-receipt'))
+        if rf.active(sys.modules[__name__]):
+            method += rf.instructions(sys.modules[__name__])
         if fix_cp is not None:
             return method + sd.resume_prompt_note(fix_cp) + sw_note
         sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
@@ -2020,6 +2050,12 @@ def _supply_review(token, report):
     validate_report(report)
     used(report)
     replacement = {'token': token, 'report': report}
+    if pending_review('code'):
+        key = rf.decision_key(load('recovery'))
+        if key and file_for(key).exists():
+            # A strict full replacement can retire a stalled grant, never inherit it.
+            rf.retire_checkpoint(sys.modules[__name__], key)
+            replacement['supersedes'] = key
     if pending_review('plan') and file_for('run').exists():
         from plan_acceptance import receipt_snapshot
         replacement['snapshot'] = receipt_snapshot(sys.modules[__name__])
@@ -2082,6 +2118,8 @@ def review_receipt(kind, reviewed, report):
     if kind == 'code':
         require_canonical_plan(reviewed)
     recovered = recovered_report() if pending_review(kind) else None
+    if recovered and '_fix_authorization' in recovered:
+        return recovered  # Archon may restart directly at the failed receipt node.
     parsed_report, raw_text, parse_error = sd.parse_raw_receipt(report)
     if parse_error is not None:
         stage_name = 'review_plan.plan_receipt' if kind == 'plan' else (
@@ -2183,7 +2221,7 @@ def review_receipt(kind, reviewed, report):
 
 
 def validate_report(report, *, route_context=None):
-    require(isinstance(report, dict), 'invalid review receipt')
+    require(isinstance(report, dict) and '_fix_authorization' not in report, 'invalid review receipt')
     failure = report.get('artifact_failure')
     if failure is not None:
         require(isinstance(failure, dict) and failure.get('failure_class') in (
@@ -2225,13 +2263,14 @@ def review_action(reviewed, report):
             return result
     require(head() == reviewed and not dirty(), 'code review must be read-only; inspect the checkout')
     check_code_replacement(report)
-    findings, _ = validate_report(report)
+    findings = report['findings'] if rf.active(sys.modules[__name__]) else validate_report(report)[0]
     if findings:
         ctx = load('scope')
         _require_fix_resolved()
         file_for('fix-evidence').unlink(missing_ok=True)
         store('fix-receipt', {'scope': ctx['scope'], 'base': ctx['base'], 'sha': reviewed, 'report': report})
-        _clear_review_evidence(keep_review_patch=True)
+        if '_fix_authorization' not in report:
+            _clear_review_evidence(keep_review_patch=True)
         return 'fix'
     clear_fix_state()
     return finish('code', reviewed, report)
@@ -2404,7 +2443,13 @@ def finish(kind, reviewed, report, evidence=None):
         require(pending_review('plan') and report == recovered_report(),
                 'plan receipt differs from current recovery review')
     route_ctx = pr.preserved_pre_switch_fix_route_context(sys.modules[__name__], reviewed, report) if kind == 'code' else None
-    items, summary = validate_report(report, route_context=route_ctx)
+    partial = kind == 'code' and rf.active(sys.modules[__name__])
+    if partial:
+        check_code_replacement(report, allow_code_fixes=True)
+        audit_entry = rf.journal(sys.modules[__name__], evidence)
+        items, summary = report['findings'], report['summary']
+    else:
+        items, summary = validate_report(report, route_context=route_ctx)
     plan = Path(load('plan'))
     scope = 'plan' if kind == 'plan' else load('scope')['scope']
     path = plan.with_name(plan.stem + '-review.md') if kind == 'plan' else code_journal()
@@ -2474,6 +2519,8 @@ def finish(kind, reviewed, report, evidence=None):
             verification = stg.finalize_fix_verification(
                 sys.modules[__name__], reviewed, changes, saved_fe, fix_ev, saved_fix,
                 before_digest, verified_index, ran, evidence, prior_ev)
+            if partial:
+                rf.verified_tree(sys.modules[__name__], candidate)
         else:
             require(head() == reviewed and git('write-tree') == candidate and not git_paths('diff', '--name-only', '-z')
                     and not git_paths('ls-files', '--others', '--exclude-standard', '-z'),
@@ -2487,6 +2534,8 @@ def finish(kind, reviewed, report, evidence=None):
     history = path.read_text() if path.exists() else ''
     require('\n## ' + token + '\n' not in history, 'already recorded this review')
     entry = f'\n## {token}\n\n{summary}\n\n' + versions(kind, scope, report, prior_ev)
+    if partial:
+        entry += audit_entry
     if evidence:
         entry += f'Fix and verification: {evidence}\n\n'
     if kind == 'code' and items and fix_ev:
@@ -2546,6 +2595,8 @@ if __name__ == '__main__':
                 'recovery-test-path': ve.is_reconciliation_test,
                 'fix-sha': fix_sha,
                 'fix-receipt': fix_receipt,
+                'start-fix-edits': lambda token: rf.start(sys.modules[__name__], token),
+                'capture-fix-edits': lambda token: rf.capture(sys.modules[__name__], token),
                 'check-fix': lambda sha: check_fix(sha, sys.stdin.read()),
                 'stage-status': lambda: sd.stage_status(sys.modules[__name__]),
                 'resume-stage': lambda *argv: sd.resume_stage_cli(sys.modules[__name__], list(argv)),
@@ -2553,7 +2604,9 @@ if __name__ == '__main__':
                 'finish': lambda kind, sha, evidence=None: finish(kind, sha, None if kind == 'plan' and has_acceptance() else json.load(sys.stdin), evidence)}
     try:
         command = sys.argv[1]
-        if command in ('acceptance-context', 'accept-plan'):
+        if command in ('review-fix-context', 'authorize-review-fixes'):
+            value = rf.dispatch(command, *sys.argv[2:])
+        elif command in ('acceptance-context', 'accept-plan'):
             value = dispatch(command, *sys.argv[2:])
         elif command in ('continue-review-context', 'continue-review'):
             from review_continuation import dispatch as continue_dispatch

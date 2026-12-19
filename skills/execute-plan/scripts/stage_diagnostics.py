@@ -229,6 +229,7 @@ def stage_status(d):
         'active_blocker': active_blocker,
         'active_resume': active_resume,
         'pending_recovery': pending_recovery,
+        'review_fixes': d.rf.status(lambda k: d.file_for(k).exists(), d.rf.active(d)) if getattr(d, 'rf', None) else None,
         'impl_verified': optional_artifact(d, 'impl-verified'),
         'impl_reconcile': optional_artifact(d, 'impl-reconcile'),
         'simplify': optional_artifact(d, 'simplify'),

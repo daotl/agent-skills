@@ -140,6 +140,7 @@ def _preserve_fix_stage_state(
     if has_fix_decisions:
         require(preserved_stage_resume is not None,
                 'recorded fix decision in fix-evidence requires resume-stage --from fix before switching provider')
+    require('_fix_authorization' not in validated_fix['report'], 'fix-only authorization cannot cross provider switches')
     if validated_fix.get('pre_switch_review') is True:
         prior_route = validated_fix.get('review_route')
     elif isinstance(review_route, dict) and (review_route.get('provider') or review_route.get('model')):

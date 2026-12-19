@@ -744,6 +744,29 @@ class CETempDirPolicyTest(unittest.TestCase):
             ))
         return sha, d.recovery_context()
 
+    def test_partial_fix_stalled_ce_can_request_full_review(self):
+        import json
+        sha, recovery = self._stopped_ce()
+        roles = ['correctness', 'security']
+        report = self._report(coverage_complete=False, findings=['feature.txt: incorrect result'],
+                              missing_tasks=['external_peer'], artifact_failure=None,
+                              external_review=dict(status='failed', usable_receipt=False, message_chunks=0,
+                                                   failure_class='preflight_unavailable', failure_reason='unattested'),
+                              local_evidence=dict(recovery_token=recovery, required_roles=roles,
+                                                  completed_roles=roles, validated=True, severities=['P1']))
+        attempt = dict(run_id=d.load('run')['run_id'], round=1, limit=10)
+        raw = json.dumps(report)
+        token = d.rf.context(d, attempt, raw)['token']
+        d.rf.authorize(d, attempt, raw, token, 'fix now', 'human', 'pi')
+        with self.assertRaises(ValueError):
+            d.rf.context(d, attempt, raw + '\n')
+        self.assertEqual(d.code_route(), 'fix')
+        d.rf.start(d, token)
+        self.assertIn('Fresh review', d.fresh_review_artifacts(recovery))
+        self.assertFalse(d.rf.active(d))
+        self.assertFalse(d.file_for('fix-receipt').exists())
+        d.supply_review(d.recovery_context(), self._report())
+        self.assertEqual(d.review_action(sha, d.review_receipt('code', sha, self._report())), 'clean')
     def test_denied_root_fresh_review_tries_other_validated_root(self):
         sha = self._start_code_review()
         self.enterContext(patch.object(rtp, 'PRIMARY_TEMP_BASE', str(self.fake_tmp)))

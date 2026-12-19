@@ -9,6 +9,7 @@ import subprocess
 
 from acceptance_cli import GIT_OVERRIDES, absolute, require, validate_run_uuid
 import linked_run as lr
+import review_fixes as rf
 
 
 _RECONCILE_STAGES = frozenset({
@@ -646,6 +647,10 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
     try:
         recovery = _read_artifact_json(dir_fd, 'execute-plan-recovery.json', artifact_errors)
         replacement = _read_artifact_json(dir_fd, 'execute-plan-replacement.json', artifact_errors)
+        key = rf.decision_key(_as_dict(recovery))
+        decision = _read_artifact_json(dir_fd, f'execute-plan-{key}.json', artifact_errors) if key else None
+        fix_status = rf.status(lambda k: _read_artifact_json(
+            dir_fd, f'execute-plan-{k}.json', artifact_errors) is not None, key) if decision else None
         stage_blocker_doc = _read_artifact_json(dir_fd, 'execute-plan-stage-blocker.json', artifact_errors)
         scope_doc = _read_artifact_json(dir_fd, 'execute-plan-scope.json', artifact_errors)
         reconcile = {}
@@ -690,6 +695,11 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         'recovery_options': [],
         'requires_reattach': True,
     }
+    decision_ctx = _as_dict(_as_dict(decision).get('context'))
+    if (key and _as_dict(replacement).get('supersedes') != key
+            and _as_dict(decision_ctx.get('attempt')).get('run_id') == run_id
+            and all(decision.get(k) == v for k, v in rf.STATUS.items())):
+        base_result['review_fixes'] = fix_status
     if wait_event is not None:
         base_result['wait'] = _bound_value(wait_event)
     if worktree_missing:
@@ -885,6 +895,13 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         stage_blocker_active=active_blocker,
         has_decisions=bool(decisions),
     )
+    if 'review_fixes' in base_result and fix_status['phase'] in ('started', 'delivered'):
+        base_result['recovery_options'] = [
+            'Do not dispatch another fixer. Inspect the original fixer output and preserve edits. '
+            'Use check-fix only with its recorded delivery, or obtain a full review on the restored clean checkout.'
+        ]
+    elif 'review_fixes' in base_result and active_recovery and not active_blocker:
+        base_result['recovery_options'] = [f'Fix only; coverage incomplete. Resume with `archon workflow resume {run_id}`.']
     return base_result
 
 

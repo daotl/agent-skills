@@ -815,7 +815,7 @@ def fix_digest(result, reported):
     return hashlib.sha256(json.dumps([result, summary], sort_keys=True).encode()).hexdigest()
 
 
-def run_check_fix(d, reviewed, raw_fix, *, process=None):
+def run_check_fix(d, reviewed, raw_fix, *, process=None, publish=True):
     """Validate fix_code output, recording rich blocker diagnostics on failure or unstructured output."""
     d.require_branch()
     scope_ctx = d.load('scope')
@@ -940,8 +940,9 @@ def run_check_fix(d, reviewed, raw_fix, *, process=None):
                 updated = {**prior_fe, 'instructions': instructions}
                 d.store('fix-evidence', updated)
                 d.store('fix-receipt', {**saved, 'accepted_fix': fix_digest(updated, evidence)})
-            d.file_for('stage-resume').unlink(missing_ok=True)
-            sb.clear_active_blocker(d, resolution='fix_verified')
+            if publish:
+                d.file_for('stage-resume').unlink(missing_ok=True)
+                sb.clear_active_blocker(d, resolution='fix_verified')
             return evidence
         history = [saved[key] for key in ('prior_verification_evidence', 'latest_verification_evidence')
                    if saved.get(key)]
@@ -960,8 +961,9 @@ def run_check_fix(d, reviewed, raw_fix, *, process=None):
         }
         d.store('fix-evidence', result)
         d.store('fix-receipt', {**saved, 'accepted_fix': fix_digest(result, evidence)})
-        d.file_for('stage-resume').unlink(missing_ok=True)
-        sb.clear_active_blocker(d, resolution='fix_verified')
+        if publish:
+            d.file_for('stage-resume').unlink(missing_ok=True)
+            sb.clear_active_blocker(d, resolution='fix_verified')
         return evidence
 
     if completed:

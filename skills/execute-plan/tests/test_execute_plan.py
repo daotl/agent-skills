@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from pathlib import Path
@@ -745,6 +746,290 @@ class ExecutePlanTest(unittest.TestCase):
                 # Reset only scratch artifacts for the other ordinary-receipt case.
                 d.file_for('replacement').unlink()
                 d.file_for('recovery').unlink()
+
+    def partial_review(self):
+        path, sha = self.start_review()
+        scope = d.load('scope')
+        d.store('run', dict(run_id='fixture', rev=self.sha))
+        d.store('verified', [scope['scope'], scope['base'], sha])
+        d.store('verification', dict(scope=scope['scope'], base=scope['base'], sha=sha, driver=['git diff --check']))
+        with self.assertRaisesRegex(ValueError, 'recovery'):
+            d.review_receipt('code', sha, self.report(coverage_complete=False, missing_tasks=['local'],
+                artifact_failure=dict(status='failed', reason='artifact_incomplete missing_reviewers=local')))
+        report = self.report(coverage_complete=False, findings=[f'feature: fix issue {i}' for i in range(4)],
+                             blockers=[], missing_tasks=['external_peer'], prerequisites=['external_peer.preflight'],
+                             decisions=[], artifact_failure=None,
+                             external_review=dict(status='failed', usable_receipt=False, failure_class='transport_unavailable',
+                                                  failure_reason='host serving family unattested (pi)', message_chunks=0),
+                             local_evidence=dict(recovery_token=d.recovery_context(), required_roles=['local'],
+                                                 completed_roles=['local'], validated=True, severities=['P0','P1','P1','P2']))
+        return path, sha, report
+
+    def test_partial_fix_mixed_original_stop(self):
+        _, _, report = self.partial_review()
+        attempt = dict(run_id='fixture', round=1, limit=10)
+        rec = d.load('recovery')
+        for extra in (dict(blockers=['unknown']), dict(prerequisites=['restore database']),
+                      dict(external_review=dict(status='failed', usable_receipt=False, failure_class='other')),
+                      dict(artifact_failure=dict(failure_class='unknown')), dict(decisions=['choose behavior'])):
+            with self.subTest(extra=extra):
+                d.store('recovery', dict(rec, report=dict(rec['report'], **extra)))
+                report['local_evidence']['recovery_token'] = d.recovery_context()
+                with self.assertRaises(ValueError):
+                    d.rf.context(d, attempt, json.dumps(report))
+                self.assertFalse(d.rf.active(d))
+
+    def test_partial_fix_role_and_peer_policy(self):
+        import review_fixes as rf
+        _, sha, report = self.partial_review()
+        attempt = dict(run_id='fixture', round=1, limit=10)
+        meta = d.load('review-patch')
+        partial = dict(kind='code', scope=meta['scope'], base=meta['base'], head=sha,
+                       patch_sha256=meta['patch_sha256'])
+        for extra in (dict(review_policy=dict(require_independent_peer=True)), dict(roster=['local', 'tests'])):
+            d.store('partial-review', dict(partial, **extra))
+            with self.assertRaises(ValueError):
+                rf.context(d, attempt, json.dumps(report))
+        d.file_for('partial-review').unlink()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'policy.yaml'
+            cfg.write_text('"require_independent_peer": true\nstrict_independent_peer: false\n')
+            with patch.object(d.pr, 'Path', return_value=cfg):
+                self.assertTrue(d.pr._read_ce_peer_config()['require_independent_peer'])
+        rec = d.load('recovery')
+        for key in ('missing_tasks', 'history'):
+            if key == 'missing_tasks':
+                rec['report']['missing_tasks'] = ['tests', 'external_peer']
+            else:
+                rec['report']['missing_tasks'] = []
+                failure = dict(failure_class='artifact_incomplete', missing_reviewers=['tests'])
+                rec['history'] = [dict(recovery=dict(rec, report=dict(artifact_failure=failure)))]
+            d.store('recovery', rec)
+            report['local_evidence']['recovery_token'] = d.recovery_context()
+            with self.assertRaises(ValueError):
+                rf.context(d, attempt, json.dumps(report))
+
+    def test_partial_fix_rejections(self):
+        import review_fixes as rf
+        path, sha, report = self.partial_review()
+        attempt = dict(run_id='fixture', round=1, limit=10)
+        raw = json.dumps(report)
+        token = rf.context(d, attempt, raw)['token']
+        local = report['local_evidence']
+        for delta in (dict(findings=[]), dict(missing_tasks=['security']), dict(coverage_complete=True),
+                      dict(local_evidence=dict(local, validated=False)), dict(decisions=['product']),
+                      dict(prerequisites=['external_peer.preflight', 'unknown']), dict(blockers=['other']),
+                      dict(local_evidence=dict(local, completed_roles=[])), dict(artifact_failure={}),
+                      dict(external_review=dict(report['external_review'], failure_class='permission_denied'))):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                rf.validate(d, dict(report, **delta), local['recovery_token'])
+        def rejected():
+            with self.assertRaises(ValueError):
+                rf.authorize(d, attempt, raw, token, 'fix now', 'human', 'pi')
+            self.assertFalse(rf.active(d))
+        attempt['run_id'] = 'wrong'
+        rejected()
+        attempt['run_id'] = 'fixture'
+        with patch.object(d.pr, '_read_ce_peer_config', return_value=dict(require_independent_peer=True)):
+            rejected()
+        with patch.object(d, 'stage', return_value='different provider'):
+            rejected()
+        patch_file = d.review_patch_path()
+        old = patch_file.read_bytes()
+        patch_file.write_bytes(b'changed')
+        rejected()
+        patch_file.write_bytes(old)
+        path.write_text('unrelated')
+        rejected()
+        self.assertEqual(d.head(), sha)
+        self.assertFalse(d.file_for('fix-receipt').exists())
+
+    def test_partial_fix_full_replacement_retires_grant(self):
+        import review_fixes as rf
+        _, sha, report = self.partial_review()
+        attempt = dict(run_id='fixture', round=1, limit=10)
+        raw = json.dumps(report)
+        token = rf.context(d, attempt, raw)['token']
+        rf.authorize(d, attempt, raw, token, 'fix now', 'human', 'pi')
+        key = rf.active(d)
+        self.assertEqual(d.code_route(), 'fix')
+        stale = d.fix_receipt()
+        rf.start(d, token)
+        with self.assertRaises(ValueError):
+            d.check_fix(sha, dict(complete=False, evidence='no edits', blocker=None))
+        blocker = d.load('stage-blocker')
+        with self.assertRaises(ValueError):
+            d.check_fix(sha, dict(complete=True, evidence='no edits', blocker=None))
+        self.assertEqual(d.load('stage-blocker'), blocker)
+        d.sd.prepare_stage_resume(d, resume_from='fix', note='resolved')
+        full = self.report(missing_tasks=[], decisions=[], prerequisites=[])
+        d.supply_review(d.recovery_context(), full)
+        self.assertFalse(rf.active(d))
+        self.assertTrue(d.file_for(key).exists())
+        self.assertEqual(d.code_route(), 'review')
+        with self.assertRaises(ValueError):
+            d.review_action(sha, stale)
+        self.assertEqual(d.review_action(sha, d.review_receipt('code', sha, full)), 'clean')
+
+    def test_partial_fix_failed_verification(self):
+        import review_fixes as rf
+        import subprocess
+        path, sha, report = self.partial_review()
+        attempt = dict(run_id='fixture', round=1, limit=10)
+        raw = json.dumps(report)
+        token = rf.context(d, attempt, raw)['token']
+        rf.authorize(d, attempt, raw, token, 'fix now', 'human', 'pi')
+        recovered = d.review_receipt('code', sha, '{}')
+        self.assertEqual(d.review_action(sha, recovered), 'fix')
+        d.fix_receipt()
+        rf.start(d, token)
+        fix = json.dumps(dict(complete=True, evidence='verification', blocker=None))
+        with self.assertRaises(ValueError):
+            d.check_fix(sha, fix)
+        path.write_text('fix\n')
+        fix = dict(complete=True, evidence=rf.capture(d, token) + ' verification', blocker=None)
+        evidence = d.check_fix(sha, fix)
+        with patch.object(d, 'verify', side_effect=subprocess.CalledProcessError(1, 'tests')):
+            with self.assertRaises(subprocess.CalledProcessError):
+                d.finish('code', sha, recovered, evidence)
+        self.assertEqual(d.head(), sha)
+        self.assertTrue(rf.active(d))
+        self.assertFalse(d.code_journal().exists())
+        blocker = d.load('stage-blocker')
+        with self.assertRaises(ValueError):
+            d.check_fix(sha, dict(fix, evidence='wrong'))
+        self.assertEqual(d.load('stage-blocker'), blocker)
+        with self.assertRaises(ValueError):
+            d.fix_receipt()
+        d.sd.prepare_stage_resume(d, resume_from='fix', note='environment restored')
+        self.assertEqual(d.code_route(), 'again')
+        self.assertFalse(rf.active(d))
+
+    def test_partial_fix_cli(self):
+        import shutil
+        import subprocess
+        from uuid import uuid4
+        from plan_acceptance import run_identity
+        import review_fixes as rf
+
+        run_id = str(uuid4())
+        repo = Path.cwd()
+        work = self.out / 'work'
+        branch = d.git('branch', '--show-current')
+        d.git('switch', '--detach')
+        d.git('worktree', 'add', str(work), branch)
+        os.chdir(work)
+        root = self.out.resolve()
+        artifacts = root / 'artifacts/runs' / run_id
+        artifacts.mkdir(parents=True)
+        os.environ['ARTIFACTS_DIR'] = str(artifacts)
+        d.init()
+        _, _, report = self.partial_review()
+        identity = run_identity(d)
+        d.store('run', identity)
+        home = Path(identity['git_dir']) / 'execute-plan-runtime'
+        for name in ('assets', 'scripts', 'templates'):
+            shutil.copytree(d.HOME / name, home / name)
+        node = 'modules.review_code.code_receipt'
+        record = dict(run_id=run_id, status='failed', artifacts=dict(root=str(artifacts)), first_failed_node=node,
+                      nodes=[dict(node_id=n, state='failed', failure_kind='child_failed')
+                             for n in ('modules', 'modules.review_code')] + [dict(node_id=node, state='failed',
+                      error=f'error; recovery: {d.file_for("recovery")}; inspect the receipt')])
+        run = dict(id=run_id, status='failed', workflow_name='execute-plan', working_path=str(Path.cwd()),
+                   output_root=str(root), completed_at='2026-01-01T12:00:00Z', terminal_record=record, codebase_id='repo',
+                   metadata=dict(inputs=dict(home=str(home), plan=str(self.plan), rev=self.sha),
+                                 workflow_source=dict(origin=str(home / 'assets'))),
+                   loop_rounds=[dict(loop_group_path=[dict(groupId=g, iteration=1) for g in ('modules','review_code')])])
+        (root / 'workflow.json').write_text(json.dumps(run))
+        (root / 'project.json').write_text(json.dumps(dict(projects=[dict(id='repo', kind='repo', default_cwd=str(repo))])))
+        fake = root / 'archon'
+        fake.write_text('#!/bin/sh\ncat "$(dirname "$0")/$1.json"\n')
+        fake.chmod(0o755)
+        os.environ['PATH'] = str(root) + os.pathsep + os.environ['PATH']
+        receipt = root / 'partial.json'
+        receipt.write_text(json.dumps(report))
+        inspect = ['--run', run_id, '--receipt', str(receipt)]
+        ctx = rf.dispatch('review-fix-context', *inspect)
+        self.assertTrue(ctx['eligible'], ctx)
+        args = ['--run', run_id, '--context', ctx['token'], '--reason', 'fix now']
+        receipt.write_text(json.dumps(report) + '\n')
+        with self.assertRaisesRegex(ValueError, 'stale context'):
+            rf.dispatch('authorize-review-fixes', *args)
+        self.assertFalse(rf.active(d))
+        receipt.write_text(json.dumps(report))
+        cmd = [sys.executable, d.__file__, 'authorize-review-fixes', *args]
+        procs = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        for proc in procs:
+            stdout, stderr = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertEqual(json.loads(stdout), rf.STATUS)
+        self.assertEqual(d.load(rf.active(d))['audit']['authorized_by'], 'direct-human')
+        self.assertEqual(d.sd.stage_status(d)['review_fixes'], dict(rf.STATUS, phase='ready'))
+        (home / 'scripts/review_fixes.py').unlink()
+        self.assertIn('unsupported runtime', rf.dispatch('review-fix-context', *inspect)['reasons'][0])
+
+    def test_partial_fix_cycle(self):
+        import review_fixes as rf
+        path, sha, report = self.partial_review()
+        original = d.file_for('recovery').read_bytes()
+        with self.assertRaises(ValueError):
+            d.supply_review(d.recovery_context(), report)
+        attempt = dict(run_id='fixture', round=1, limit=10)
+        raw = json.dumps(report)
+        ctx = rf.context(d, attempt, raw)
+        self.assertEqual(ctx['counts']['P1'], 2)
+        rf.authorize(d, attempt, raw, ctx['token'], 'fix now', 'nex', 'pi')
+        self.assertEqual(d.implementation_route(), 'review')
+        self.assertEqual(d.code_route(), 'fix')
+        self.assertEqual(d.fix_sha(), sha)
+        effective = d.fix_receipt()
+        self.assertEqual(effective['findings'], report['findings'])
+        self.assertEqual(effective['external_review'], report['external_review'])
+        self.assertEqual(d.file_for('recovery').read_bytes(), original)
+        self.assertEqual(d.fix_receipt(), effective)
+        import shlex
+        import subprocess
+        method = d.workflow_stage('fix')
+        start, capture = [shlex.split(part) for part in method.split('`')[1::2] if '-fix-edits ' in part]
+        subprocess.run(start, check=True)
+        with self.assertRaises(ValueError):
+            rf.start(d, ctx['token'])
+        path.write_text('fixed feature\n')
+        with self.assertRaises(ValueError):
+            d.check_fix(sha, dict(complete=True, evidence='verified', blocker=None))
+        delivery = subprocess.check_output(capture, text=True).strip()
+        fix = dict(complete=True, evidence=delivery + ' verified', blocker=None)
+        unrelated = Path('unrelated')
+        unrelated.write_text('later')
+        with self.assertRaises(ValueError):
+            d.check_fix(sha, fix)
+        unrelated.unlink()
+        evidence = d.check_fix(sha, fix)
+        path.write_text('unrelated\n')
+        with self.assertRaises(ValueError):
+            d.finish('code', sha, effective, evidence)
+        path.write_text('fixed feature\n')
+        d.select()
+        self.assertEqual(d.implementation_route(), 'review')
+        with patch.object(d, 'committed_code_result', side_effect=InterruptedError('after commit')):
+            with self.assertRaises(InterruptedError):
+                d.code_route()
+        committed = d.head()
+        self.assertNotEqual(committed, sha)
+        self.assertEqual(d.implementation_route(), 'review')
+        self.assertEqual(d.head(), committed)
+        self.assertEqual(d.committed_code_result(), 'again')
+        self.assertFalse(d.file_for('clean').exists())
+        self.assertEqual(d.code_journal().read_text().count('authorized_for_fixes_only'), 1)
+        self.assertEqual(d.code_route(), 'review')
+        new_sha = d.begin('code')
+        with self.assertRaisesRegex(ValueError, 'recovery'):
+            d.review_receipt('code', new_sha, report)
+        with self.assertRaises(ValueError):
+            d.implementation_route()
+        full = self.report(missing_tasks=[], decisions=[], prerequisites=[])
+        d.supply_review(d.recovery_context(), full)
+        self.assertEqual(d.review_action(new_sha, d.review_receipt('code', new_sha, full)), 'clean')
 
     def test_recovered_code_finish_rechecks_evidence_before_staging(self):
         path, sha = self.start_review()

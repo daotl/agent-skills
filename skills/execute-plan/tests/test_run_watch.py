@@ -84,6 +84,22 @@ class RunWatchUnitTests(unittest.TestCase):
             return run
         return rw.inspect_run(RUN_ID, wait_event=wait_event, archon_fn=fake_archon)
 
+    def test_partial_fix_watch(self):
+        run, artifacts = _make_run_record(self.tmp, status='failed', first_failed_node='modules.review_code.code_receipt',
+                                          node_error='blocked review: inspect recovery artifact and supply a fresh review')
+        recovery = dict(kind='code', generation='a' * 32, scope=dict(scope='U1'), report={})
+        (artifacts / 'execute-plan-recovery.json').write_text(json.dumps(recovery))
+        key = rw.rf.decision_key(recovery)
+        decision = dict(context=dict(attempt=dict(run_id=RUN_ID)), **rw.rf.STATUS)
+        (artifacts / f'execute-plan-{key}.json').write_text(json.dumps(decision))
+        out = self._inspect(run)
+        self.assertFalse(out['review_fixes']['advance_allowed'])
+        self.assertEqual(out['review_fixes']['coverage'], 'incomplete')
+        self.assertIn('workflow resume', out['recovery_options'][0])
+        (artifacts / f'execute-plan-{key}-started.json').write_text(json.dumps(dict(token='started')))
+        out = self._inspect(run)
+        self.assertEqual(out['review_fixes']['phase'], 'started')
+        self.assertIn('Do not dispatch', out['recovery_options'][0])
     def test_code_artifact_recovery_keeps_peer_outcome_separate(self):
         run, artifacts = _make_run_record(
             self.tmp, status='failed', first_failed_node='modules.review_code.code_receipt',

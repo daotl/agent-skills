@@ -267,13 +267,14 @@ def _read_ce_peer_config():
         if not line or ':' not in line:
             continue
         key, val = (part.strip() for part in line.split(':', 1))
+        key = key.strip("'\"")
         val_clean = val.strip('\'"')
         if key in ('review_peer', 'peer_provider', 'external_review_provider', 'cross_model_peer', 'review_agent') and val_clean:
             peer_provider = val_clean
         elif key in ('peer_model', 'external_review_model') and val_clean:
             peer_model = val_clean
         elif key in ('require_independent_peer', 'strict_independent_peer', 'independent_peer_required'):
-            require_independent = val_clean.lower() in ('true', 'yes', '1')
+            require_independent = require_independent or val_clean.lower() not in ('false', 'no', '0', 'off')
     if peer_provider or peer_model or require_independent:
         return {
             'provider': peer_provider,
