@@ -301,6 +301,7 @@ def _inspect_code_review_or_fix_stage(
     remaining_rounds = current_budget - used_rounds
     require(remaining_rounds >= 1, budget_exhausted_msg)
 
+    require(not d.rf.active(d), 'fix-only authorization cannot cross provider switches')
     fix_receipt_art = arts['fix-receipt']
     fix_ready = (
         isinstance(fix_receipt_art, dict)

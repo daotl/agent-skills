@@ -116,6 +116,13 @@ class RunWatchUnitTests(unittest.TestCase):
         self.assertEqual(details['external_review']['status'], 'completed')
         self.assertIn('resume-review-artifacts', out['recovery_options'][0])
 
+        replacement = {'token': 'supplied', 'report': {'coverage_complete': True, 'decisions': []}}
+        (artifacts / 'execute-plan-replacement.json').write_text(json.dumps(replacement))
+        advice = ' '.join(self._inspect(run)['recovery_options'])
+        self.assertIn(f'archon workflow resume {RUN_ID}', advice)
+        self.assertNotIn('review-artifacts', advice)
+        self.assertNotIn('supply-review', advice)
+
     def test_nonselective_ce_guidance_distinguishes_new_and_active_runs(self):
         for change, command in [
             ({'report': {'artifact_failure': {'failure_class': 'artifact_write_denied'}}}, 'fresh-review-artifacts'),
@@ -134,11 +141,19 @@ class RunWatchUnitTests(unittest.TestCase):
     def test_stale_ce_replacement_guides_fresh_not_selective_review(self):
         options = rw._failure_recovery_options(
             RUN_ID, 'modules.review_code.code_receipt', 'review inputs changed; repeat recovery review', None,
-            recovery_active={'kind': 'code', 'ce_artifacts': {'scope_id': 'prior'}},
+            recovery_active={'kind': 'code', 'ce_artifacts': {'scope_id': 'prior'}}, replacement={'token': 'legacy'},
             stage_blocker_active=None, has_decisions=False,
         )
         self.assertIn('fresh-review-artifacts', options[0])
         self.assertNotIn('resume-review-artifacts', options[0])
+        for extra in ({'has_decisions': True}, {'node_error': 'rate_limit quota exhausted'}):
+            with self.subTest(**extra):
+                opts = rw._failure_recovery_options(
+                    RUN_ID, 'modules.review_code.code_receipt', extra.get('node_error', 'review failed'), None,
+                    recovery_active={'kind': 'code'}, replacement={'token': 'tok', 'report': {'coverage_complete': True}},
+                    stage_blocker_active=None, has_decisions=extra.get('has_decisions', False),
+                )
+                self.assertIn('Replay the supplied replacement', opts[0])
 
     def test_plan_receipt_with_decisions_triages_as_human_decision_required(self):
         questions = ['  Preserve legacy /v1\tflag? ', 'Use exponential backoff?']

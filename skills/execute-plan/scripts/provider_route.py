@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import re
+import stat
 
 import plan_modules as pm
 import workflow_config as wc
@@ -249,14 +250,18 @@ def routes_coincide(primary_route, peer_route):
     return False
 
 
-def _read_ce_peer_config():
+def _read_ce_peer_config(*, strict=False):
     """Inspect .compound-engineering/config.yaml (if present) for configured external review peer settings."""
     path = Path('.compound-engineering/config.yaml')
-    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
-        return None
     try:
-        text = path.read_text(encoding='utf-8')
-    except OSError:
+        _require(stat.S_ISDIR(path.parent.lstat().st_mode) and stat.S_ISREG(path.lstat().st_mode),
+                 'unsafe peer policy path')
+        text = path.read_text(encoding='utf-8-sig')
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f'cannot inspect peer policy: {exc}') from exc
         return None
 
     peer_provider = None
@@ -264,6 +269,12 @@ def _read_ce_peer_config():
     require_independent = False
     for raw in text.splitlines():
         line = raw.split('#', 1)[0].strip()
+        # Authorization supports simple block mappings only. Never ignore an
+        # unparsed key (flow mappings, escapes, aliases or explicit YAML keys).
+        if strict and line:
+            _require(re.fullmatch(
+                r'''(?:[\w.-]+|'[\w.-]+'|"[\w.-]+")\s*:(?:\s*(?:[^\s'"\{\}\[\]\\][^'"\{\}\[\]\\]*|'[^'\{\}\[\]\\]*'|"[^"\{\}\[\]\\]*"))?''',
+                line), 'unsupported peer policy YAML; use simple block mappings')
         if not line or ':' not in line:
             continue
         key, val = (part.strip() for part in line.split(':', 1))

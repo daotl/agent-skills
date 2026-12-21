@@ -23,7 +23,7 @@ def _write_verification(d, scope, base, rev, ran, reported, *, evidence=None):
                                  **d.pm.verification_record(ran, reported, evidence=evidence)))
 
 
-def record_verify_exception(d, exc, *, stage, module, base, fix_digest=None, raw_receipt=None):
+def record_verify_exception(d, exc, *, stage, module, base, fix_digest=None, raw_receipt=None, sealed_fix=False):
     """Only a completed failing command can establish eligibility for explicit rework."""
     if isinstance(exc, subprocess.CalledProcessError):
         command = shlex.join(exc.cmd) if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd)
@@ -37,7 +37,11 @@ def record_verify_exception(d, exc, *, stage, module, base, fix_digest=None, raw
     return sb.record_stage_blocker(
         d, stage=stage, module=module, base=base, raw_receipt=raw_receipt, reason=reason,
         category='verification_failed' if failed else 'environment_unavailable',
-        candidate_digest=fix_digest, failed_fix_digest=fix_digest if failed else None,
+        candidate_digest=fix_digest, failed_fix_digest=fix_digest if failed and not sealed_fix else None,
+        unblock_condition=('Keep HEAD and sealed edits unchanged. Do not commit. If repairing the environment alone '
+                           'suffices, run resume-stage and resume the workflow to retry verification. Otherwise preserve '
+                           'the failed edits separately, restore the clean reviewed checkout and supply a full replacement '
+                           'review via recovery-context and supply-review before running resume-stage.' if sealed_fix else None),
         process=dict(exit_code=code, command=command, stdout=stdout, stderr=stderr, log_path=None),
     )
 
@@ -750,7 +754,8 @@ def verify_candidate(d, changes, candidate, verify_stage, scope, base, before_di
     try:
         return d.verify(paths, candidate)
     except (OSError, subprocess.CalledProcessError) as exc:
-        record_verify_exception(d, exc, stage=verify_stage, fix_digest=before_digest, module=scope, base=base)
+        record_verify_exception(d, exc, stage=verify_stage, fix_digest=before_digest, module=scope, base=base,
+                                sealed_fix=bool(before_digest and d.rf.active(d)))
         raise
 
 

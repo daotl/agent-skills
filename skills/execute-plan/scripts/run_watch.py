@@ -4,6 +4,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 
@@ -484,7 +485,7 @@ def _is_quota_failure(node_error, *, recovery_active=None, stage_blocker_active=
 
 
 def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
-                              recovery_active, stage_blocker_active, has_decisions):
+                              recovery_active, stage_blocker_active, has_decisions, replacement=None):
     leaf = _leaf_node(stuck_node)
     is_quota = _is_quota_failure(
         node_error,
@@ -515,16 +516,25 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
                 'Inspect execute-plan-recovery.json, resolve prerequisites/missing review coverage, run recovery-context + supply-review (or acceptance-context + accept-plan if the human explicitly accepts the draft and risks).',
                 f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
             ]
+        if kind == 'code' and isinstance(replacement, dict):
+            # Archon's terminal error survives fresh-review-artifacts and supply-review.
+            # Only restart for the failed binding, never for a later delivery.
+            if 'review inputs changed; repeat recovery review' in node_error:
+                failed = re.search(r'; stale_binding=([0-9a-f]{64})\b', node_error)
+                token = replacement.get('token')
+                if not failed or not isinstance(token, str) or failed[1] == rf.fingerprint(token):
+                    return [
+                        'Compare recovery-context with the replacement token. If equal, replay with '
+                        f'`archon workflow resume {run_id}`. If stale, run fresh-review-artifacts <token> for CE, '
+                        'then recapture the token before review. Otherwise repeat the configured review. '
+                        'Use supply-review with the new complete report.',
+                    ]
+            return [f'Replay the supplied replacement with `archon workflow resume {run_id}` '
+                    'and re-attach a completion listener if running in the background.']
         if has_decisions:
             return [
                 'Ask the human the exact pending questions in decisions, apply any required changes, then run recovery-context + supply-review.',
                 f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
-            ]
-        if kind == 'code' and not is_quota and 'review inputs changed; repeat recovery review' in node_error:
-            return [
-                'The replacement is stale. Capture a new recovery-context token. For the CE adapter run '
-                'fresh-review-artifacts <token>, then recapture the token before review. Otherwise repeat the '
-                'configured review. Use supply-review with the new complete report.',
             ]
         if kind == 'code' and not is_quota and recovery_active.get('ce_artifacts') and not recovery_active.get('patch_repair'):
             return [
@@ -894,11 +904,20 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         recovery_active=active_recovery,
         stage_blocker_active=active_blocker,
         has_decisions=bool(decisions),
+        replacement=replacement,
     )
     if 'review_fixes' in base_result and fix_status['phase'] in ('started', 'delivered'):
         base_result['recovery_options'] = [
             'Do not dispatch another fixer. Inspect the original fixer output and preserve edits. '
             'Use check-fix only with its recorded delivery, or obtain a full review on the restored clean checkout.'
+        ]
+    elif (key and _as_dict(replacement).get('supersedes') == key and active_blocker
+          and active_blocker.get('stage') == 'modules.fix_code'):
+        base_result['recovery_options'] = [
+            'The full review superseded the fix grant. Inspect `stage-status` and resolve the blocker. '
+            'On the clean verified HEAD, run `resume-stage --from modules.review_code`'
+            + (' with `--note "<decision>"` after asking the human the listed questions.' if decisions else '.'),
+            f'Then resume with `archon workflow resume {run_id}`.',
         ]
     elif 'review_fixes' in base_result and active_recovery and not active_blocker:
         base_result['recovery_options'] = [f'Fix only; coverage incomplete. Resume with `archon workflow resume {run_id}`.']

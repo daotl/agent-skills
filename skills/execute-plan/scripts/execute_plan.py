@@ -1213,7 +1213,10 @@ def _artifact_note(meta, retry):
             _format_review_token('scope_id', binding['scope_id'])]
     if retry and retry['reviewers']:
         args.append(_format_review_token('retry_reviewers', ','.join(retry['reviewers'])))
-    return '\nAdditional ce-code-review arguments: `' + ' '.join(args) + '`.'
+    root = shlex.quote(str(Path(run_dir).parent.parent))
+    return ('\nAdditional ce-code-review arguments: `' + ' '.join(args) + '`.'
+            f' Prefix every peer-job-runner.py command (start, status, wait, result, reap) with `env CE_PEER_JOBS_ROOT={root}`.'
+            ' Use --no-sweep on start to preserve sibling runs. Diagnose and clean up only this run’s jobs.')
 
 
 def _valid_missing_reviewers(reviewers):
@@ -1240,7 +1243,7 @@ def _normalize_ce_failure(report, binding):
 
 def _archive_code_stop(record):
     if key := rf.active(sys.modules[__name__]):
-        require(record.get('fresh_ce_run') and record.get('report') is None,
+        require((record.get('fresh_ce_run') or record.get('patch_repair')) and record.get('report') is None,
                 'cannot replace an authorized fix cycle')
         rf.retire_checkpoint(sys.modules[__name__], key)
         record['retired_fix'] = key
@@ -1303,6 +1306,17 @@ def record_review_failure(token, wire):
         require(retry, 'expected CE failure with valid missing reviewers; otherwise start a fresh review')
         failure = normalized['artifact_failure']
         prior = record.get('report') or {}
+        # A delivery retry cannot adjudicate new restrictions. Reject mixed
+        # envelopes before changing the token or archiving the prior report.
+        allowed = {'blockers': [failure['failure_class']], 'missing_tasks': failure['missing_reviewers'],
+                   'decisions': [], 'prerequisites': []}
+        for field, delivery in allowed.items():
+            values = wire.get(field)
+            require(values is None or (isinstance(values, list) and all(
+                item in delivery or item in prior.get(field, []) for item in values)),
+                f'new {field} in delivery retry; obtain a fresh complete review')
+        require(wire.get('external_review') is None or wire['external_review'] == prior.get('external_review'),
+                'changed peer evidence in delivery retry; obtain a fresh complete review')
         if 'fresh_ce_run' not in record:
             require(set(failure['missing_reviewers']) <= set(prior['artifact_failure']['missing_reviewers']),
                     'unexpected missing reviewers; fresh review required')
@@ -1311,6 +1325,9 @@ def record_review_failure(token, wire):
         other = [item for item in prior.get('missing_tasks', []) if item not in old_ids]
         current = {**prior, 'artifact_failure': failure, 'coverage_complete': False,
                    'missing_tasks': other + failure['missing_reviewers']}
+        old_class = (prior.get('artifact_failure') or {}).get('failure_class')
+        if old_class and isinstance(prior.get('blockers'), list):
+            current['blockers'] = [failure['failure_class'] if b == old_class else b for b in prior['blockers']]
         if prior.get('status') == 'failed':
             current['reason'] = (wire.get('artifact_failure') or wire)['reason']
         record.update(ce_artifacts=binding, reason='review artifact failure: ' + failure['failure_class'],
@@ -1457,7 +1474,7 @@ def _begin(kind):
                                'reason': INTERRUPTED_PLAN})
             raise ValueError(f'inspect interrupted draft and re-review; recovery: {file_for("recovery")}')
     if pending_review(kind):
-        recovered_report()  # A loop replay may start with the exact reviewed plan draft.
+        _retry_report(kind)  # A loop replay may start with the exact reviewed plan draft.
     else:
         require(not dirty(), 'invalid or dirty review start')
     if kind == 'plan':
@@ -1776,7 +1793,7 @@ def implementation_route():
             require(verified == [ctx['scope'], ctx['base'], head()], 'verified module base or HEAD changed')
             _review_verification(ctx, head())
             if pending_review('code'):
-                recovered_report(allow_code_fixes=(fix_cp is not None))
+                _retry_report('code', allow_code_fixes=(fix_cp is not None))
             if fix_cp is None:
                 sd.check_blocking_before_stage(sys.modules[__name__], ctx, stage_prefix='fix_code')
             return 'review'
@@ -1817,12 +1834,26 @@ def pending_review(kind):
     return record['kind'] == kind
 
 
+def _retry_report(kind, *, allow_code_fixes=False):
+    # Serialize Archon retry checkpoints with publication of a fix-only grant.
+    # Plan begin already holds the writer lock; legacy runs may lack the marker.
+    if kind == 'code' and file_for('run').exists():
+        with review_writer():
+            return recovered_report(allow_code_fixes=allow_code_fixes)
+    return recovered_report(allow_code_fixes=allow_code_fixes)
+
+
 def recovered_report(*, allow_code_fixes=False):
     if rf.active(sys.modules[__name__]):
         return rf.replay(sys.modules[__name__], edits=allow_code_fixes)
     require(file_for('replacement').exists(), 'blocked review: inspect recovery artifact and supply a fresh review')
     replacement = load('replacement')
-    require(replacement['token'] == recovery_context(allow_code_fixes=allow_code_fixes), 'review inputs changed; repeat recovery review')
+    if replacement['token'] != recovery_context(allow_code_fixes=allow_code_fixes):
+        message = 'review inputs changed; repeat recovery review'
+        if pending_review('code'):
+            # Identify the failed binding for watch-run without publishing the recovery token.
+            message += '; stale_binding=' + rf.fingerprint(replacement['token'])
+        raise ValueError(message)
     validate_report(replacement['report'])
     return {**replacement['report'], '_recovery_token': replacement['token']}
 
@@ -1927,8 +1958,19 @@ def _review_stage(name, method, sw_note, retry=None):
             evidence = ve.merge_evidence(evidence, saved_v.get('evidence'))
         method += ve.format_code_review_context(evidence)
     patch_note = _code_review_patch_note(retry) if name == 'code_review' else ''
+    if name == 'plan_review':
+        method += ('\nFor an unavailable required peer at preflight, report external_review.status=failed, '
+                   'failure_class=preflight_unavailable, the actual failure_reason, usable_receipt=false and '
+                   'coverage_complete=false. Record that gap in blockers only as the stable ID '
+                   'external_peer.preflight (never prose) and not in prerequisites; keep the reason in summary '
+                   'and external_review.failure_reason. Leave unobserved transport fields null. Reserve not_run '
+                   'for an optional peer intentionally not requested, with no failure or execution details.')
     if name == 'plan_review' or stage_adapter(name) != 'ce-code-review':
         method += '\nReturn artifact_failure=null; use blockers and missing_tasks for ordinary review failures.'
+    task_note = ('List unfinished reviewer/scope pairs with reasons in missing_tasks.' if name == 'plan_review' else
+                 'Use stable role IDs only in missing_tasks (external_peer for the peer). Use typed blocker and '
+                 'prerequisite IDs, including external_peer and external_peer.preflight or external_peer.availability '
+                 'for the corresponding peer gaps. Keep scope and reasons in summary and external_review.')
     temp_dir_note = _review_temp_dir_note(name)
     return (method + '\nFor a transient transport failure or a missing agent response, retry only that task, '
             'at most twice (wait 2s then 4s). Keep completed task receipts only for identical content, scope '
@@ -1938,7 +1980,7 @@ def _review_stage(name, method, sw_note, retry=None):
             'treat ACP end_turn alone as review '
             'completion; preserve external review failure reasons and coverage status in external_review (and '
             f'mark an authorized local fallback as "{LOCAL_FALLBACK_NOTE}"). '
-            'List unfinished reviewer/scope pairs with reasons in missing_tasks, human questions in decisions, '
+            + task_note + ' List human questions in decisions, '
             'and unmet environment conditions in prerequisites. Use empty arrays when none; report all '
             'simultaneous issues.' + temp_dir_note + patch_note + sw_note)
 
@@ -1959,13 +2001,28 @@ def require_no_prepared_commit(kind):
 
 def recovery_context(action=None, *, allow_code_fixes=False):
     """Bind a replacement to the stopped run and exact draft, not merely HEAD."""
+    if action == 'repair-patch':
+        require(not allow_code_fixes, 'patch repair requires a clean checkout')
+        with review_writer():
+            return _recovery_context(action, False)
+    return _recovery_context(action, allow_code_fixes)
+
+
+def _recovery_context(action, allow_code_fixes, *, prepared_fix=False):
     record = load('recovery')
     kind = record['kind']
     require_branch()
     require(head() == record['sha'], 'reviewed HEAD changed; inspect the checkout')
-    require_no_prepared_commit(kind)
+    if prepared_fix:
+        require(kind == 'code' and allow_code_fixes and action is None and _has_pending_code_commit(),
+                'missing pending fix commit')
+    else:
+        require_no_prepared_commit(kind)
     plan = plan_path(load('plan'))
     changes = inspected_changes() if kind == 'plan' else dirty()
+    if prepared_fix:
+        # resume_fix_prepare independently checks the append and the exact staged tree.
+        changes.discard(str(code_journal()))
     if kind == 'code' and allow_code_fixes:
         require(not any(map(protected, changes)), 'unexpected change to protected files during code fix')
     else:
@@ -1984,6 +2041,9 @@ def recovery_context(action=None, *, allow_code_fixes=False):
             # Invalidate outstanding tokens before replacing the evidence. Repair is not a review.
             record.pop('ce_artifacts', None)
             record.pop('fresh_ce_run', None)
+            if rf.active(sys.modules[__name__]):
+                record.update(report=None, reason='fix grant retired by patch repair; supply a complete review')
+                record.pop('external_review', None)
             _archive_code_stop({**record, 'patch_repair': os.urandom(16).hex()})
             prepare_review_patch(scope, record['sha'])
             return None
@@ -2117,7 +2177,7 @@ def review_receipt(kind, reviewed, report):
     require(kind in ('plan', 'code') and head() == reviewed, 'stale review')
     if kind == 'code':
         require_canonical_plan(reviewed)
-    recovered = recovered_report() if pending_review(kind) else None
+    recovered = _retry_report(kind) if pending_review(kind) else None
     if recovered and '_fix_authorization' in recovered:
         return recovered  # Archon may restart directly at the failed receipt node.
     parsed_report, raw_text, parse_error = sd.parse_raw_receipt(report)
@@ -2183,7 +2243,9 @@ def review_receipt(kind, reviewed, report):
         if isinstance(report, dict) and isinstance(report.get('external_review'), dict):
             record['external_review'] = report['external_review']
         if kind == 'plan':
-            from plan_acceptance import receipt_snapshot
+            from plan_acceptance import PREFLIGHT_CONFLICT, preflight_conflict, receipt_snapshot
+            if preflight_conflict(report, str(exc)):
+                record['failure_category'] = PREFLIGHT_CONFLICT
             record['snapshot'] = receipt_snapshot(sys.modules[__name__])
             if recovered:
                 # The replay agent may report just the new blocker. Preserve both
@@ -2402,9 +2464,11 @@ def _apply_plan_acceptance(reviewed):
         working = path.read_bytes()
         require(working == prior or working.replace(b'\r\n', b'\n') == prior,
                 'working journal differs from prior evidence')
+    warning = ('Invalid external preflight receipt; peer coverage unverified. '
+               'Findings were not independently rechecked.\n\n' if ctx['review'].get('external_diagnostic') else '')
     entry = (f"\n## plan @ {ctx['head']} — {ACCEPTED}\n\n"
              f"{versions('plan', 'plan', ctx['review']['report'] or {})}"
-             'This is an explicit risk acceptance, not a clean review. Decision and run evidence:\n\n'
+             f'{warning}This is an explicit risk acceptance, not a clean review. Decision and run evidence:\n\n'
              + '    ' + json.dumps(decision, sort_keys=True, ensure_ascii=False) + '\n')
     commit_review(path, entry.encode(), ACCEPT_SUBJECT, ctx['head'], ACCEPTED, accepted=decision)
     sd.clear_active_blocker(sys.modules[__name__], resolution='accepted_by_human', expected_stages=('review_plan.',))
@@ -2435,6 +2499,13 @@ def commit_review(path, entry, message, reviewed, plan_result=None, *, code_scop
 
 
 def finish(kind, reviewed, report, evidence=None):
+    if kind == 'code' and rf.active(sys.modules[__name__]):
+        with review_writer():
+            return _finish(kind, reviewed, report, evidence)
+    return _finish(kind, reviewed, report, evidence)
+
+
+def _finish(kind, reviewed, report, evidence=None, *, sealed_retry=False):
     require_branch()
     if kind == 'plan' and has_acceptance():
         return apply_plan_acceptance(reviewed)
@@ -2512,8 +2583,13 @@ def finish(kind, reviewed, report, evidence=None):
             verify_stage = 'final_review.fix_code' if scope == 'final-plan' else 'modules.fix_code'
         else:
             verify_stage = 'final_review.code_action' if scope == 'final-plan' else 'modules.review_code.code_action'
-        ran = None if reused else stg.verify_candidate(
-            sys.modules[__name__], changes, candidate if items else 'HEAD', verify_stage, scope, base, before_digest)
+        try:
+            ran = None if reused else stg.verify_candidate(
+                sys.modules[__name__], changes, candidate if items else 'HEAD', verify_stage, scope, base, before_digest)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            if sealed_retry:
+                raise ValueError(f"diagnostics={file_for('stage-blocker')}; {exc}") from exc
+            raise
         require_branch()
         if items:
             verification = stg.finalize_fix_verification(

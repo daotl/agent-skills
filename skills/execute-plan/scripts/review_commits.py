@@ -223,6 +223,13 @@ def resume_code_prepare(d, intent):
     error = 'pending code commit no longer matches; inspect the checkout'
     d.require_canonical_plan(intent['parent'])
     d.git('merge-base', '--is-ancestor', base, intent['parent'])
+    if result == 'again' and ('decision' in intent or d.rf.active(d)):
+        key = d.rf.active(d)
+        d.require(key and d.load('code-commit') == intent, error)
+        output = d.load(key + '-output')
+        d.require(output.get('tree') == intent['prepare']['candidate'] and output.get('intent') == d.rf.fingerprint(intent)
+                  and intent.get('decision') == d.rf.fingerprint(d.load(key)), error)
+        d.rf.check_prepared_fix(d, key)
     stage_journal_and_modules_commit(
         d, intent, intent_key='code-commit', tmp_prefix='.execute-plan-code-',
         error=error, require_modules=result == 'clean',
@@ -240,6 +247,9 @@ def resume_code_commit(d):
         raise_if_hook_pending(d, intent, 'code', subject,
                               'pending code review scope, base or result disagrees')
     try:
+        if 'decision' in intent:
+            with d.review_writer():
+                return resume_code_prepare(d, intent)
         resume_code_prepare(d, intent)
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         raise d.git_failure(exc) from exc
@@ -456,6 +466,11 @@ def commit_review(d, path, entry, message, reviewed, plan_result=None, *, code_s
         d.require(prep['candidate'] == fix_tree, 'verified fix candidate changed before journal publication')
         intent = dict(parent=reviewed, subject=message, result=result, scope=scope, base=base,
                       prepare=prep, verification=verification)
+        if key := d.rf.active(d):
+            intent['decision'] = d.rf.fingerprint(d.load(key))
+            output = d.load(key + '-output')
+            d.require(output.get('tree') == prep['candidate'], 'verified candidate changed')
+            d.store(key + '-output', dict(output, intent=d.rf.fingerprint(intent)))
         d.store('code-commit', intent)
         resume_code_prepare(d, intent)
         return

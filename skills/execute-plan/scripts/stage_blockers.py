@@ -486,8 +486,14 @@ def determine_resume_from(d, stage, observed, *, category=None):
     if d.file_for('verified').exists():
         verified = d.load('verified')
         if isinstance(verified, list) and len(verified) == 3 and verified[:2] == [name, base]:
-            if head_sha == verified[2] and not observed['dirty'] and not stage.endswith('fix_code'):
-                return 'modules.review_code'
+            if head_sha == verified[2] and not observed['dirty']:
+                if not stage.endswith('fix_code'):
+                    return 'modules.review_code'
+                if not d.file_for('fix-receipt').exists() and d.pending_review('code'):
+                    replacement = optional_artifact(d, 'replacement')
+                    if isinstance(replacement, dict) and (replacement.get('supersedes')
+                                                          or d.load('recovery').get('retired_fix')):
+                        return 'modules.review_code'
             return 'modules.fix_code'
 
     try:

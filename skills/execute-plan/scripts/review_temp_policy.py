@@ -1,4 +1,5 @@
 """Out-of-worktree temporary review directory policy and safe prompt formatting."""
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import stat
@@ -339,50 +340,61 @@ def allowed_review_temp_roots(driver, env=None, *, primary_base=None):
     return inspect_review_temp_roots(driver, env=env, primary_base=primary_base)['roots']
 
 
+def _owned_directory(st):
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & stat.S_IWOTH
+
+
 def private_run_identity(driver, run_dir):
-    """Recheck the approved root and private, direct child without following a run symlink."""
+    """Bind the CE jobs root, skill directory and private run without following symlinks."""
     if not is_safe_review_temp_base(run_dir):
         return None
     path = Path(run_dir)
-    if path.name == '..' or path.parent not in map(Path, allowed_review_temp_roots(driver)):
+    root = path.parent.parent
+    if path.name == '..' or path.parent.name != 'ce-code-review' or root not in map(Path, allowed_review_temp_roots(driver)):
         return None
+    identity = []
     try:
-        st = path.lstat()
+        for directory in (root, path.parent, path):
+            st = directory.lstat()
+            if not _owned_directory(st):
+                return None
+            if directory == path and stat.S_IMODE(st.st_mode) != 0o700:
+                return None
+            identity.append([st.st_dev, st.st_ino])
     except OSError:
         return None
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
-        return None
-    return [st.st_dev, st.st_ino]
+    return identity
 
 
 def create_private_review_run(driver, *, previous_run=None):
     """Prefer validated TMPDIR, trying an alternative first after a failed run."""
     roots = [Path(root) for root in reversed(allowed_review_temp_roots(driver))]
     if isinstance(previous_run, str):
-        roots.sort(key=lambda root: root == Path(previous_run).parent)
+        roots.sort(key=lambda root: root == Path(previous_run).parent.parent)
     for root in roots:
         try:
-            root.mkdir(mode=0o700, exist_ok=True)
-            fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
-            try:
-                st = os.fstat(fd)
-                if st.st_uid != os.getuid() or st.st_mode & stat.S_IWOTH:
-                    continue
-                leaf = 'ce-code-review-' + os.urandom(16).hex()
-                os.mkdir(leaf, mode=0o700, dir_fd=fd)
-                # Linux propagates setgid from a shared temp root even for mode 0700.
-                if st.st_mode & stat.S_ISGID:
-                    child = os.open(leaf, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=fd)
+            with ExitStack() as stack:
+                flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+                parent = None
+                for component in (root, 'ce-code-review'):
                     try:
-                        if os.fstat(child).st_mode & stat.S_ISGID:
-                            os.fchmod(child, 0o700)
-                    finally:
-                        os.close(child)
-            finally:
-                os.close(fd)
+                        os.mkdir(component, mode=0o700, dir_fd=parent)
+                    except FileExistsError:
+                        pass
+                    parent = os.open(component, flags, dir_fd=parent)
+                    stack.callback(os.close, parent)
+                    if not _owned_directory(os.fstat(parent)):
+                        raise PermissionError('unsafe CE directory')
+                leaf = os.urandom(16).hex()
+                os.mkdir(leaf, mode=0o700, dir_fd=parent)
+                # Linux may propagate setgid even for mode 0700.
+                child = os.open(leaf, flags, dir_fd=parent)
+                stack.callback(os.close, child)
+                if os.fstat(child).st_mode & stat.S_ISGID:
+                    os.fchmod(child, 0o700)
         except OSError:
             continue
-        run_dir = str(root / leaf)
+        run_dir = str(root / 'ce-code-review' / leaf)
         identity = private_run_identity(driver, run_dir)
         if identity is not None:
             return run_dir, identity
