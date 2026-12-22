@@ -15,6 +15,7 @@ import sys
 
 import acceptance_cli as cli
 from acceptance_cli import require
+import ce_delivery as cd
 import linked_run as lr
 import workflow_config as wc
 
@@ -258,7 +259,7 @@ def validate(d, report, token):
                                                        'validated', 'severities'} and local['recovery_token'] == token,
             'missing or stale local evidence; capture recovery-context before re-review')
     roles = local['required_roles']
-    require(d._valid_missing_reviewers(roles) and 'external_peer' not in roles
+    require(cd.valid_missing_reviewers(roles) and 'external_peer' not in roles
             and roles == local['completed_roles'] and local['validated'] is True,
             'complete and validate every required local role first')
     require_routes(routes, roles)
@@ -311,7 +312,7 @@ def validate_coverage(d, rec, patch, completed, routes):
                     ('artifact_write_denied', 'artifact_incomplete'), 'invalid original artifact failure')
         if report.get('status') == 'failed':
             # Reclassify the original CE wire reason, not an unrelated nested failure.
-            normalized, _ = d._normalize_ce_failure(dict(status='failed', reason=report.get('reason')), None)
+            normalized, _ = cd.normalize_failure(dict(status='failed', reason=report.get('reason')), None)
             delivery = normalized.get('artifact_failure')
             require(delivery and delivery.items() <= failure.items(), 'unclassified original failure; obtain a complete review')
         peer = d.validate_external_review_shape(report.get('external_review'))
@@ -322,7 +323,7 @@ def validate_coverage(d, rec, patch, completed, routes):
                 'unclassified original failure; obtain a complete review')
         if failure:
             missing = failure.get('missing_reviewers')
-            require(d._valid_missing_reviewers(missing) or (missing == [] and any(
+            require(cd.valid_missing_reviewers(missing) or (missing == [] and any(
                 later.get('fresh_ce_run') for later in stops[index + 1:])),
                 'missing reviewer evidence; start a fresh CE review')
         blockers = report.get('blockers', [])
@@ -475,7 +476,7 @@ def context(d, attempt, raw, *, replay=None, saved_decision=None, capture=None, 
     if 'ce_sha256' in report:
         binding = rec.get('fresh_ce_run', rec.get('ce_artifacts', patch.get('ce_artifacts')))
         if saved_decision is None:
-            run_dir = d._check_ce_binding(patch, binding)
+            run_dir = cd.check_binding(d, patch, binding)
             ce_raw = read_receipt(d, Path(run_dir) / 'review.json')
         else:
             ce_raw = saved_decision.get('ce_raw')

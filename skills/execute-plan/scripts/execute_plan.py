@@ -18,6 +18,7 @@ from journal_commit import (
     raise_if_hook_pending,
     require_safe_file,
 )
+import ce_delivery as cd
 import implement_context as ic
 import linked_run as lr
 import plan_markdown as pmd
@@ -1165,82 +1166,6 @@ def verified_review_patch_metadata():
     return meta
 
 
-def _artifact_scope_id(meta, run_dir, identity):
-    route, _, _ = pr.active_route_context(sys.modules[__name__])
-    patch = {key: value for key, value in meta.items() if key != 'ce_artifacts'}
-    inputs = [patch, load('scope'), stage('code_review'), route, str(Path.cwd()),
-              str(file_for('review-patch').resolve()), run_dir, identity]
-    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
-
-
-def _new_ce_binding(meta, *, previous_run=None):
-    created = rtp.create_private_review_run(sys.modules[__name__], previous_run=previous_run)
-    if created is None:
-        return None
-    run_dir, identity = created
-    return dict(run_dir=run_dir, scope_id=_artifact_scope_id(meta, run_dir, identity))
-
-
-def _check_ce_binding(meta, binding):
-    require(isinstance(binding, dict), 'review artifact binding changed')
-    run_dir = binding.get('run_dir')
-    identity = rtp.private_run_identity(sys.modules[__name__], run_dir)
-    require(identity is not None and binding.get('scope_id') == _artifact_scope_id(meta, run_dir, identity),
-            'unsafe or changed review artifact directory or scope')
-    return run_dir
-
-
-def _artifact_note(meta, retry):
-    if retry is None and 'ce_artifacts' not in meta:
-        binding = _new_ce_binding(meta)
-        if binding is None:
-            return '\nNo private CE run directory available; stop and report a prerequisite blocker.'
-        # The patch records initial dispatch only. During recovery the token-bound
-        # recovery record is the sole authority, so a failed render cannot rebind it.
-        _write_patch_metadata(_require_safe_review_patch_meta_path(), {**meta, 'ce_artifacts': binding})
-        run_dir = binding['run_dir']
-    else:
-        binding = retry['binding'] if retry else meta.get('ce_artifacts')
-        run_dir = _check_ce_binding(meta, binding)
-        if not retry or not retry['reviewers']:
-            # Rendering a method twice must not detach evidence from its pending receipt.
-            fd = os.open(run_dir, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
-            try:
-                require(not os.listdir(fd), 'CE run directory not empty; inspect the original review before retrying')
-            finally:
-                os.close(fd)
-    args = ['artifact_delivery:auto', _format_review_token('run_dir', run_dir),
-            _format_review_token('scope_id', binding['scope_id'])]
-    if retry and retry['reviewers']:
-        args.append(_format_review_token('retry_reviewers', ','.join(retry['reviewers'])))
-    root = shlex.quote(str(Path(run_dir).parent.parent))
-    return ('\nAdditional ce-code-review arguments: `' + ' '.join(args) + '`.'
-            f' Prefix every peer-job-runner.py command (start, status, wait, result, reap) with `env CE_PEER_JOBS_ROOT={root}`.'
-            ' Use --no-sweep on start to preserve sibling runs. Diagnose and clean up only this run’s jobs.')
-
-
-def _valid_missing_reviewers(reviewers):
-    return (isinstance(reviewers, list) and bool(reviewers) and all(
-        isinstance(r, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', r) for r in reviewers)
-        and len(set(reviewers)) == len(reviewers))
-
-
-def _normalize_ce_failure(report, binding):
-    """Translate CE's failed status/reason, never infer failures from findings or peer stderr."""
-    wire = report.get('artifact_failure') or report
-    if not isinstance(wire, dict) or wire.get('status') != 'failed' or not isinstance(wire.get('reason'), str):
-        return report, None
-    match = re.fullmatch(r'(artifact_write_denied|artifact_incomplete)(?: missing_reviewers=(.*))?', wire['reason'])
-    if not match:
-        return report, None
-    missing = match[2].split(',') if match[2] else []
-    failure = {'failure_class': match[1], 'missing_reviewers': missing}
-    if isinstance(binding, dict):
-        failure.update(run_dir=binding.get('run_dir'), scope_id=binding.get('scope_id'))
-    retry_binding = binding if _valid_missing_reviewers(missing) and isinstance(binding, dict) else None
-    return {**report, 'coverage_complete': False, 'artifact_failure': failure}, retry_binding
-
-
 def _archive_code_stop(record):
     if key := rf.active(sys.modules[__name__]):
         require((record.get('fresh_ce_run') or record.get('patch_repair')) and record.get('report') is None,
@@ -1258,112 +1183,16 @@ def _archive_code_stop(record):
     file_for('replacement').unlink(missing_ok=True)
 
 
-def _ce_recovery(token, *, fresh=False):
-    require(pending_review('code') and stage_adapter('code_review') == 'ce-code-review',
-            'no stopped CE code review')
-    require(token == recovery_context(), 'review inputs changed; repeat recovery review')
-    if file_for('replacement').exists():
-        require(fresh, 'replacement exists; stale replacements require a fresh review')
-        require(load('replacement').get('token') != token, 'complete replacement already supplied')
-    return load('recovery')
-
-
 def fresh_review_artifacts(token):
-    """Start a separate CE run without clearing the stopped receipt gate."""
-    with review_writer():
-        record = _ce_recovery(token, fresh=True)
-        failure = (record.get('report') or {}).get('artifact_failure')
-        previous = record.get('fresh_ce_run') or failure
-        previous_run = previous.get('run_dir') if isinstance(previous, dict) else None
-        binding = _new_ce_binding(verified_review_patch_metadata(), previous_run=previous_run)
-        require(binding, 'no private CE run directory available; resolve prerequisites')
-        prompt = _review_stage('code_review', stage('code_review'),
-                               pr.stage_switch_note(sys.modules[__name__], 'code_review'),
-                               retry=dict(binding=binding, reviewers=[]))
-        require(token == recovery_context(), 'review inputs changed; repeat recovery review')
-        record.pop('ce_artifacts', None)
-        record.pop('patch_repair', None)
-        record.pop('external_review', None)
-        record['report'] = None
-        record['fresh_ce_run'] = binding
-        record['reason'] = 'fresh CE review in progress; supply a complete receipt or record-review-failure'
-        _archive_code_stop(record)
-        return prompt + ('\nFresh review: do not reuse prior CE run artifacts. Capture a new recovery-context token now. '
-                         'On another delivery failure use record-review-failure, not supply-review.')
+    return cd.fresh_review_artifacts(sys.modules[__name__], token)
 
 
 def record_review_failure(token, wire):
-    """Advance only the outstanding reviewer set; a failure never supplies a replacement."""
-    with review_writer():
-        record = _ce_recovery(token)
-        binding = record.get('fresh_ce_run') or record.get('ce_artifacts')
-        require(binding and not record.get('patch_repair') and isinstance(wire, dict), 'fresh review required')
-        meta = verified_review_patch_metadata()
-        _check_ce_binding(meta, binding)
-        # This command records only CE delivery progress, not a new aggregate review.
-        # Never let optional fields in an Archon envelope erase peer evidence.
-        normalized, retry = _normalize_ce_failure(wire, binding)
-        require(retry, 'expected CE failure with valid missing reviewers; otherwise start a fresh review')
-        failure = normalized['artifact_failure']
-        prior = record.get('report') or {}
-        # A delivery retry cannot adjudicate new restrictions. Reject mixed
-        # envelopes before changing the token or archiving the prior report.
-        allowed = {'blockers': [failure['failure_class']], 'missing_tasks': failure['missing_reviewers'],
-                   'decisions': [], 'prerequisites': []}
-        for field, delivery in allowed.items():
-            values = wire.get(field)
-            require(values is None or (isinstance(values, list) and all(
-                item in delivery or item in prior.get(field, []) for item in values)),
-                f'new {field} in delivery retry; obtain a fresh complete review')
-        require(wire.get('external_review') is None or wire['external_review'] == prior.get('external_review'),
-                'changed peer evidence in delivery retry; obtain a fresh complete review')
-        if 'fresh_ce_run' not in record:
-            require(set(failure['missing_reviewers']) <= set(prior['artifact_failure']['missing_reviewers']),
-                    'unexpected missing reviewers; fresh review required')
-        record.pop('fresh_ce_run', None)
-        old_ids = (prior.get('artifact_failure') or {}).get('missing_reviewers', [])
-        other = [item for item in prior.get('missing_tasks', []) if item not in old_ids]
-        current = {**prior, 'artifact_failure': failure, 'coverage_complete': False,
-                   'missing_tasks': other + failure['missing_reviewers']}
-        old_class = (prior.get('artifact_failure') or {}).get('failure_class')
-        if old_class and isinstance(prior.get('blockers'), list):
-            current['blockers'] = [failure['failure_class'] if b == old_class else b for b in prior['blockers']]
-        if prior.get('status') == 'failed':
-            current['reason'] = (wire.get('artifact_failure') or wire)['reason']
-        record.update(ce_artifacts=binding, reason='review artifact failure: ' + failure['failure_class'],
-                      report=current)
-        if 'external_review' in current:
-            record['external_review'] = current['external_review']
-        require(token == recovery_context(), 'review inputs changed; repeat recovery review')
-        _archive_code_stop(record)
-        return recovery_context()
+    return cd.record_review_failure(sys.modules[__name__], token, wire)
 
 
 def resume_review_artifacts(token):
-    """Render a bounded CE retry, not a replacement receipt or an approval."""
-    require(pending_review('code') and not file_for('replacement').exists(), 'no pending code artifact recovery')
-    require(token == recovery_context(), 'review inputs changed; repeat recovery review')
-    record = load('recovery')
-    report = record.get('report')
-    failure = report.get('artifact_failure') if isinstance(report, dict) else None
-    binding = record.get('ce_artifacts')
-    require(isinstance(binding, dict) and isinstance(failure, dict) and not record.get('patch_repair')
-            and failure.get('failure_class') in ('artifact_write_denied', 'artifact_incomplete')
-            and all(failure.get(k) == binding.get(k) for k in ('run_dir', 'scope_id')),
-            'no matching CE artifact recovery; fresh review required')
-    reviewers = failure.get('missing_reviewers')
-    require(_valid_missing_reviewers(reviewers), 'invalid missing reviewers; fresh review required')
-    require(stage_adapter('code_review') == 'ce-code-review', 'CE review method changed')
-    prompt = _review_stage('code_review', stage('code_review'), pr.stage_switch_note(sys.modules[__name__], 'code_review'),
-                           retry=dict(binding=binding, reviewers=reviewers))
-    require(token == recovery_context(), 'review inputs changed; repeat recovery review')
-    return prompt + (
-        '\nRecover only the listed reviewers. Have CE revalidate retained artifacts against this same run, '
-        'repository, base, head, scope, patch, untracked inputs, constraints, roster, reviewer ID, digest and '
-        'model configuration; preserve valid results and provenance. Stop on '
-        'mismatch or incomplete evidence. On another delivery failure pass the new CE failure JSON to '
-        'record-review-failure with the current token. Otherwise return the complete merged report for '
-        'supply-review, not just the delta.')
+    return cd.resume_review_artifacts(sys.modules[__name__], token)
 
 
 def _code_review_patch_note(retry):
@@ -1405,7 +1234,7 @@ def _code_review_patch_note(retry):
         f'- review_plan: {review_plan if review_plan is not None else "null"}\n'
         f'Pass `{arg_str}`{plan_rule} to any code-review skill that accepts caller-supplied patch arguments '
         '(such as ce-code-review); never regenerate a wider `git diff` that includes workflow journals.'
-    ) + (_artifact_note(meta, retry) if stage_adapter('code_review') == 'ce-code-review' else '')
+    ) + (cd.artifact_note(sys.modules[__name__], meta, retry) if stage_adapter('code_review') == 'ce-code-review' else '')
 
 
 def allowed_review_temp_roots(env=None, *, primary_base=None):
@@ -2229,7 +2058,7 @@ def review_receipt(kind, reviewed, report):
             if recovered:
                 previous = load('recovery')
                 binding = previous.get('fresh_ce_run') or previous.get('ce_artifacts')
-        report, binding = _normalize_ce_failure(report, binding)
+        report, binding = cd.normalize_failure(report, binding)
         items, _ = validate_report(report)
         if recovered:
             require(canonical_report(report) == canonical_report(recovered),
