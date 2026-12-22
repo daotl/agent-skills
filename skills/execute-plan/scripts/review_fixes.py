@@ -375,9 +375,15 @@ def validate_ce_peer(peer, ext, patch):
             and evidence.get('findings_count') is None and ext['failure_class'] == 'preflight_unavailable',
             'unsupported CE peer failure class or status')
     if evidence['message_chunks'] is None:
-        # CE uses scope_invalid for several distinct failures. Only this exact producer event is eligible.
-        require(code == 'scope_invalid' and evidence['failure_reason'] == 'host serving family unattested (pi)',
-                'unsupported CE preflight failure')
+        # CE uses scope_invalid for several distinct failures (only the Pi unattested event is eligible);
+        # pre-launch transport_preflight skips (e.g. no reachable peer) also leave chunks/outcome/exit null.
+        pi_unattested = code == 'scope_invalid' and evidence['failure_reason'] == 'host serving family unattested (pi)'
+        pre_launch_transport = (code == 'transport_preflight'
+                                and evidence['failure_reason'] == 'no different-provider peer reachable'
+                                and evidence.get('reviewed_head') == patch['reviewed_head']
+                                and evidence.get('acp_outcome') is None and evidence.get('acpx_exit') is None
+                                and evidence.get('permission_category') is None)
+        require(pi_unattested or pre_launch_transport, 'unsupported CE preflight failure')
     else:
         require(type(evidence['message_chunks']) is int and evidence['message_chunks'] == 0
                 and code == 'transport_preflight' and evidence.get('reviewed_head') == patch['reviewed_head']
@@ -615,19 +621,26 @@ def capture(d, token):
         return delivery
 
 
-def seal(d, evidence):
+def check_delivery(d, evidence):
     key = active(d)
     saved = d._matching_fix_receipt()
     require(d.file_for(key + '-delivery').exists(), 'missing fixer delivery; inspect before resuming')
     delivery = d.load(key + '-delivery')['digest']
-    require(delivery == d.sd.worktree_digest(d) and evidence.strip().startswith(delivery + ' '),
+    require(delivery == d.sd.worktree_digest(d) and isinstance(evidence, str)
+            and evidence.strip().startswith(delivery + ' '),
             'fix response or checkout differs from delivered edits')
     checkpoint = fix_checkpoint(d, saved)
     if checkpoint is not None:
         # The operator may have inspected either the clean checkout before start or the delivered edits.
         require(checkpoint.get('worktree_digest') in (d.load(key)['context']['worktree'], delivery),
                 'fix resume checkpoint does not match authorized checkout or delivery')
-    result = dict(digest=delivery, evidence=evidence.strip())
+    return key, delivery, checkpoint
+
+
+def seal(d, evidence, receipt):
+    key, delivery, checkpoint = check_delivery(d, evidence)
+    result = dict(digest=delivery, evidence=evidence.strip(), receipt=fingerprint(receipt),
+                  accepted_fix=d.load('fix-receipt')['accepted_fix'])
     if d.file_for(key + '-output').exists():
         require(result.items() <= d.load(key + '-output').items(), 'fix output changed')
     else:
@@ -655,6 +668,7 @@ def retire_checkpoint(d, key):
         return
     if fix_checkpoint(d, saved) is not None:
         d.file_for('stage-resume').unlink()
+    d.file_for('fix-evidence').unlink(missing_ok=True)
     d.file_for('fix-receipt').unlink()
 
 

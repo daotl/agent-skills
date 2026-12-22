@@ -115,7 +115,7 @@ def preflight_gaps(d, report, decisions, recovery):
     if (peer.get('permission_category') or peer.get('acp_outcome') or peer.get('acpx_exit') is not None
             or peer.get('message_chunks')):
         reasons.append('permission or execution evidence contradicts preflight unavailability')
-    policies = [inherited, plan_peer_policy(d, recovery.get('partial_review'))]
+    policies = [inherited, plan_peer_policy(d, (recovery or {}).get('partial_review'))]
     try:
         policies.append(d.pr._read_ce_peer_config(strict=True) or {})
     except ValueError as exc:
@@ -378,7 +378,14 @@ def context(d, failure=None):
         evidence['review']['external_diagnostic'] = diagnostic
         evidence['draft'] = text
     peer = (report or {}).get('external_review') or {}
-    if diagnostic or (peer.get('status') == 'failed' and peer.get('failure_class') == 'preflight_unavailable'):
+    if peer and peer.get('status') != 'completed' and (
+        peer.get('failure_class') == 'permission_denied'
+        or peer.get('permission_category')
+        or peer.get('acpx_exit') == 5
+    ):
+        return dict(evidence, eligible=False,
+                    ineligibility_reasons=['permission or safety refusal cannot be accepted'])
+    if diagnostic or peer.get('failure_class') == 'preflight_unavailable':
         gaps = preflight_gaps(d, report, decisions, recovery)
         if gaps:
             return dict(evidence, eligible=False, ineligibility_reasons=gaps)

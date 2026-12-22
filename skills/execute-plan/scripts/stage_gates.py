@@ -879,6 +879,8 @@ def run_check_fix(d, reviewed, raw_fix, *, process=None, publish=True):
         fail_fix(str(exc), 'unknown_state',
                  unblock_condition=f'{exc}; run resume-stage --from fix after correction')
     completed = parsed.get('complete') is True
+    if completed and not publish:
+        d.rf.check_delivery(d, parsed.get('evidence'))
     if completed and changes:
         if saved is None:
             saved = d._matching_fix_receipt(inspect_snapshot=False)

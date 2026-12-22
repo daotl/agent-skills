@@ -278,6 +278,9 @@ def _read_ce_peer_config(*, strict=False):
         if not line or ':' not in line:
             continue
         key, val = (part.strip() for part in line.split(':', 1))
+        if strict and val and not (val[0] in ("'", '"') and val[-1] == val[0]):
+            _require(not re.search(r':(?:\s|$)', val),
+                     'unsupported peer policy YAML; use simple block mappings')
         key = key.strip("'\"")
         val_clean = val.strip('\'"')
         if key in ('review_peer', 'peer_provider', 'external_review_provider', 'cross_model_peer', 'review_agent') and val_clean:
@@ -694,7 +697,7 @@ PEER_POLICY_STRICT_REQUIRED = (
     '(omitted, not_run, and local_fallback cannot satisfy strict peer policy)'
 )
 PEER_POLICY_MISSING_ID = (
-    'completed external_review during a switched run must identify peer provider or route to verify independence'
+    'completed external_review must identify peer provider or route to verify independence'
 )
 PEER_POLICY_GENERIC_ROUTER = (
     'completed external_review using generic router (pi/custom) must identify the underlying vendor '
@@ -713,20 +716,25 @@ PEER_POLICY_REJECTION_REASONS = (
 
 
 def validate_switched_external_review(d, ext, *, route_context=None):
-    """Enforce switched/inherited peer-independence and strict-peer rules on a review receipt's external_review."""
+    """Enforce repository and inherited peer policy on original and replayed receipts."""
     if route_context is None:
         active_route, peer_elig, _ = active_route_context(d)
         require_peer_id = True
     else:
         active_route, peer_elig, require_peer_id = route_context
-    if active_route is None and not peer_elig:
+    # A checkout can require a peer before any switch, and can strengthen inherited policy.
+    configured = _read_ce_peer_config() or {}
+    strict = configured.get('require_independent_peer') or peer_elig.get('require_independent_peer')
+    if active_route is None and not strict:
         return
-    if peer_elig.get('require_independent_peer'):
+    if strict:
         _require(
             ext is not None and ext['status'] == 'completed',
             PEER_POLICY_STRICT_REQUIRED,
         )
-    if ext is not None and ext['status'] == 'completed' and (isinstance(active_route, dict) or peer_elig.get('require_independent_peer')):
+        if active_route is None and route_context is None:
+            active_route = wc.read_pinned_route(d.WORKFLOWS)
+    if ext is not None and ext['status'] == 'completed':
         has_peer_id = bool(_split_route_segments(ext.get('provider')) or _split_route_segments(ext.get('route')))
         if require_peer_id:
             _require(has_peer_id, PEER_POLICY_MISSING_ID)

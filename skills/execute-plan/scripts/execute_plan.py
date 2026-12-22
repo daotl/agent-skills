@@ -1522,8 +1522,16 @@ def check_fix(reviewed, raw_fix, *, process=None):
     with review_writer():
         require(rf.active(driver) and not file_for('stage-blocker').exists(),
                 'fix-only grant retired or blocked; inspect stage-status')
-        evidence = stg.run_check_fix(driver, reviewed, raw_fix, process=process, publish=False)
-        rf.seal(driver, evidence)
+        receipt, _, _ = sd.parse_raw_receipt(raw_fix)
+        if rf.has_output(driver):
+            saved = rf.checked_output(driver)
+            output = load(rf.active(driver) + '-output')
+            require(saved['sha'] == reviewed and output['receipt'] == rf.fingerprint(receipt)
+                    and output['accepted_fix'] == saved.get('accepted_fix'), 'fix output changed')
+            return output['evidence']
+        evidence = stg.run_check_fix(driver, reviewed, receipt if receipt is not None else raw_fix,
+                                     process=process, publish=False)
+        rf.seal(driver, evidence, receipt)
         return evidence
 
 
@@ -1850,7 +1858,7 @@ def _recovery_context(action, allow_code_fixes, *, prepared_fix=False):
     plan = plan_path(load('plan'))
     changes = inspected_changes() if kind == 'plan' else dirty()
     if prepared_fix:
-        # resume_fix_prepare independently checks the append and the exact staged tree.
+        # resume_code_prepare independently checks the append and the exact staged tree.
         changes.discard(str(code_journal()))
     if kind == 'code' and allow_code_fixes:
         require(not any(map(protected, changes)), 'unexpected change to protected files during code fix')
@@ -2407,8 +2415,11 @@ def _finish(kind, reviewed, report, evidence=None, *, sealed_retry=False):
                   and file_for('verified').exists() and load('verified') == [scope, base, reviewed])
         before_digest = sd.worktree_digest(sys.modules[__name__]) if items else None
         if items:
+            # A sealed retry may already have staged this exact tree. replay() checks
+            # the live index and worktree; fix-evidence remains bound to the delivery.
+            delivery_digest = load(partial + '-output')['digest'] if partial else before_digest
             saved_fe, fix_ev = stg.validate_fix_for_commit(
-                sys.modules[__name__], scope, base, reviewed, changes, candidate, before_digest, saved_fix, evidence)
+                sys.modules[__name__], scope, base, reviewed, changes, candidate, delivery_digest, saved_fix, evidence)
             verify_stage = 'final_review.fix_code' if scope == 'final-plan' else 'modules.fix_code'
         else:
             verify_stage = 'final_review.code_action' if scope == 'final-plan' else 'modules.review_code.code_action'

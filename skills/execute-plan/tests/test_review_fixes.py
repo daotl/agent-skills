@@ -10,6 +10,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 from review_fixtures import ExecutePlanFixtureMixin, d  # noqa: E402
+from fixture_env import fixture_fix_receipt  # noqa: E402
 
 
 class ReviewFixesTest(ExecutePlanFixtureMixin, unittest.TestCase):
@@ -333,7 +334,7 @@ class ReviewFixesTest(ExecutePlanFixtureMixin, unittest.TestCase):
             d.check_fix(sha, dict(complete=False, evidence='no edits', blocker=None))
         blocker = d.load('stage-blocker')
         with self.assertRaises(ValueError):
-            d.check_fix(sha, dict(complete=True, evidence='no edits', blocker=None))
+            d.check_fix(sha, fixture_fix_receipt(d, 'no edits'))
         self.assertEqual(d.load('stage-blocker'), blocker)
         d.sd.prepare_stage_resume(d, resume_from='fix', note='resolved')
         full = self.report(missing_tasks=[], decisions=[], prerequisites=[])
@@ -357,11 +358,11 @@ class ReviewFixesTest(ExecutePlanFixtureMixin, unittest.TestCase):
         self.assertEqual(d.review_action(sha, recovered), 'fix')
         d.fix_receipt()
         rf.start(d, token)
-        fix = json.dumps(dict(complete=True, evidence='verification', blocker=None))
+        fix = json.dumps(fixture_fix_receipt(d, 'verification'))
         with self.assertRaises(ValueError):
             d.check_fix(sha, fix)
         path.write_text('fix\n')
-        fix = dict(complete=True, evidence=rf.capture(d, token) + ' verification', blocker=None)
+        fix = fixture_fix_receipt(d, rf.capture(d, token) + ' verification')
         evidence = d.check_fix(sha, fix)
         with patch.object(d, 'verify', side_effect=subprocess.CalledProcessError(1, 'tests')):
             with self.assertRaises(subprocess.CalledProcessError):
@@ -619,15 +620,21 @@ class ReviewFixesTest(ExecutePlanFixtureMixin, unittest.TestCase):
             rf.start(d, ctx['token'])
         path.write_text('fixed feature\n')
         with self.assertRaises(ValueError):
-            d.check_fix(sha, dict(complete=True, evidence='verified', blocker=None))
+            d.check_fix(sha, fixture_fix_receipt(d, 'verified'))
         delivery = subprocess.check_output(capture, text=True).strip()
-        fix = dict(complete=True, evidence=delivery + ' verified', blocker=None)
+        fix = fixture_fix_receipt(d, delivery + ' verified')
         unrelated = Path('unrelated')
         unrelated.write_text('later')
         with self.assertRaises(ValueError):
             d.check_fix(sha, fix)
         unrelated.unlink()
         evidence = d.check_fix(sha, fix)
+        self.assertEqual(d.check_fix(sha, json.dumps(fix)), evidence)
+        original = d.load('fix-evidence')
+        changed = dict(fix['verification_evidence'][0], target='different verification claim')
+        with self.assertRaisesRegex(ValueError, 'fix output changed'):
+            d.check_fix(sha, dict(fix, verification_evidence=[changed]))
+        self.assertEqual(d.load('fix-evidence'), original)
         path.write_text('unrelated\n')
         with self.assertRaises(ValueError):
             d.finish('code', sha, effective, evidence)

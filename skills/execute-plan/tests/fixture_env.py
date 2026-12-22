@@ -18,13 +18,16 @@ def check_fixture_fix(d, reviewed, report, evidence='fixture edit checked'):
         # Legacy fixtures enter after review_action with edits already present.
         ctx = d.load('scope')
         d.store('fix-receipt', dict(scope=ctx['scope'], base=ctx['base'], sha=reviewed, report=report))
+    return d.check_fix(reviewed, fixture_fix_receipt(d, evidence))
+
+
+def fixture_fix_receipt(d, evidence):
     paths = sorted(d.dirty())
     entry = dict(target='fixture edits', behavior_changed=False, existing_tests_inspected=[],
                  tests_added_or_changed=[], tests_reused_unchanged=[], red_or_characterization=None,
                  commands_run=[dict(command='git diff --name-only and git ls-files', outcome=f'{len(paths)} paths')],
                  exception_reason='synthetic Git fixture files without application behavior')
-    return d.check_fix(reviewed, dict(complete=True, evidence=evidence, behavior_change=False,
-                                         verification_evidence=[entry], blocker=None))
+    return dict(complete=True, evidence=evidence, behavior_change=False, verification_evidence=[entry], blocker=None)
 
 
 def finish_code(d, reviewed, report, evidence='fixture edit checked'):

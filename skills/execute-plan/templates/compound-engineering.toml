@@ -91,7 +91,11 @@ ce_sha256 in the separate normalized fix-only receipt, never in an ordinary rece
 match every completed reviewer ID and copy actionable_findings in order as "#N file:line: title" with matching \
 severities. Stop on failed local reviewers or unresolved validation. The only scope_invalid mapping is the exact \
 CE preflight_failed event "host serving family unattested (pi)" with prompt_sent=false, usable_receipt=false and \
-null message_chunks: use preflight_unavailable, preserving the reason and null count. Return \
+null message_chunks: use preflight_unavailable, preserving the reason and null count. For transport_preflight \
+with null message_chunks, map only "no different-provider peer reachable" to preflight_unavailable. Require \
+preflight_failed, prompt_sent=false, usable_receipt=false, matching reviewed_head and null acp_outcome, \
+acpx_exit and permission_category. Preserve the exact reason and null count. Disabled reviews and missing \
+setup inputs do not qualify. Return \
 artifact_failure with the exact CE status and reason, e.g. {"status":"failed","reason":"artifact_incomplete \
 missing_reviewers=correctness,security"} (or artifact_write_denied). Otherwise return artifact_failure=null. \
 Keep external_review independent. Only the initial run requires an empty directory. On recovery, repeat all \

@@ -291,3 +291,34 @@ class PreflightAcceptanceTest(unittest.TestCase):
         optional = report | dict(coverage_complete=True, external_review=dict(status='not_run', usable_receipt=False))
         d.supply_review(d.recovery_context(), optional)
         self.assertEqual(d.review_receipt('plan', sha, optional)['external_review'], optional['external_review'])
+
+    def test_permission_denied_and_local_fallback_preflight_cannot_bypass_acceptance_gates(self):
+        sha = d.begin('plan')
+        denied = dict(coverage_complete=False, findings=['F1'], blockers=['external_peer'], missing_tasks=[],
+                      prerequisites=[], decisions=[], summary='peer refused', skills=[],
+                      external_review=dict(status='failed', usable_receipt=False, failure_class='permission_denied',
+                                           failure_reason='refused', permission_category='refusal', acpx_exit=5))
+        with self.assertRaisesRegex(ValueError, 'external review failed'):
+            d.review_receipt('plan', sha, denied)
+        ctx = d.acceptance_context()
+        self.assertFalse(ctx['eligible'])
+        self.assertNotIn('token', ctx)
+        self.assertIn('permission or safety refusal', ' '.join(ctx['ineligibility_reasons']))
+
+        rec = d.load('recovery')
+        fallback = denied | dict(external_review=dict(
+            status='local_fallback', usable_receipt=False, failure_class='preflight_unavailable',
+            failure_reason='unavailable', coverage_note=d.LOCAL_FALLBACK_NOTE, message_chunks=None))
+        d.store('recovery', rec | dict(external_review=fallback['external_review'], report=fallback))
+        with patch.object(d.pr, '_read_ce_peer_config', return_value={'require_independent_peer': True}):
+            ctx = d.acceptance_context()
+            self.assertFalse(ctx['eligible'])
+            self.assertNotIn('token', ctx)
+            self.assertIn('independent peer required', ' '.join(ctx['ineligibility_reasons']))
+
+    def test_strict_peer_policy_rejects_inline_nested_mapping(self):
+        Path(d.CE_CONFIG).write_text('review: require_independent_peer: true\n')
+        with self.assertRaisesRegex(ValueError, 'unsupported peer policy YAML'):
+            d.pr._read_ce_peer_config(strict=True)
+        Path(d.CE_CONFIG).write_text('peer_model: openai:gpt-5\n')
+        self.assertEqual(d.pr._read_ce_peer_config(strict=True)['model'], 'openai:gpt-5')

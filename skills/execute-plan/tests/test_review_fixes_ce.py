@@ -10,6 +10,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 from review_fixtures import CETempDirFixtureMixin, d, rtp  # noqa: E402
+from fixture_env import fixture_fix_receipt  # noqa: E402
 
 
 class ReviewFixesCETest(CETempDirFixtureMixin, unittest.TestCase):
@@ -84,14 +85,15 @@ class ReviewFixesCETest(CETempDirFixtureMixin, unittest.TestCase):
         d.rf.authorize(d, attempt, raw, token, 'fix', 'owner', 'agent')
         self.assertEqual(d.code_route(), 'fix')
         with self.assertRaisesRegex(ValueError, 'environment_unavailable'):
-            d.check_fix(sha, dict(complete=False, evidence='environment unavailable'))
+            d.check_fix(sha, dict(complete=False, evidence='environment unavailable', behavior_change=False,
+                                  verification_evidence=[], blocker=None))
         d.sd.prepare_stage_resume(d, resume_from='fix', note='restored')
         checkpoint = d.load('stage-resume')
         self.assertEqual(d.code_route(), 'fix')
         receipt = d.fix_receipt()
         d.rf.start(d, token)
         Path('feature.txt').write_text('fixed\n')
-        fix = dict(complete=True, evidence=d.rf.capture(d, token) + ' verification')
+        fix = fixture_fix_receipt(d, d.rf.capture(d, token) + ' verification')
         with self.assertRaises(ValueError):
             d.check_fix(sha, dict(fix, evidence='wrong digest'))
         self.assertEqual(d.load('stage-resume'), checkpoint)
@@ -116,8 +118,8 @@ class ReviewFixesCETest(CETempDirFixtureMixin, unittest.TestCase):
         receipt = d.fix_receipt()
         d.rf.start(d, token)
         Path('feature.txt').rename('renamed.txt')
-        evidence = d.check_fix(sha, dict(complete=True, evidence=d.rf.capture(d, token) + ' checked'))
-        with patch.object(d, 'commit_review', side_effect=InterruptedError('interrupted')):
+        evidence = d.check_fix(sha, fixture_fix_receipt(d, d.rf.capture(d, token) + ' checked'))
+        with patch.object(d.rc, 'build_append_prep', side_effect=InterruptedError('interrupted')):
             with self.assertRaisesRegex(ValueError, 'interrupted'):
                 d.finish('code', sha, receipt, evidence)
         self.assertEqual(d.git('write-tree'), d.load(d.rf.active(d) + '-output')['tree'])
@@ -136,7 +138,7 @@ class ReviewFixesCETest(CETempDirFixtureMixin, unittest.TestCase):
         receipt = d.fix_receipt()
         d.rf.start(d, token)
         Path('feature.txt').write_text('fixed\n')
-        evidence = d.check_fix(sha, dict(complete=True, evidence=d.rf.capture(d, token) + ' checked'))
+        evidence = d.check_fix(sha, fixture_fix_receipt(d, d.rf.capture(d, token) + ' checked'))
         failure = subprocess.CalledProcessError(1, ['check'])
         with patch.object(d, 'verify', side_effect=failure), self.assertRaises(subprocess.CalledProcessError):
             d.finish('code', sha, receipt, evidence)
@@ -415,3 +417,28 @@ class ReviewFixesCETest(CETempDirFixtureMixin, unittest.TestCase):
         self.assertFalse(d.file_for('fix-receipt').exists())
         d.supply_review(d.recovery_context(), self._report())
         self.assertEqual(d.review_action(sha, d.review_receipt('code', sha, self._report())), 'clean')
+
+    def test_partial_fix_accepts_prelaunch_ce_transport_preflight_with_null_chunks(self):
+        self._stopped_ce()
+        binding = d.load('recovery')['ce_artifacts']
+        attempt, raw = self._partial_ce_result(binding, acpx_exit=None)
+        review = Path(binding['run_dir']) / 'review.json'
+        merged = json.loads(review.read_text())
+        merged['peer']['evidence'].update(message_chunks=None, acp_outcome=None, acpx_exit=None,
+                                          failure_reason='no different-provider peer reachable')
+        review.write_text(json.dumps(merged))
+        report = json.loads(raw)
+        report['external_review'].update(message_chunks=None, acp_outcome=None, acpx_exit=None,
+                                         failure_reason='no different-provider peer reachable')
+        report['ce_sha256'] = d.rf.digest(review.read_bytes())
+        ctx = d.rf.context(d, attempt, json.dumps(report))
+        self.assertTrue(ctx['eligible'])
+        self.assertIn('token', ctx)
+        for reason in ('CROSS_MODEL_MAX_PEERS=0 disables cross-model pass',
+                       'host-vetted review constraints missing', 'large diff requires a compact orchestrator review map'):
+            merged['peer']['evidence']['failure_reason'] = reason
+            report['external_review']['failure_reason'] = reason
+            review.write_text(json.dumps(merged))
+            report['ce_sha256'] = d.rf.digest(review.read_bytes())
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, 'unsupported CE preflight'):
+                d.rf.context(d, attempt, json.dumps(report))
