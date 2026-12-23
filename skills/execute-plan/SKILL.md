@@ -2,7 +2,7 @@
 name: execute-plan
 description: Execute a human-approved implementation plan as reviewed local Git commits - plan review until clean or explicit human acceptance of the current draft and its risks, implementation module by module, a code review loop per module, and a whole-plan review for multi-module plans. Use when a human approves a specific committed plan and revision for implementation, or asks to execute or run an approved plan. Never pushes, opens a PR or deploys.
 metadata:
-  version: "0.9.0"
+  version: "0.10.0"
 ---
 
 # execute-plan
