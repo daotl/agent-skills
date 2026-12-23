@@ -1,0 +1,554 @@
+"""Read-only compatibility and boundary selection for execute-plan adoption."""
+import hashlib
+import json
+import re
+import shlex
+import subprocess
+
+from acceptance_cli import REV_RE, require
+import plan_markdown as pmd
+import workflow_config as wc
+
+
+SEQUENCE = {'implement': 1, 'impl_verified': 2, 'simplify': 3, 'verify': 4,
+            'review': 5, 'fix': 6, 'fix_verified': 7, 'clean': 8}
+_UNITS = re.compile(r'^(?P<scope>[^:#\s]+):(?P<stage>[a-z_]+)(?:#(?P<round>[1-9][0-9]*))?$')
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     ensure_ascii=True).encode()).hexdigest()
+
+
+def ancestor(a, b):
+    if not isinstance(a, str) or not REV_RE.fullmatch(a):
+        return False
+    result = subprocess.run(['git', 'merge-base', '--is-ancestor', a, b], capture_output=True)
+    require(result.returncode in (0, 1), 'cannot inspect evidence commit ancestry')
+    return result.returncode == 0
+
+
+def blob(d, rev, path):
+    entry = d.git('--literal-pathspecs', 'ls-tree', rev, '--', str(path))
+    if not entry:
+        return None
+    mode, kind, oid = entry.split('\t', 1)[0].split()
+    require(kind == 'blob' and mode in ('100644', '100755'), f'invalid evidence path: {path}')
+    return oid
+
+
+def approved_text(d, rev, plan):
+    oid = blob(d, rev, plan)
+    require(oid is not None, f'plan does not exist at {rev}')
+    return subprocess.check_output(['git', 'cat-file', 'blob', oid]).decode()
+
+
+def plan_parts(d, text):
+    ids, declarations = d.plan_units(text)
+    front, body = pmd.split_frontmatter(text)
+    lines = body.splitlines()
+    headings_all = pmd.scan_headings(body)
+    units = [h for h in headings_all if h.unit_id]
+    headings = [(h.unit_id, h.level, h.title) for h in units]
+    require(ids == [h[0] for h in headings], 'unsupported unit heading format for adoption')
+    unit_text = {}
+    shared = list(lines[:units[0].start_line]) if units else lines
+    for h in units:
+        end = next((n.start_line for n in headings_all if n.start_line > h.start_line and n.level <= h.level), len(lines))
+        unit_text[h.unit_id] = '\n'.join(lines[h.start_line:end]).strip()
+        next_unit = next((n.start_line for n in units if n.start_line > h.start_line), len(lines))
+        shared.extend(lines[end:next_unit])
+    return (headings, declarations), unit_text, (front, '\n'.join(shared).strip())
+
+
+def names(partition):
+    return [','.join(m['refs']) for m in partition['modules']]
+
+
+def journal_paths(plan):
+    return {str(p) for p in wc.plan_journal_paths(plan)}
+
+
+def review_exclusions(plan):
+    # These files are independently approved/audited; only adoption may compare across them.
+    return journal_paths(plan) | {str(plan), str(plan.with_name(plan.stem + '-review.md'))}
+
+
+def pathspec(exclusions):
+    return ['--', '.', *(f':(exclude,literal){p}' for p in sorted(exclusions))]
+
+
+def patch_summary(d, base, head, exclusions):
+    args = ['git', 'diff', '--no-ext-diff', '--no-textconv', '--binary', base, head, *pathspec(exclusions)]
+    proc = subprocess.run(args, check=True, capture_output=True)
+    paths = d.git_paths('diff', '--no-renames', '--name-only', '-z', base, head, *pathspec(exclusions))
+    return dict(base=base, head=head, sha256=hashlib.sha256(proc.stdout).hexdigest(),
+                paths=sorted(paths), excludes=sorted(exclusions))
+
+
+def _only_runtime_pin_changed(d, base, head):
+    path = 'skills-lock.json'
+    def parts(rev):
+        oid = blob(d, rev, path)
+        if oid is None:
+            return None
+        data = json.loads(subprocess.check_output(['git', 'cat-file', 'blob', oid]))
+        skill = data['skills']['execute-plan']
+        if (skill.get('source') != 'daotl/agent-skills' or skill.get('sourceType') != 'github'
+                or skill.get('skillPath') != 'skills/execute-plan/SKILL.md'):
+            return None
+        for key in ('commit', 'ref', 'computedHash'):
+            skill.pop(key, None)
+        return data
+    try:
+        prior = parts(base)
+        return prior is not None and prior == parts(head)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def equal_tree(d, a, b, excluded):
+    return not d.git_paths('diff', '--no-renames', '--name-only', '-z', a, b, *pathspec(excluded))
+
+
+def _entry(source, boundary, status, reason, **fields):
+    return dict(boundary=boundary, source_run=source['id'], runtime_version=source['version'],
+                status=status, reason_code=reason, **fields)
+
+
+def _target(raw, scopes):
+    if raw is None:
+        return None
+    if raw in ('plan', 'plan:accepted', 'plan:clean', 'partition', 'size_modules'):
+        return raw, None, None
+    match = _UNITS.fullmatch(raw)
+    require(match is not None, f'invalid adoption boundary: {raw}')
+    scope, stage, round_no = match['scope'], match['stage'], match['round']
+    if scope == 'final-plan':
+        scope = 'final'
+    if stage == 'verified':
+        stage = 'verify'
+    require(stage in SEQUENCE and (round_no is None or stage in ('review', 'fix', 'fix_verified'))
+            and (scope == 'final' or scope in scopes)
+            and (scope != 'final' or stage in ('review', 'fix', 'fix_verified', 'clean')),
+            f'unknown adoption boundary: {raw}')
+    return scope, stage, int(round_no) if round_no else None
+
+
+def _review_policy_ok(d, source, reviewed, head, policy, report):
+    # Without comparable configuration/route and a current valid report, reuse is unsafe.
+    if source.get('review_policy') != policy or not isinstance(report, dict):
+        return False
+    if d.committed_config(reviewed) != d.committed_config(head):
+        return False
+    try:
+        d.validate_report(report, route_context=(policy.get('route'), policy.get('peer') or {}, True))
+    except ValueError:
+        return False
+    return True
+
+
+def _source_verification(d, source, scope):
+    arts = source.get('artifacts') or {}
+    current = source.get('scope') or {}
+    if current.get('scope') == scope:
+        base = current.get('base')
+        verified = arts.get('verified') or arts.get('impl-verified')
+        verified_at = verified[2] if isinstance(verified, list) and len(verified) == 3 and verified[:2] == [scope, base] else None
+        record = arts.get('verification')
+        impl = arts.get('impl-verified')
+        hint = (arts.get('impl-handoff') or {}).get('impl_head')
+        if hint and impl == [scope, base, hint]:
+            implemented_at = hint
+        else:
+            implemented_at = verified_at
+        if verified_at and d.pm.saved_verification(record, scope, base, verified_at):
+            return dict(scope=scope, base=base, implemented=implemented_at, verified=verified_at, verification=record,
+                        simplify=arts.get('simplify'), handoff=arts.get('impl-handoff'), kind='driver-verification')
+        delivery = source.get('implementation') or {}
+        if delivery.get('scope') == scope and delivery.get('base') == base:
+            return dict(scope=scope, base=base, implemented=delivery['head'], verified=None,
+                        verification=None, simplify=None, handoff=None, kind='implementation-delivery')
+    # Completed modules rotate the live verification/scope files. Use the matching committed review intent.
+    for review in reversed(source.get('reviews') or []):
+        if review.get('scope') == scope and review.get('outcome') == 'clean' and review.get('verification'):
+            return dict(scope=scope, base=review['base'], implemented=review['reviewed'], verified=review['reviewed'],
+                        verification=review['verification'], simplify=review.get('simplify'), handoff=None,
+                        kind='committed-review-verification')
+    return None
+
+
+def _changes_to_unit(current, old, scope):
+    _, new_u, new_shared = current
+    _, old_u, old_shared = old
+    return new_shared != old_shared or any(new_u.get(u) != old_u.get(u) for u in scope.split(','))
+
+
+def _matching_partition(d, plan, current, source):
+    part = source.get('partition')
+    if not part:
+        return False
+    historical = plan_parts(d, approved_text(d, part['reviewed_sha'], plan))
+    return historical[0] == current[0]
+
+
+def _review_match(d, candidate, current_patch, source, head, policy, exclusions):
+    loc = candidate.get('reviewed')
+    if not loc or not ancestor(loc, head) or not candidate.get('patch_sha256'):
+        return False
+    if candidate.get('base') != current_patch['base']:
+        return False
+    return (candidate['patch_sha256'] == current_patch['sha256']
+            and not d.git_paths('diff', '--no-renames', '--name-only', '-z', loc, head, *pathspec(exclusions))
+            and _review_policy_ok(d, source, loc, head, policy, candidate.get('report')))
+
+
+def _stage_rank(boundary):
+    stage, _, round_no = boundary.partition('#')
+    if SEQUENCE[stage] >= SEQUENCE['review'] and stage != 'clean':
+        return 10 + int(round_no or 10_000) * 3 + (SEQUENCE[stage] - SEQUENCE['review'])
+    return 100_000 if stage == 'clean' else SEQUENCE[stage]
+
+
+def _stage_allowed(stage, cap):
+    if cap is None:
+        return True
+    boundary, number = cap
+    if boundary == 'review' and number is None:
+        return stage.split('#', 1)[0] not in ('fix', 'fix_verified', 'clean')
+    return _stage_rank(stage) <= _stage_rank(boundary + (f'#{number}' if number else ''))
+
+
+def _active_plan(d, plan, head, scope, proof, selected, policy, cap, entries):
+    source, evidence = proof
+    base = evidence['base']
+    ex = review_exclusions(plan)
+    require(ancestor(evidence['implemented'], head) and ancestor(base, evidence['implemented']),
+            f'{scope}: implementation commits are absent from the destination')
+    patch = patch_summary(d, base, head, ex)
+    original_patch = patch_summary(d, base, evidence['implemented'], ex)
+    verify_at = evidence['verified']
+    if verify_at:
+        require(ancestor(verify_at, head) and ancestor(evidence['implemented'], verify_at),
+                f'{scope}: verification commit is absent from the destination')
+        original_patch = patch_summary(d, base, verify_at, ex)
+    new_paths = set(patch['paths']) - set(original_patch['paths'])
+    imported_since = verify_at or evidence['implemented']
+    imported = []
+    for line in d.git('log', '--reverse', '--format=%H%x09%s', f'{imported_since}..{head}', *pathspec(ex)).splitlines():
+        commit, _, subject = line.partition('\t')
+        if subject.startswith(f'code review ({scope}): ') and any(
+            r.get('commit') == commit for s in selected for r in (s.get('reviews') or [])
+        ):
+            continue
+        imported.append(commit)
+    if new_paths:
+        # Keep a runtime-only pin change in the patch and checks, but not as ambiguous module work.
+        allowed = {'skills-lock.json'} if _only_runtime_pin_changed(d, imported_since, head) else set()
+        # Supplemental paths need a scope-labelled commit and fresh human authorization.
+        for commit in imported:
+            subject = d.git('show', '-s', '--format=%s', commit)
+            if re.search(rf'(?<![\w,]){re.escape(scope)}(?![\w,])', subject):
+                allowed |= d.git_paths('diff', '--no-renames', '--name-only', '-z', f'{commit}^', commit)
+        require(new_paths <= allowed, f'{scope}: changes outside the retained module need explicit scope attribution: ' + ', '.join(sorted(new_paths - allowed)))
+    require(patch['paths'] and not any(d.protected(p) for p in patch['paths']),
+            f'{scope}: retained module has an empty patch or changes protected paths')
+    entries.append(_entry(source, f'{scope}:implement', 'adoptable', 'committed_implementation',
+                          head=evidence['implemented'], base=base, evidence=evidence['kind']))
+    simplify = evidence['simplify']
+    if simplify:
+        entries.append(_entry(source, f'{scope}:simplify', 'adoptable', 'committed_simplification',
+                              outcome=simplify.get('status'), head=simplify.get('head')))
+    same_tree = verify_at is not None and equal_tree(d, verify_at, head, journal_paths(plan)) and not imported
+    expected_checks = ['git diff --check', *map(shlex.join, d.selected_checks(set(patch['paths'])))]
+    record = evidence['verification'] or {}
+    same_checks = record.get('driver') == expected_checks
+    verify_ok = same_tree and same_checks
+    verify_status = 'adoptable' if verify_ok else 'stale'
+    reason = 'matching_driver_checks' if verify_ok else 'verification_input_changed' if verify_at else 'verification_missing'
+    # Split runtimes may have a verification checkpoint before and after simplify.
+    entries.extend(_entry(source, f'{scope}:{stage}', verify_status, reason, head=verify_at,
+                          reearn=None if verify_ok else f'{scope}:verify')
+                   for stage in ('impl_verified', 'verify'))
+    needs_simplify = bool(d.stage('simplify')) and (not simplify or not _stage_allowed('simplify', cap))
+    active = dict(scope=scope, base=base, patch=patch, imports=imported, needs_simplify=needs_simplify,
+                  verification=record if verify_ok else None, skills=[], source_run=source['id'],
+                  verification_source=record or None, simplify=simplify,
+                  first_stage=('simplify' if needs_simplify else 'review')
+                  if verify_ok and _stage_allowed('verify', cap) else 'verify',
+                  findings=[], used_rounds=0, fix_report=None)
+    if not simplify and source['version'] not in {'0.6.0', '0.7.0', '0.8.0'} and not verify_at:
+        active['first_stage'] = 'verify'
+    rounds = {}
+    for src in selected:
+        for r in src.get('reviews') or []:
+            if r.get('scope') == scope and r.get('base') == base:
+                number = r.get('logical_round', r['round'])
+                if number not in rounds or (not rounds[number][1].get('commit') and r.get('commit')):
+                    rounds[number] = (src, r)
+    for number, (src, review) in sorted(rounds.items()):
+        stage = f'review#{number}'
+        if not _stage_allowed(stage, cap):
+            continue
+        outcome = review['outcome']
+        report = review.get('report') or {}
+        findings = report.get('findings') or []
+        exact = outcome != 'incomplete' and _review_match(d, review, patch, src, head, policy, ex)
+        entries.append(_entry(src, f'{scope}:{stage}', 'adoptable' if exact else 'stale',
+                              'matching_review' if exact else 'incomplete_review' if outcome == 'incomplete' else 'review_input_changed',
+                              head=review.get('reviewed'), findings=findings,
+                              outcome=outcome, reearn=None if exact else f'{scope}:review'))
+        if outcome != 'incomplete':
+            active['used_rounds'] = max(active['used_rounds'], number)
+        elif imported and findings:
+            # An authorized imported fix is not a fresh review, but it uses a round.
+            active['used_rounds'] = max(active['used_rounds'], number)
+        elif findings or outcome == 'incomplete':
+            active['incomplete_review'] = True
+        if findings and outcome not in ('clean', 'fixed'):
+            active['findings'] = findings
+        if outcome == 'fixed':
+            for fixed in ('fix','fix_verified'):
+                if _stage_allowed(f'{fixed}#{number}', cap):
+                    entries.append(_entry(src, f'{scope}:{fixed}#{number}', verify_status, reason,
+                                          head=review.get('commit'), reearn=None if verify_ok else f'{scope}:verify'))
+        if exact and outcome == 'findings' and findings:
+            active['fix_report'] = report
+            if verify_ok and not needs_simplify:
+                active['first_stage'] = 'fix'
+    return active
+
+
+def _clean_candidates(d, plan, head, scope, resume_base, current, sources, policy, cap):
+    for source in sources:
+        for review in source.get('reviews') or []:
+            if (review.get('scope') != scope or review.get('outcome') != 'clean'
+                    or not review.get('commit') or not review.get('verification')):
+                continue
+            base, reviewed, commit = review['base'], review['reviewed'], review['commit']
+            if not ancestor(resume_base, base) or not ancestor(commit, head):
+                continue
+            if _changes_to_unit(current, plan_parts(d, approved_text(d, reviewed, plan)), scope):
+                continue
+            paths = sorted(d.git_paths('diff', '--no-renames', '--name-only', '-z', base, reviewed,
+                                       *pathspec(review_exclusions(plan))))
+            if not paths or d.git('--literal-pathspecs', 'log', '--format=%H', '--full-history',
+                                  f'{commit}..{head}', '--', *paths):
+                continue
+            if review.get('patch_sha256') != patch_summary(d, base, reviewed, journal_paths(plan))['sha256']:
+                continue
+            if not _review_policy_ok(d, source, reviewed, head, policy, review.get('report')):
+                continue
+            if cap is None or _stage_allowed(f"review#{review['round']}", cap):
+                yield source, review
+
+def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
+    """Reduce observed ledgers to one compatible prefix plus an explicit first action."""
+    policy = policy or {}
+    current = plan_parts(d, approved_text(d, head, plan))
+    partition_sources = [s for s in sources if s.get('partition')]
+    scopes = {scope for s in partition_sources for scope in names(s['partition'])}
+    cap = _target(boundary, scopes)
+    plan_rows, valid_plan = [], None
+    for source in sources:
+        result = source.get('plan_result')
+        if result is None:
+            continue
+        approved = result['head']
+        same = blob(d, approved, plan) == blob(d, head, plan)
+        status = same and (result['outcome'] == 'accepted_by_human' or _review_policy_ok(
+            d, source, approved, head, policy, result.get('report')))
+        label = 'plan:accepted' if result['outcome'] == 'accepted_by_human' else 'plan:clean'
+        plan_rows.append(_entry(source, label, 'adoptable' if status else 'stale',
+                                'same_plan' if status else 'plan_or_policy_changed', head=approved,
+                                attribution=result.get('attribution'), reearn=None if status else 'plan:review'))
+        if status and (valid_plan is None or (label == 'plan:clean' and valid_plan['boundary'] == 'plan:accepted')):
+            if not cap or cap[0] not in ('plan:accepted','plan:clean') or cap[0] == label:
+                valid_plan = plan_rows[-1]
+    partition_rows, choices = [], []
+    for source in partition_sources:
+        part = source['partition']
+        valid = (_matching_partition(d, plan, current, source)
+                 and ancestor(d.partition_base(part), head))
+        if valid:
+            d.modules(plan, part, text=approved_text(d, head, plan))
+            choices.append(source)
+        partition_rows.append(_entry(source, 'partition', 'adoptable' if valid else 'rejected',
+                                     'matching_unit_headings_and_order' if valid else 'partition_inputs_changed',
+                                     head=d.partition_base(part), scopes=names(part)))
+    empty = dict(available=False, next_stage='plan:review', plan_result=valid_plan, partition=None,
+                 entries=plan_rows + partition_rows, adopted=[], completed={}, skipped={}, active=None, final_clean=False,
+                 authorization_reasons=[])
+    if not valid_plan:
+        return empty
+    empty.update(available=True, next_stage='partition', adopted=[valid_plan],
+                 authorization_reasons=['human_plan_acceptance'] if valid_plan['boundary']=='plan:accepted' else [])
+    if cap and cap[0].startswith('plan'):
+        return empty
+    if not choices or cap and cap[0] == 'size_modules':
+        for src in sources:
+            sizing = src.get('sizing')
+            if not sizing:
+                continue
+            if (ancestor(sizing['base'], head)
+                    and blob(d, sizing['base'], plan) == blob(d, head, plan)
+                    and equal_tree(d, sizing['base'], head, review_exclusions(plan))):
+                d.modules(plan, sizing['proposal'], text=approved_text(d, head, plan))
+                row = _entry(src, 'size_modules', 'adoptable', 'validated_sizing_proposal', head=sizing['base'])
+                empty['entries'].append(row)
+                if not cap or cap[0] in ('size_modules','partition'):
+                    return dict(empty, sizing=sizing, adopted=[valid_plan, row], next_stage='partition')
+        return dict(empty, available=cap is None)
+    results = []
+    for choice in choices:
+        part = choice['partition']
+        if cap and cap[1] and cap[0] != 'final' and cap[0] not in names(part):
+            continue
+        peers = [s for s in choices if names(s['partition']) == names(part)]
+        adopted = [valid_plan, next(r for r in partition_rows if r['source_run'] == choice['id'])]
+        entries = plan_rows + partition_rows
+        auth = list(empty['authorization_reasons'])
+        completed, skipped, verified_completed, recheck = {}, {}, {}, []
+        groups = [dict(g) for g in part['modules']]
+        part_input = plan_parts(d, approved_text(d, part['reviewed_sha'], plan))
+        for scope, group in zip(names(part), groups, strict=True):
+            if _changes_to_unit(current, part_input, scope):
+                group['acceptance'] = 'Use the acceptance criteria in the currently approved unit text and shared plan requirements.'
+        active, final_clean = None, False
+        resume_base = d.partition_base(part)
+        next_stage = ''
+        for scope in names(part):
+            if cap and cap[0] == 'partition':
+                next_stage = f'{scope}:implement'
+                break
+            scope_cap = cap[1:] if cap and cap[0] == scope else None
+            eligible_clean = next(_clean_candidates(d, plan, head, scope, resume_base, current,
+                                                    peers, policy, scope_cap), None)
+            if eligible_clean:
+                src, cr = eligible_clean
+                completed[scope] = cr['commit']
+                resume_base = cr['commit']
+                verified_completed[scope] = cr
+                if not equal_tree(d, cr['reviewed'], head, journal_paths(plan)):
+                    patch = patch_summary(d, cr['base'], cr['reviewed'], review_exclusions(plan))
+                    recheck.append({'scope': scope, 'base': cr['base'], 'paths': patch['paths']})
+                    entries.append(_entry(src, f'{scope}:verify', 'stale', 'verification_input_changed',
+                                          head=cr['reviewed'], reearn=f'{scope}:verify'))
+                adopted.append(_entry(src, f'{scope}:clean', 'adoptable', 'unchanged_reviewed_scope', head=cr['reviewed']))
+                if scope_cap:
+                    entries.append(_entry(src, f"{scope}:review#{cr['round']}", 'adoptable',
+                                          'matching_clean_review', head=cr['reviewed']))
+                    break
+                continue
+            skip = next(((s, s['skipped'][scope]) for s in peers if scope in (s.get('skipped') or {})
+                         and ancestor(resume_base, s['skipped'][scope]['jump_commit'])
+                         and ancestor(s['skipped'][scope]['jump_commit'], head)), None)
+            if skip and not scope_cap:
+                src, state = skip
+                skip_plan = plan_parts(d, approved_text(d, state['from_head'], plan))
+                if _changes_to_unit(current, skip_plan, scope):
+                    auth.append('skip_plan_requirements_changed')
+                skipped[scope] = state
+                resume_base = state['jump_commit']
+                auth.append('skipped_module')
+                adopted.append(_entry(src, f'{scope}:skipped', 'adoptable', 'human_authorized_skip',
+                                      attribution=state['authorization'], head=resume_base))
+                continue
+            proofs = [(s, p) for s in peers if (p := _source_verification(d, s, scope))
+                      and ancestor(resume_base, p['base']) and ancestor(p['implemented'], head)
+                      and (not p['verified'] or ancestor(p['verified'], head))]
+            if proofs:
+                error = None
+                proofs.sort(key=lambda item: bool(item[1]['verified']), reverse=True)
+                for candidate in proofs:
+                    active_rows = []
+                    try:
+                        active = _active_plan(d, plan, head, scope, candidate, peers, policy, scope_cap, active_rows)
+                    except ValueError as exc:
+                        error = str(exc)
+                        continue
+                    entries += active_rows
+                    adopted += [r for r in active_rows if r['status'] == 'adoptable']
+                    break
+                if active is None:
+                    next_stage = f'{scope}:verify'
+                    entries.append(_entry(proofs[0][0], next_stage, 'rejected', 'uncertain_module_scope', detail=error))
+                    break
+                if active['imports']:
+                    auth.append('imported_commits')
+                if (active.get('simplify') or {}).get('status') == 'skipped_by_human':
+                    auth.append('human_simplify_waiver')
+                if active.get('incomplete_review') or active['findings'] and active['first_stage'] != 'fix':
+                    auth.append('incomplete_review')
+                next_stage = f"{scope}:{active['first_stage']}"
+            else:
+                next_stage = f'{scope}:implement'
+            break
+        resolved_count = len(completed) + len(skipped)
+        if not next_stage:
+            next_stage = f'{names(part)[resolved_count]}:implement' if resolved_count < len(groups) else 'final:review'
+        if resolved_count == len(groups):
+            if len(groups) == 1 and not skipped:
+                final_clean = True
+            else:
+                reviews = [(s, r) for s in peers for r in (s.get('reviews') or []) if r.get('scope') == 'final-plan']
+                ex = review_exclusions(plan)
+                patch = patch_summary(d, d.partition_base(part), head, ex)
+                active = dict(scope='final-plan', base=patch['base'], patch=patch, imports=[], findings=[],
+                              used_rounds=0, first_stage='review', fix_report=None, verification=None)
+                imports = d.git('log', '--reverse', '--format=%H', f'{resume_base}..{head}', *pathspec(ex)).splitlines()
+                active['imports'] = imports
+                if imports:
+                    auth.append('imported_commits')
+                for src, r in reviews:
+                    exact = _review_match(d, r, patch, src, head, policy, ex)
+                    number = r['round']
+                    if cap and cap[0] == 'final' and not _stage_allowed(f'review#{number}', cap[1:]):
+                        continue
+                    entries.append(_entry(src, f'final:review#{number}', 'adoptable' if exact else 'stale',
+                                          'matching_review' if exact else 'review_input_changed',
+                                          findings=(r.get('report') or {}).get('findings', []), head=r.get('reviewed')))
+                    if r['outcome'] != 'incomplete':
+                        active['used_rounds'] = max(active['used_rounds'], number)
+                    if exact and r['outcome'] == 'clean' and r.get('verification'):
+                        final_clean = True
+                        adopted.append(_entry(src, 'final:clean', 'adoptable', 'matching_review', head=r['reviewed']))
+                        active['final_review'] = r
+                    elif exact and r['outcome'] == 'findings':
+                        active['fix_report'] = r['report']
+                        next_stage = 'final:fix'
+                    elif r['outcome'] in ('findings','incomplete'):
+                        active['findings'] = (r.get('report') or {}).get('findings', [])
+                        auth.append('incomplete_review')
+            if final_clean:
+                next_stage = 'done'
+        # A normal implementation start must not hide code already landed above the intended boundary.
+        unexpected = (active is None and next_stage.endswith(':implement') and not equal_tree(
+            d, resume_base, head, review_exclusions(plan)))
+        if unexpected:
+            entries.append(_entry(choice, next_stage, 'rejected', 'unattributed_committed_work'))
+        remaining = not active or final_clean or active['used_rounds'] < d.review_limits()[
+            'final_review' if active['scope'] == 'final-plan' else 'code_review'] or active.get('fix_report') is not None
+        if not remaining:
+            entries.append(_entry(choice, next_stage, 'rejected', 'review_budget_exhausted'))
+        available = not unexpected and remaining and not any(
+            r['status'] == 'rejected' and r['boundary'] == next_stage for r in entries)
+        if cap and cap[1] and cap[0] in names(part):
+            target_idx = names(part).index(cap[0])
+            available = bool(available and (target_idx < resolved_count or active and active['scope'] == cap[0]
+                                            or cap[1]=='implement' and next_stage==f'{cap[0]}:implement'))
+        if cap and cap[0] == 'final':
+            available = bool(available and resolved_count == len(groups))
+        if cap and cap[2] is not None:
+            exact_name = f'{cap[0]}:{cap[1]}#{cap[2]}'
+            available = bool(available and any(r['boundary'] == exact_name for r in entries))
+        results.append(dict(empty, available=bool(available), entries=entries, adopted=adopted,
+                            partition={**part, 'modules': groups, 'source_run': choice['id']},
+                            completed=completed, completed_reviews=verified_completed, recheck=recheck,
+                            skipped=skipped, active=active,
+                            next_stage=next_stage, final_clean=final_clean,
+                            authorization_reasons=sorted(set(auth))))
+    if not results:
+        return dict(empty, available=False)
+    return max(results, key=lambda r: (r['available'], len(r['completed'])+len(r['skipped']), bool(r['active']),
+                                       bool(r['final_clean']), len(r['adopted'])))

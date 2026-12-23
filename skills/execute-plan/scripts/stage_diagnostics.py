@@ -215,6 +215,9 @@ def stage_status(d):
     stage_hint = active_blocker['stage'] if isinstance(active_blocker, dict) else 'modules.implement'
     category_hint = active_blocker['category'] if isinstance(active_blocker, dict) else None
     first_unverified = determine_resume_from(d, stage_hint, observed, category=category_hint)
+    adoption = optional_artifact(d, 'adoption') or optional_artifact(d, 'adoption-baseline')
+    if adoption and not d.file_for('adoption-verified').exists() and observed['head'] == adoption['audit']:
+        first_unverified = adoption['next_stage']
     status = {
         'schema_version': SCHEMA_VERSION,
         'plan_review_completed': plan_review_done(d),
@@ -234,6 +237,7 @@ def stage_status(d):
         'impl_reconcile': optional_artifact(d, 'impl-reconcile'),
         'simplify': optional_artifact(d, 'simplify'),
         'simplify_screen': optional_artifact(d, 'simplify-screen'),
+        'adoption': adoption,
         'context': None,
     }
     fix = optional_artifact(d, 'fix-receipt')

@@ -197,6 +197,25 @@ python3 "$driver" switch-provider --run "$run_id" --context "$token" \
 - If the new primary execution route coincides with the configured independent review peer (for example, `agy` / `gemini-4-neon-high` coinciding with an `antigravity` peer), `switch-context` flags peer independence reassessment and `execute-plan` rejects any `external_review.status == "completed"` receipt claiming same-model/same-provider independence (requiring either a genuinely independent alternative peer, an authorized `local_fallback` recorded as `本地替代，未获独立跨模型回执`, or blocking when independent coverage is mandatory).
 - After dispatch, `switch-provider` verifies the child run's routing and first provider event, recording the audit trail and proof in `<git-dir>/execute-plan-switches/<switch-id>/`. If execution still routes to the old or wrong provider, it cancels the child run and stops with a routing error rather than consuming more quota. When running detached, re-attach the watcher with `watch-run --run <child-run-id>`.
 
+### Adopt progress from earlier runs
+
+Use the **newly installed** driver, not an earlier run's pinned driver. The source runs must be stopped and belong to the same local Git repository. Leave their worktrees, runtimes and artifacts in place. In a clean checkout at the new approved revision:
+
+```sh
+python3 "$driver" adopt-context --plan "$plan" --from-run "$old_a" --from-run "$old_b" --to U2:review
+```
+
+Omit `--to` to choose the furthest compatible prefix. A preview names every selected source and runtime, stale proof and its next required step, and the Git base, paths and digest of the upcoming review. `:review#N` refers to a recorded round, not permission to skip that review. The same module group keeps its original base; changed plan requirements come from the newly approved plan. A stale verification or incomplete review does not mark work clean.
+
+When `authorization_reasons` is nonempty, show the human the exact preview and obtain explicit approval for this adoption, including reused human acceptance, skips, incomplete review history and imported commits. Repeat the preview with `--authorized-by HUMAN --executed-by AGENT --reason REASON` to obtain a token bound to those actors and that reason. A person running the command directly may supply only `--reason`; do not use that form on a person's behalf. Clean-only work does not require those flags. Then apply the same token, with identical attribution flags when used:
+
+```sh
+python3 "$driver" approve "$plan" "$rev" --adopt "$token" \
+  --authorized-by "$human" --executed-by "$agent" --reason "$reason"
+```
+
+To link the new run to an existing stopped destination, run the preview in that run's checkout with `--run "$run_id"`; apply there using `adopt --run "$run_id" --context "$token"` and the same attribution. The adopted run has its own worktree and writes one Git audit commit to the modules and code-review journals. Attach the normal wakeup listener to the reported Archon run ID immediately. If Archon did not confirm dispatch, retry the same token only to reconcile the launch; no duplicate starts while the original dispatch is uncertain. Inspect the new run using `inspect-run`, `watch-run`, or its pinned driver's `stage-status`.
+
 ### Recover a blocked review receipt
 
 For a CE `settled_conflict` that requires reversing a settled decision, obtain explicit human confirmation before `supply-review`. In the fresh code review's `summary`, record the plan revision, original decision, scope, evidence, authorized exception and a verifiable reference to the resolution. Do not edit the approved plan during code review. A plan change requires new approval and a new run. The replacement applies to one receipt; later module and final reviews must check the committed `<name>-code-review.md` separately from the patch. Reconfirm changed or ambiguous cases: journal text alone cannot authorize an override.

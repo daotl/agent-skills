@@ -21,6 +21,7 @@ _UNSET = object()
 CONT_DIR_NAME = 'execute-plan-continuations'
 JUMP_DIR_NAME = 'execute-plan-jumps'
 SWITCH_DIR_NAME = 'execute-plan-switches'
+ADOPTION_DIR_NAME = 'execute-plan-adoptions'
 CHILD_RUN_LOCK_NAME = 'execute-plan-child-runs.lock'
 CHILD_ID_RE = re.compile(r'^[0-9a-f]{16,64}$')
 IMMUTABLE_CONT_KEYS = (
@@ -194,6 +195,7 @@ def require_unclaimed(gitdir, parent_run_id, *, ignore_switch_id=None):
         (JUMP_DIR_NAME, 'stage jump', 'jump_id', 'child run'),
         (CONT_DIR_NAME, 'continuation', 'continuation_id', 'continuation run'),
         (SWITCH_DIR_NAME, 'provider switch', 'switch_id', 'switched run'),
+        (ADOPTION_DIR_NAME, 'progress adoption', 'adoption_id', 'adopted run'),
     ):
         claim = parent_claim_path(gitdir, dir_name, parent_run_id)
         if claim.exists() or claim.is_symlink():
@@ -252,11 +254,27 @@ def publish_claim(claim_path, claim_bytes, *, already_claimed_message):
             raise ValueError(already_claimed_message) from None
 
 
+def existing_run_branch(d, plan, rev):
+    """The adopted branch remains the same when that run starts a linked child."""
+    expected = d.branch(plan, rev)
+    gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+    path = gitdir / 'execute-plan-adoption.json'
+    if not (path.exists() or path.is_symlink()):
+        return expected
+    from adoption_launch import branch_for, inspect_record
+    record = inspect_record(gitdir)
+    require(isinstance(record, dict), 'missing adoption launch record')
+    require(record.get('plan') == str(plan) and record.get('rev') == rev and record.get('gitdir') == str(gitdir),
+            'adoption launch record differs from the approved branch')
+    return branch_for(d, plan, rev, record.get('id'))
+
+
 def resolve_parent_runtime(gitdir, inputs, source):
     cont_id = inputs.get('continuation')
     jump_id = inputs.get('jump')
     switch_id = inputs.get('switch')
-    require(sum(x is not None for x in (cont_id, jump_id, switch_id)) <= 1,
+    adopt_id = inputs.get('adoption')
+    require(sum(x is not None for x in (cont_id, jump_id, switch_id, adopt_id)) <= 1,
             'parent run cannot combine continuation, jump, and switch inputs')
     if cont_id is not None:
         require(isinstance(cont_id, str) and bool(CHILD_ID_RE.fullmatch(cont_id)),
@@ -278,7 +296,11 @@ def resolve_parent_runtime(gitdir, inputs, source):
         parent_kind, parent_child_id = 'switch', switch_id
     else:
         expected_home = no_symlink_components(gitdir, Path('execute-plan-runtime'))
-        parent_kind, parent_child_id = 'original', None
+        if adopt_id is None:
+            parent_kind, parent_child_id = 'original', None
+        else:
+            require(isinstance(adopt_id, str) and bool(CHILD_ID_RE.fullmatch(adopt_id)), 'invalid parent adoption identifier')
+            parent_kind, parent_child_id = 'adoption', adopt_id
     home = absolute(inputs['home'])
     origin = absolute(source['origin'])
     require(home == expected_home and origin == expected_home / 'assets',
@@ -307,6 +329,24 @@ def validate_parent_chain(gitdir, parent_home, artifacts, parent_kind, parent_ch
             'final_review': wc.read_pinned_limit(parent_home / 'assets', 'final_review'),
         }
         return run_id, original_limits, None
+
+    if parent_kind == 'adoption':
+        marker = read_artifact(artifacts, 'adoption', required=True)
+        from adoption_launch import inspect_record
+        record = inspect_record(gitdir)
+        require(not any((parent_cont, parent_jump, parent_switch)) and isinstance(marker, dict)
+                and isinstance(record, dict) and record.get('id') == marker.get('id') == parent_child_id
+                and marker.get('active') == record['context'].get('active')
+                and marker.get('require_independent_peer') == record['context'].get('require_independent_peer'),
+                'parent adoption artifact mismatch')
+        active = record['context'].get('active') or {}
+        original_limits = record['context']['original_limits']
+        validate_limits_dict(original_limits, label='adoption metadata')
+        return run_id, original_limits, {
+            '_kind': 'adoption', 'target_kind': 'final' if active.get('scope') == 'final-plan' else 'module',
+            'scope': active.get('scope'), 'used_rounds': active.get('used_rounds', 0),
+            'inherited_peer_eligibility': {'require_independent_peer': marker.get('require_independent_peer', False)},
+        }
 
     if parent_kind == 'continuation':
         artifact = parent_cont
@@ -411,9 +451,16 @@ def validate_partition_and_progress(d, rev, partition, completed, skipped, head)
         require(isinstance(p_sha, str) and bool(REV_RE.fullmatch(p_sha)),
                 'invalid partition_sha in parent partition')
         p_meta = d.git('show', '--no-show-signature', '-s', '--format=%P%n%s', p_sha).splitlines()
-        require(p_meta == [reviewed_sha, pm.PARTITION_SUBJECT],
-                'parent partition_sha does not match the recorded partition commit')
+        legacy = p_meta == [reviewed_sha, pm.PARTITION_SUBJECT]
+        adopted = ('historical_base' in partition and len(p_meta) == 2 and p_meta[0] == reviewed_sha
+                   and re.fullmatch(r'execute-plan: adopt prior run progress [0-9a-f]{24}', p_meta[1]))
+        require(legacy or adopted, 'parent partition_sha does not match the recorded partition commit')
     base_sha = d.partition_base(partition)
+    if 'historical_base' in partition:
+        require('partition_sha' in partition and isinstance(partition['historical_base'], str)
+                and REV_RE.fullmatch(partition['historical_base']), 'invalid historical partition base')
+        base_sha = partition['historical_base']
+        d.git('merge-base', '--is-ancestor', base_sha, p_sha)
     d.git('merge-base', '--is-ancestor', base_sha, head)
 
     resolved = resolve_ordered_modules(scopes, completed, skipped, validate_completed_shas=True)

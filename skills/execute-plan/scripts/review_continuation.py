@@ -212,7 +212,7 @@ def inspect_run(d, run_id, add_rounds):
     validate_git(d)
     require(not d.dirty(), 'working tree or index is dirty; clean the checkout before continuing')
     plan = d.plan_path(inputs['plan'])
-    expected_branch = d.branch(plan, rev)
+    expected_branch = lr.existing_run_branch(d, plan, rev)
     require(d.git('branch', '--show-current') == expected_branch, 'not on the run branch for this plan and revision')
     d.git('cat-file', '-e', f'{rev}:{plan}')
 
@@ -239,11 +239,15 @@ def inspect_run(d, run_id, add_rounds):
     )
 
     scope_ctx = lr.read_artifact(artifacts, 'scope', required=True)
+    adoption = lr.read_artifact(artifacts, 'adoption' if parent_kind == 'adoption' else 'adoption-baseline', required=False)
+    adopted_scope = (adoption or {}).get('active') or {}
     if target_kind == 'module':
         idx = len(resolved_keys)
         require(idx < len(groups), 'no unfinished module to continue')
         previous = scopes[idx - 1] if idx else None
         expected_base = resolved[previous] if idx else d.partition_base(partition)
+        if adopted_scope.get('scope') == scopes[idx]:
+            expected_base = adopted_scope['base']
         expected_scope = ic.build_module_context(
             d,
             partition,
@@ -263,7 +267,7 @@ def inspect_run(d, run_id, add_rounds):
                 'final review continuation requires all modules to be completed')
         expected_scope = {
             'scope': 'final-plan',
-            'base': d.partition_base(partition),
+            'base': partition.get('historical_base', d.partition_base(partition)),
             'plan': str(plan),
             'review_plan': str(plan),
         }
@@ -338,6 +342,9 @@ def inspect_run(d, run_id, add_rounds):
             or (failure['node_id'] == 'final_review' and stored_parent.get('resume_mode') == 'switch_final')
         )
         used_rounds = (stored_parent.get('used_rounds', 0) + prior_limit) if same_switched_scope else prior_limit
+    elif (stored_parent is not None and stored_parent.get('_kind') == 'adoption'
+          and stored_parent.get('scope') == scope_name):
+        used_rounds = stored_parent['used_rounds'] + prior_limit
     else:
         used_rounds = prior_limit
 
@@ -375,6 +382,7 @@ def inspect_run(d, run_id, add_rounds):
         'has_modules_state': has_modules_state,
         'modules_state': modules_state,
         'inherited_route': inherited_route,
+        'adoption_baseline': adoption,
     }
     token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode('utf-8')).hexdigest()
 
@@ -426,6 +434,7 @@ def inspect_run(d, run_id, add_rounds):
         'modules_state': modules_state,
         'has_modules_state': has_modules_state,
         'failure': failure,
+        'adoption_baseline': adoption,
         'inherited_route': inherited_route,
         'inherited_peer_eligibility': inherited_peer_eligibility,
         'inherited_route_lineage': inherited_route_lineage,
@@ -489,6 +498,7 @@ def continue_review(d, args):
             'modules_state': state['modules_state'],
             'has_modules_state': state['has_modules_state'],
             'failure': state['failure'],
+            'adoption_baseline': state.get('adoption_baseline'),
             **lr.inherited_route_fields(state),
         },
         build_claim_fn=lambda cont_id, ctx, created_at: {
@@ -527,7 +537,7 @@ def seed_continuation(d, plan, rev, cont_id):
             and record.get('continuation_id') == cont_id
             and record.get('plan') == str(plan)
             and record.get('rev') == rev
-            and record.get('branch') == d.branch(plan, rev),
+            and record.get('branch') == lr.existing_run_branch(d, plan, rev),
             'continuation record does not match the approved plan or branch')
     require(d.git('branch', '--show-current') == record['branch'], 'not on the expected continuation branch')
     require(not d.dirty(), 'dirty continuation start')
@@ -544,6 +554,8 @@ def seed_continuation(d, plan, rev, cont_id):
 
     # Never carry over clean, recovery, replacement, or code-commit artifacts from the parent run.
     if not d.file_for('continuation').exists():
+        if baseline := record.get('adoption_baseline'):
+            d.store('adoption-baseline', baseline)
         d.store('partition', record['partition'])
         d.store('completed', record['completed'])
         if record.get('skipped'):

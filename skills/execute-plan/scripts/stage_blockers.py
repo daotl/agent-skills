@@ -204,7 +204,7 @@ def compute_retry_policy(category, observed, attempt, retryable_hint=None, reaso
 
 
 def plan_review_done(d):
-    if d.file_for('partition').exists():
+    if d.file_for('partition').exists() or d.file_for('adoption').exists():
         return True
     if d.file_for('switch').exists():
         try:

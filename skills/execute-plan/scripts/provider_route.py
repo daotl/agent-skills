@@ -627,6 +627,9 @@ def active_route_context(d):
             'authorization': sw.get('authorization') if isinstance(sw.get('authorization'), dict) else {},
         }
         return res, peer_elig, lineage
+    for key in ('adoption', 'adoption-baseline'):
+        if d.file_for(key).exists() and d.load(key).get('require_independent_peer') is True:
+            return wc.read_pinned_route(d.WORKFLOWS), {'require_independent_peer': True}, {}
     for key in ('continuation', 'jump'):
         if d.file_for(key).exists():
             doc = d.load(key)

@@ -1,0 +1,567 @@
+"""Preview, validate and seed a current execute-plan run from audited earlier work."""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+from acceptance_cli import GIT_OVERRIDES, REV_RE, actors, archon, decision_options, require
+import adoption_ledger as ledger
+from git_scene import index_entries_digest
+import linked_run as lr
+import plan_modules as pm
+import simplify_gates as sg
+from journal_commit import (build_append_prep, check_append_state, check_git_blob,
+                            finish_append_file, prepare_append_file,
+                            require_safe_file, stage_prepared_files, verify_committed_intent)
+from plan_acceptance import run_identity, validate_git
+import workflow_config as wc
+
+
+RECORD = 'execute-plan-adoption.json'
+
+
+def pinned_policy(d, home, rev, *, source=None):
+    """Bind the effective template, review instructions and peer route; the current validator rechecks receipts."""
+    cfg = d.committed_config(rev)
+    template = cfg.get('template')
+    files = []
+    if template:
+        require(re.fullmatch(r'[a-zA-Z0-9_-]+', template), 'invalid adoption template name')
+        files.append(f'templates/{template}.toml')
+    records = {}
+    for name in files:
+        path = lr.no_symlink_components(Path(home), Path(name))
+        if path.is_file():
+            records[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    workflow = lr.no_symlink_components(Path(home), Path('assets') / wc.WORKFLOW_SUBPATH)
+    text = workflow.read_text(encoding='utf-8')
+    rule_text = [line.strip() for line in text.splitlines() if 'Rules of this step: ' in line and
+                 ('Review a code change' in line or 'scope file' in line or 'review could not be done' in line)]
+    if source is not None and (source.get('artifacts') or {}).get('switch'):
+        sw = source['artifacts']['switch']
+        if sw.get('peer_eligibility') or sw.get('resolved_route'):
+            return None  # A switched policy is not equivalent to an unswitched dispatch.
+    return dict(config=ledger.digest(cfg), ce_config=ledger.blob(d, rev, d.CE_CONFIG),
+                route=wc.read_pinned_route(Path(home) / 'assets'), peer={},
+                rules=ledger.digest(rule_text), artifacts=records)
+
+
+def parse_auth(args):
+    if all(getattr(args, k, None) is None for k in ('authorized_by','executed_by','reason')):
+        return {}
+    actors(args)
+    require(args.reason and args.reason.strip(), 'explicit adoption authorization needs --reason')
+    values = {k: getattr(args, k).strip() for k in ('authorized_by', 'executed_by', 'reason')}
+    require(all(len(s) <= 1000 and s.isprintable() for s in values.values()), 'invalid adoption actor or reason')
+    values['execution'] = 'direct-human' if values['authorized_by'] == 'direct-human' else 'on-behalf'
+    return values
+
+
+def _encode(context, selector):
+    from adoption_launch import context_token
+    binding = context_token(context)
+    data = json.dumps({'selector': selector, 'binding': binding}, sort_keys=True, separators=(',', ':')).encode()
+    token = 'adopt1.' + base64.urlsafe_b64encode(data).rstrip(b'=').decode()
+    return token
+
+
+def _decode(token):
+    require(isinstance(token, str) and len(token) <= 16384 and token.startswith('adopt1.'), 'invalid adoption token')
+    raw = token.split('.', 1)[1]
+    try:
+        data = json.loads(base64.b64decode(raw + '=' * (-len(raw) % 4), altchars=b'-_', validate=True))
+    except ValueError as exc:
+        raise ValueError('invalid adoption token') from exc
+    require(isinstance(data, dict) and set(data) == {'selector', 'binding'} and
+            isinstance(data['selector'], dict) and set(data['selector']) == {'sources','plan','rev','to','run'} and
+            isinstance(data['binding'], str) and re.fullmatch(r'[a-f0-9]{64}', data['binding']),
+            'invalid adoption token fields')
+    return data['selector'], data['binding']
+
+
+def runtime_inputs(home):
+    home = Path(home)
+    files = [home / 'SKILL.md']
+    for name in ('scripts', 'templates', 'assets'):
+        files.extend(path for path in (home / name).rglob('*') if path.is_file()
+                     and '__pycache__' not in path.parts)
+    for path in files:
+        require_safe_file(path, f'unsafe destination runtime input: {path}', required=True)
+    return ledger.digest({str(path.relative_to(home)): hashlib.sha256(path.read_bytes()).hexdigest()
+                          for path in sorted(files)})
+
+def _linked_destination(d, run, common, destination):
+    from adoption_sources import load_source
+    meta = archon('workflow', 'get', run, '--verbose')
+    require(meta.get('id') == run and Path(meta['working_path']).resolve() == destination,
+            'invoke adopt from the exact stopped destination worktree root')
+    inputs = meta['metadata']['inputs']
+    src = load_source(d, run, Path(inputs['plan']), common)
+    require(src['id'] == run and not src.get('blocked'),
+            'destination is not eligible to adopt; resolve its active blocker first')
+    artifacts = Path(meta['output_root']).resolve() / 'artifacts' / 'runs' / run
+    return dict(run_id=run, gitdir=src['gitdir'], artifacts=str(artifacts), project_id=src['project_id'],
+                evidence=src['binding']), inputs['plan']
+
+
+def inspect(d, selector, authorization):
+    from adoption_sources import load_source
+    require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
+    validate_git(d)
+    destination = Path.cwd().resolve()
+    require(d.git_path(destination, '--show-toplevel') == destination, 'run adoption from the destination checkout root')
+    status = d.git('--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all')
+    flags = subprocess.check_output(['git', 'ls-files', '-v', '-z']).split(b'\0')
+    require(not status and all(not row or row.startswith(b'H ') for row in flags),
+            'dirty adoption destination or hidden Git index flags')
+    require(not d.git('--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all',
+                      '--ignored=matching', '--', '.execute-plan', '.compound-engineering'),
+            'uncommitted or ignored workflow/review configuration')
+    rev = d.head()
+    require(selector['rev'] in (None, rev), 'destination HEAD changed since adoption approval')
+    common = Path(d.git('rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
+    linked, plan_arg = None, selector['plan']
+    if selector['run'] is not None:
+        linked, parent_plan = _linked_destination(d, selector['run'], common, destination)
+        require(plan_arg in (None, parent_plan), 'adoption plan does not match stopped destination')
+        plan_arg = parent_plan
+    raw_sources = selector['sources']
+    require(isinstance(raw_sources, list) and 1 <= len(raw_sources) <= 32
+            and all(isinstance(s, str) and re.fullmatch(r'[a-f0-9-]{8,36}', s) for s in raw_sources),
+            'adoption requires one or more valid source run IDs')
+    if plan_arg is None:
+        from adoption_sources import _evidence_runs
+        _, first = _evidence_runs(archon, raw_sources[0])
+        plan_arg = ((first.get('metadata') or {}).get('inputs') or {}).get('plan')
+        require(plan_arg, 'cannot infer the source plan; pass --plan and use full run UUIDs')
+    plan = d.plan_path(plan_arg)
+    d.check_startup_plan(plan, rev)
+    d.checks()
+    d.extra_protected()
+    for stage in (*d.STAGES, *d.OPTIONAL_STAGES):
+        d.stage(stage)
+        d.stage_adapter(stage)
+    policy = pinned_policy(d, d.HOME, rev)
+    sources = [load_source(d, rid, plan, common) for rid in raw_sources]
+    require(len({s['id'] for s in sources}) == len(sources), 'duplicate adoption source run')
+    for src in sources:
+        require(not src.get('blocked'), f"source {src['id']} is blocked: {src.get('blocked')}")
+        artifacts = src.get('artifacts') or {}
+        linked_review = artifacts.get('switch') or artifacts.get('continuation') or {}
+        used = linked_review.get('used_rounds')
+        carried_scope = linked_review.get('active_scope') or linked_review.get('scope')
+        if type(used) is int and used > 0 and carried_scope:
+            for review in src.get('reviews') or []:
+                if review['scope'] == carried_scope:
+                    review['logical_round'] = used + review['round']
+        if src.get('runtime'):
+            src['review_policy'] = pinned_policy(d, src['runtime'], src['rev'], source=src)
+    selected = ledger.select_prefix(d, plan, rev, sources, selector['to'], policy=policy)
+    srcs = [{k:s[k] for k in ('id', 'version', 'head', 'binding')} for s in sources]
+    peer_required = any(
+        ((s.get('artifacts') or {}).get(key) or {}).get(peer_key, {}).get('require_independent_peer') is True
+        for s in sources for key, peer_key in (('switch', 'peer_eligibility'),
+                                              ('continuation', 'inherited_peer_eligibility'),
+                                              ('jump', 'inherited_peer_eligibility'))
+    )
+    context = dict(**selected, plan=str(plan), rev=rev, common=str(common), destination=str(destination),
+                   project_id=None if linked is None else linked['project_id'], linked=linked,
+                   source_runs=srcs, requested_boundary=selector['to'], authorization=authorization,
+                   worktree=dict(branch=d.git('branch','--show-current'), status=status,
+                                 tree=d.git('rev-parse',f'{rev}^{{tree}}')),
+                   plan_blob=ledger.blob(d, rev, plan), policy=policy, require_independent_peer=peer_required,
+                   worktree_digest=index_entries_digest(),
+                   runtime_inputs=runtime_inputs(d.HOME),
+                   remote_routes=hashlib.sha256(d.git('remote', '-v').encode()).hexdigest())
+    active = selected['active']
+    limits = d.review_limits()
+    context['original_limits'] = limits
+    if active and not selected['final_clean']:
+        key = 'final_review' if active['scope'] == 'final-plan' else 'code_review'
+        context['round_budget'] = dict(used=active['used_rounds'], limit=limits[key])
+        remaining = max(1, limits[key] - active['used_rounds'] + bool(active.get('fix_report')))
+        if key == 'final_review':
+            context['render_limits'] = {**limits, key: remaining}
+        else:
+            context['extra_nodes'] = {'continued_module_review': remaining}
+    # Canonicalize aliases and implicit inputs so apply is bound to the exact resolved objects.
+    exact = {**selector, 'sources': [s['id'] for s in sources], 'plan': str(plan), 'rev': rev}
+    if selected['available'] and not (selected['authorization_reasons'] and not authorization):
+        context['token'] = _encode(context, exact)
+    else:
+        context['token'] = None
+    return context
+
+
+def dispatch(d, command, *argv):
+    parser = argparse.ArgumentParser(prog=f'execute_plan.py {command}', allow_abbrev=False)
+    if command == 'adopt-context':
+        parser.add_argument('--from-run', action='append', required=True)
+        parser.add_argument('--plan')
+        parser.add_argument('--rev')
+        parser.add_argument('--to')
+        parser.add_argument('--run')
+    elif command == 'approve':
+        parser.add_argument('plan')
+        parser.add_argument('rev')
+        parser.add_argument('--adopt', required=True)
+    else:
+        parser.add_argument('--run', required=True)
+        parser.add_argument('--context', required=True)
+    decision_options(parser, reason_help='explicit authorization of the inspected adoption')
+    args = parser.parse_args(argv)
+    authorization = parse_auth(args)
+    if command == 'adopt-context':
+        return inspect(d, dict(sources=args.from_run, plan=args.plan, rev=args.rev, to=args.to, run=args.run), authorization)
+    from adoption_launch import launch
+    token = args.adopt if command == 'approve' else args.context
+    selector, binding = _decode(token)
+    if command == 'approve':
+        require(selector['run'] is None and str(d.plan_path(args.plan)) == selector['plan'] and args.rev == selector['rev'],
+                'adoption token does not match the approved plan and revision')
+    else:
+        require(selector['run'] == args.run, 'adoption token does not match the stopped destination')
+    def recompute():
+        ctx = inspect(d, selector, authorization)
+        require(ctx['token'] == token, 'adoption context changed or lacks authorization; inspect again')
+        return {**ctx, 'token': binding}
+    linked = None
+    if selector['run'] is not None:
+        from acceptance_cli import git_path
+        destination = Path.cwd().resolve()
+        linked, _ = _linked_destination(d, selector['run'], git_path(destination, '--git-common-dir'), destination)
+    return launch(d, recompute, binding, authorization, linked=linked)
+
+
+def _records_for_audit(ctx):
+    selected = {(r['boundary'], r['source_run']) for r in ctx['adopted']}
+    active_scope = (ctx.get('active') or {}).get('scope', '')
+    history = [r for r in ctx['entries'] if r['status'] == 'stale'
+               and (r['boundary'].startswith(active_scope + ':') or r['boundary'].startswith('final:'))]
+    return ctx['adopted'] + [r for r in history if (r['boundary'], r['source_run']) not in selected]
+
+
+def _audit_lines(record):
+    ctx = record['context']
+    auth = record['authorization']
+    lines = [f"- Resume: {pm.inline_code(ctx['next_stage'])}; destination: {pm.inline_code(ctx['rev'])}"]
+    if auth:
+        lines.append(f"- Authorized by {pm.inline_code(auth['authorized_by'])}; executed by "
+                     f"{pm.inline_code(auth['executed_by'])}; reason: {pm.inline_code(auth['reason'])}")
+    for row in _records_for_audit(ctx):
+        description = f"{row['boundary']}: {row['status']} ({row['reason_code']})"
+        source = f"{row['source_run']} (execute-plan {row['runtime_version']})"
+        context = f"; evidence {pm.inline_code(str(row['head']))}" if row.get('head') else ''
+        original = row.get('attribution') or {}
+        if original.get('authorized_by'):
+            context += f"; original authorization: {pm.inline_code(pm.collapse(original['authorized_by']))}"
+        if original.get('reason'):
+            context += f" ({pm.inline_code(pm.collapse(original['reason']))})"
+        lines.append(f'- {pm.inline_code(description)} — source {pm.inline_code(source)}' + context)
+    if ctx['active']:
+        active = ctx['active']
+        lines.append(f"- Review base: {pm.inline_code(active['base'])}; patch: {pm.inline_code(active['patch']['sha256'])}")
+        if active['imports']:
+            lines.append('- Imported commits, not driver-verified: ' + ', '.join(map(pm.inline_code, active['imports'])))
+        for finding in active['findings']:
+            lines.append(f'- Historical finding (not a pass): {pm.inline_code(pm.collapse(finding))}')
+    return lines
+
+
+def _read_preimage(d, rev, path):
+    oid = ledger.blob(d, rev, path)
+    if oid is None:
+        return None
+    return subprocess.check_output(['git', 'cat-file', 'blob', oid])
+
+
+def _audit_entries(d, record):
+    ctx = record['context']
+    paths = [d.code_journal(), d.modules_journal()]
+    title = '## Adopt prior run progress ' + record['id']
+    receipt = ('\n' + title + '\n\n' + '\n'.join(_audit_lines(record)) + '\n').encode()
+    modules_state, status_doc = None, receipt
+    if ctx['partition']:
+        old = _read_preimage(d, ctx['rev'], paths[1]) or b''
+        prefix = old + receipt
+        mods = ctx['partition']['modules']
+        modules_state = pm.initial_state(ctx['plan'], d.load('run')['run_id'], ctx['rev'], ctx['rev'],
+                                         paths[0].name, mods, prefix)
+        for scope, skipped in ctx['skipped'].items():
+            source_auth = skipped['authorization']
+            modules_state = pm.record_skip(modules_state, [scope], dict(
+                head=skipped['from_head'], target=skipped.get('target', 'adopt'), log_heading=title[3:],
+                authorized_by=source_auth['authorized_by'], executed_by=source_auth['executed_by'],
+                execution=source_auth.get('execution', 'on-behalf'), reason=source_auth['reason'],
+                jump_id=skipped.get('jump_id'), parent_run_id=skipped.get('parent_run_id'),
+                recorded_at=skipped.get('recorded_at')))
+        for scope, review in ctx.get('completed_reviews', {}).items():
+            modules_state = pm.record_completion(modules_state, scope, review['reviewed'], review['verification'])
+        final = (ctx.get('active') or {}).get('final_review')
+        if final and ctx['final_clean']:
+            modules_state = pm.record_completion(modules_state, 'final-plan', final['reviewed'], final['verification'])
+        status_doc = receipt + pm.render_run(modules_state).encode()
+    return dict(zip(paths, (receipt, status_doc), strict=True)), modules_state
+
+
+def _commit_audit(d, record):
+    parent = record['context']['rev']
+    subject = 'execute-plan: adopt prior run progress ' + record['id']
+    message = 'adoption audit changed; inspect the exact staged tree and hook outcome'
+    key = 'adoption-commit'
+    entries, modules_state = _audit_entries(d, record)
+    if d.file_for(key).exists():
+        intent = d.load(key)
+        require(intent.get('parent') == parent and intent.get('subject') == subject, message)
+        if d.head() != parent:
+            verify_committed_intent(d, intent, subject, message)
+            return d.head(), intent['modules_state']
+        require(not intent.get('hook_failed'), 'adoption audit commit previously failed; inspect Git hooks before retrying')
+        if 'prepare' not in intent:
+            require(d.git('write-tree') == intent.get('tree')
+                    and not d.git_paths('diff', '--name-only', '-z')
+                    and not d.git_paths('ls-files', '--others', '--exclude-standard', '-z'), message)
+            return _land_audit(d, key, intent, subject, message)
+    else:
+        require(d.head() == parent and not d.dirty(), 'adoption destination changed before audit')
+        preps = {}
+        for path, entry in entries.items():
+            require_safe_file(path, message)
+            data = path.read_bytes() if path.exists() else None
+            committed = _read_preimage(d, parent, path)
+            require(data == committed, message)
+            if modules_state is not None and path == d.modules_journal():
+                require(pm.render_with_prior(modules_state, (data or b'') + entry, message) == (data or b'') + entry,
+                        message)
+            oid = check_git_blob(d, path, (data or b'') + entry, message)
+            preps[str(path)] = build_append_prep(d, path, data, entry, blob=oid)
+        intent = dict(parent=parent, subject=subject, prepare=preps, modules_state=modules_state)
+        d.store(key, intent)
+    preps = intent['prepare']
+    require(set(preps) == {str(p) for p in entries} and d.dirty() <= set(preps), message)
+    candidate = d.git('rev-parse', f'{parent}^{{tree}}')
+    writes, spec, digests = [], {}, []
+    for path, entry in entries.items():
+        prep = preps[str(path)]
+        require(prep['candidate'] == candidate and prep['entry'].encode() == entry, message)
+        pending = prepare_append_file(d, path, parent, prep, '.execute-plan-adoption-', message)
+        data, observed, raw, written = check_append_state(d, path, prep, message)
+        writes.append((path, pending, data, observed, raw, written, prep, message))
+        spec[path] = prep['git_mode'], prep['blob']
+        digests.append((path, prep['after']))
+    def write_files():
+        for args in writes:
+            finish_append_file(d, *args)
+    tree, _ = stage_prepared_files(d, candidate, spec, all(w[3] == w[6]['after'] for w in writes),
+                                   write_files, message, after_digests=digests)
+    staged = {k:v for k,v in intent.items() if k != 'prepare'} | {'tree': tree}
+    d.store(key, staged)
+    return _land_audit(d, key, staged, subject, message)
+
+
+def _land_audit(d, key, staged, subject, message):
+    try:
+        d.git('commit', '-q', '-s', '-m', subject)
+    except subprocess.CalledProcessError:
+        d.store(key, {**staged, 'hook_failed': True})
+        raise
+    verify_committed_intent(d, staged, subject, message)
+    return d.head(), staged['modules_state']
+
+
+def seed(d, plan, rev, adoption_id):
+    from adoption_launch import claim_intake, read_record
+    require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
+    validate_git(d)
+    record = read_record(d, adoption_id)
+    ctx = record['context']
+    require(ctx['plan'] == str(plan) and ctx['rev'] == rev and ctx['available'], 'adoption does not match intake')
+    with lr.child_run_lock(d, Path(d.git('rev-parse','--absolute-git-dir')).resolve()):
+        d.store('plan', str(plan))
+        identity = run_identity(d)
+        claim_intake(d, record, identity)
+        if d.file_for('adoption').exists():
+            require(d.load('adoption')['id'] == adoption_id, 'different adoption already seeded')
+            return str(plan)
+        d.store('run', identity)
+        if d.head() == rev:
+            _revalidate_sources(d, ctx, plan)
+        audit, state = _commit_audit(d, record)
+        selected, active = ctx['partition'], ctx['active']
+        part = None
+        if selected:
+            part = dict(reviewed_sha=rev, partition_sha=audit, modules=selected['modules'],
+                        historical_base=d.partition_base(selected))
+            d.store('partition', part)
+            d.store('modules-state', state)
+            d.store('completed', ctx['completed'])
+            d.store('skipped', ctx['skipped'])
+            scopes = [','.join(group['refs']) for group in part['modules']]
+            if active:
+                if active['scope'] == 'final-plan':
+                    scope = dict(scope='final-plan', base=active['base'], plan=str(plan), review_plan=str(plan))
+                else:
+                    scope = d.ic.build_module_context(d, part, scopes.index(active['scope']), active['base'],
+                                                      completed=ctx['completed'], skipped=ctx['skipped'])
+                d.store('scope', scope)
+        marker = dict(id=adoption_id, audit=audit, approved=rev, active=active, final_clean=ctx['final_clean'],
+                      source_runs=ctx['source_runs'], next_stage=ctx['next_stage'],
+                      require_independent_peer=ctx.get('require_independent_peer', False),
+                      sizing=ctx.get('sizing'),
+                      recheck=ctx.get('recheck') or [],
+                      adopted=ctx['adopted'], history=_records_for_audit(ctx),
+                      parent_run_id=(ctx.get('linked') or {}).get('run_id'), authorization=record['authorization'])
+        d.store('adoption', marker)
+    return str(plan)
+
+
+def validate_seeded(d, marker):
+    from adoption_launch import read_record
+    record = read_record(d, marker['id'])
+    ctx = record['context']
+    fields = ('active', 'final_clean', 'next_stage', 'sizing')
+    require(all(marker.get(key) == ctx.get(key) for key in fields) and marker['approved'] == ctx['rev']
+            and marker['require_independent_peer'] == ctx.get('require_independent_peer', False),
+            'adoption stage marker disagrees with the authorized context')
+    intent = d.load('adoption-commit')
+    audit = marker['audit']
+    require(isinstance(audit, str) and REV_RE.fullmatch(audit) and intent['parent'] == ctx['rev'],
+            'invalid adoption audit anchor')
+    require(d.git('show', '-s', '--format=%P%n%T%n%s', audit).splitlines()
+            == [intent['parent'], intent['tree'], 'execute-plan: adopt prior run progress ' + record['id']]
+            and ledger.ancestor(audit, d.head()), 'adoption audit does not match the authorized Git history')
+
+def _revalidate_sources(d, ctx, plan):
+    from adoption_sources import load_source
+    common = Path(ctx['common']) if ctx['source_runs'] else None
+    if ctx.get('destination'):
+        cwd = ctx['destination']
+        git = ['git', '--no-optional-locks', '-C', cwd]
+        current = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+        status = subprocess.check_output([*git, 'status', '--porcelain=v1', '--untracked-files=all'])
+        index = subprocess.check_output([*git, 'ls-files', '--stage', '-z'])
+        require(current == ctx['rev'] and not status
+                and hashlib.sha256(index).hexdigest() == ctx['worktree_digest'],
+                'adoption destination changed before intake; inspect and authorize again')
+    for old in ctx['source_runs']:
+        src = load_source(d, old['id'], plan, common)
+        require(not src.get('blocked') and all(src.get(k) == old[k] for k in ('head','version','binding')),
+                f"source {old['id']} changed before adoption intake; inspect and authorize again")
+
+def _verify_scope(d, marker, active):
+    require(not d.dirty() and d.head() == marker['audit'], 'adoption verification checkout changed')
+    scope = d.load('scope')
+    require((scope['scope'],scope['base']) == (active['scope'],active['base']), 'adoption scope changed')
+    d.require_canonical_plan(marker['approved'])
+    patch = ledger.patch_summary(d, active['base'], d.head(), set(active['patch']['excludes']))
+    require(patch['sha256'] == active['patch']['sha256'] and patch['paths'] == active['patch']['paths'],
+            'adoption patch changed after preview')
+    paths = set(patch['paths'])
+    require(paths and not any(d.protected(p) for p in paths), 'empty adoption patch or protected-path changes')
+    return scope, paths
+
+
+def _recheck_completed(d, marker):
+    if not marker.get('recheck') or d.file_for('adoption-recheck').exists():
+        return
+    require(d.head() == marker['audit'] and not d.dirty(), 'adoption recheck checkout changed')
+    plan = Path(d.load('plan'))
+    checked = {}
+    for pending in marker['recheck']:
+        paths = set(pending['paths'])
+        require(paths and not any(d.protected(p) for p in paths), 'invalid adopted module verification scope')
+        checked[pending['scope']] = d.verify(paths, base=pending['base'],
+                                              pathspec=ledger.pathspec(ledger.review_exclusions(plan)))
+        require(d.head() == marker['audit'] and not d.dirty(), 'adoption recheck modified the checkout')
+    d.store('adoption-recheck', {'head': marker['audit'], 'checks': checked})
+
+def _needs_evidence(selected):
+    return selected['scope'] != 'final-plan' and (not selected.get('verification') or selected.get('needs_simplify'))
+
+def verification_route(d):
+    d.require_branch()
+    marker = d.load('adoption')
+    selected = marker['active']
+    if not selected or marker['final_clean']:
+        return 'checks'
+    _verify_scope(d, marker, selected)
+    return 'evidence' if _needs_evidence(selected) else 'checks'
+
+def verify(d, raw_receipt=None):
+    """Run normal mandatory verification on imported code without asking an implementer to replay it."""
+    d.require_branch()
+    marker = d.load('adoption')
+    active = marker['active']
+    _recheck_completed(d, marker)
+    if not active or marker['final_clean']:
+        return 'skip'
+    ctx, paths = _verify_scope(d, marker, active)
+    scope, base, audit = ctx['scope'], ctx['base'], marker['audit']
+    if d.file_for('adoption-verified').exists():
+        require(d.load('adoption-verified') == [scope, base, audit], 'adoption verification changed')
+        return 'verified'
+    existing = active.get('verification')
+    structured = skills = handoff = receipt = None
+    expects_evidence = _needs_evidence(active)
+    require(expects_evidence == (raw_receipt is not None), 'adoption needs a current evidence receipt before verification')
+    if expects_evidence:
+        receipt, skills, handoff = d.stg._work_receipt(d, raw_receipt, scope, base, audit,
+                                                       'modules.adoption_verified', None)
+        structured = d.stg._validate_module_evidence(d, ctx, receipt, base, audit)
+        if handoff:
+            handoff = sg.handoff(d, receipt, scope, base, audit)
+    if not existing or expects_evidence:
+        stage = 'final_review.adoption_verified' if scope == 'final-plan' else 'modules.adoption_verified'
+        d.sd.check_blocking_before_stage(d, ctx, stage_prefix=stage)
+        try:
+            ran = d.verify(paths)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            d.stg.record_verify_exception(d, exc, stage=stage, module=scope, base=base)
+            raise
+        _verify_scope(d, marker, active)
+        reported = receipt['verification'] if receipt else 'Destination checks rerun; source receipts are historical.'
+        existing = pm.verification_record(ran, reported, evidence=structured)
+    d.store('verification', {**existing, 'scope':scope, 'base':base, 'sha':audit})
+    if scope != 'final-plan':
+        d.store('implemented', [scope, skills or active.get('skills', [])])
+    if active.get('needs_simplify'):
+        d.store('impl-handoff', {**handoff, 'pending_receipt': receipt, 'pending_head': audit})
+        d.store('impl-verified', [scope, base, audit])
+    else:
+        d.store('verified', [scope, base, audit])
+    if active.get('fix_report') and not active.get('needs_simplify'):
+        report = active['fix_report']
+        d.validate_report(report)
+        d.store('fix-receipt', dict(scope=scope, base=base, sha=audit, report=report))
+    d.store('adoption-verified', [scope, base, audit])
+    return 'verified'
+
+
+def findings_ids(candidate):
+    return {ledger.digest(text)[:16]: text for text in (candidate or {}).get('findings', [])}
+
+
+def require_resolved_findings(d, report):
+    pending = findings_ids(active(d))
+    if pending:
+        summary = report.get('summary', '')
+        resolved = set(re.findall(r'(?mi)^adopted finding ([0-9a-f]{16}): resolved\b', summary))
+        require(pending.keys() <= resolved, 'fresh clean review omitted a disposition for an adopted finding')
+
+
+def active(d):
+    marker = d.adoption_state()
+    if not marker or not d.file_for('scope').exists():
+        return None
+    candidate = marker.get('active')
+    scope = d.load('scope')
+    return candidate if candidate and (candidate['scope'], candidate['base']) == (scope['scope'],scope['base']) else None
+
+
+def review_exclusions(d):
+    candidate = active(d)
+    return candidate['patch']['excludes'] if candidate else ()

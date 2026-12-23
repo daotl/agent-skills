@@ -109,6 +109,15 @@ def observe_git_state(d, base=None):
     plan_prefix = _trusted_plan_dir_prefix(d)
     extra_globs = _trusted_extra_protected(d)
     driver_journals = _driver_journals_for_committed(d, scope)
+    if scope and hasattr(d, 'adoption_state') and (adoption := d.adoption_state()):
+        active = adoption.get('active') or {}
+        if (scope.get('scope'), base) == (active.get('scope'), active.get('base')) or scope.get('scope') == 'final-plan':
+            plan = Path(d.load('plan'))
+            historical_metadata = {str(plan), str(plan.with_name(plan.stem + '-review.md'))}
+            changed_after_approval = _git_paths_readonly(
+                d, '--literal-pathspecs', 'diff', '--no-renames', '--name-only', '-z',
+                adoption['approved'], head_sha, '--', *sorted(historical_metadata))
+            driver_journals |= historical_metadata - changed_after_approval
     working_set = set(staged) | set(unstaged) | set(untracked)
     protected_candidates = working_set | (set(committed) - driver_journals)
     protected_paths = sorted(

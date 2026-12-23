@@ -6,6 +6,7 @@ inputs:
   continuation: {required: false, description: Continuation identifier in the private worktree Git directory}
   jump: {required: false, description: Human-authorized stage jump identifier in the private worktree Git directory}
   switch: {required: false, description: Human-authorized provider switch identifier in the private worktree Git directory}
+  adoption: {required: false, description: Prior-run adoption identifier in the private worktree Git directory}
   rev: {required: true, description: Exact approved commit}
   home: {required: true, description: Absolute path of the execute-plan skill directory that holds the driver}
 # Each prompt states the rules of its step. The preceding *_method node prints HOW to do the step:
@@ -106,7 +107,7 @@ nodes:
   - id: sizing_base
     depends_on: [review_plan, run_mode]
     trigger_rule: none_failed_min_one_success
-    when: "$run_mode.output == 'normal' || $run_mode.output == 'switch_sizing'"
+    when: "$run_mode.output == 'normal' || $run_mode.output == 'switch_sizing' || $run_mode.output == 'adopt_sizing'"
     bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" sizing-base
   - id: size_modules
     depends_on: [sizing_base]
@@ -135,9 +136,29 @@ nodes:
       receipt=$size_modules.output
       rev=$sizing_base.output
       printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" prepare "$rev"
-  - id: continued_module_review
+  - id: adoption_partition
     depends_on: [run_mode]
-    when: "$run_mode.output == 'continue_module' || $run_mode.output == 'switch_module_review'"
+    when: "$run_mode.output == 'adopt_sized'"
+    bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" adoption-prepare
+  - id: adoption_verify_route
+    depends_on: [run_mode]
+    when: "$run_mode.output == 'adopt_module' || $run_mode.output == 'adopt_final' || $run_mode.output == 'adopt_simplify' || $run_mode.output == 'adopt_done' || $run_mode.output == 'adopt_partition'"
+    bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" adoption-verify-route
+  - id: adoption_verified
+    depends_on: [adoption_verify_route, adoption_evidence]
+    trigger_rule: none_failed_min_one_success
+    bash: |
+      route=$adoption_verify_route.output
+      if [ "$route" = evidence ]; then
+        receipt=$adoption_evidence.output
+        printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" adoption-verify evidence
+      else
+        python3 "$INPUTS_HOME/scripts/execute_plan.py" adoption-verify
+      fi
+  - id: continued_module_review
+    depends_on: [run_mode, adoption_verified]
+    trigger_rule: none_failed_min_one_success
+    when: "$run_mode.output == 'continue_module' || $run_mode.output == 'switch_module_review' || $run_mode.output == 'adopt_module'"
     loop_group:
       max_iterations: 10
       until_bash: 'result=$code_result.output; test "$result" = clean'
@@ -258,7 +279,7 @@ nodes:
     depends_on: [continued_module_review]
     bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" advance-continued
   - id: modules_route
-    depends_on: [review_plan, sizing_base, size_modules, partition, continued_module_review, continued_module_advance, run_mode]
+    depends_on: [review_plan, sizing_base, size_modules, partition, continued_module_review, continued_module_advance, run_mode, adoption_verified, adoption_partition]
     trigger_rule: none_failed_min_one_success
     bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" modules-route
   - id: modules
@@ -402,6 +423,20 @@ nodes:
           bash: |
             scope=$module.output.scope
             python3 "$INPUTS_HOME/scripts/execute_plan.py" advance "$scope"
+  - id: adoption_evidence
+    depends_on: [adoption_verify_route]
+    when: "$adoption_verify_route.output == 'evidence'"
+    prompt: |
+      Collect verification evidence for already-landed code; do not implement it again.
+      Read execute-plan-scope.json and execute-plan-adoption.json in $ARTIFACTS_DIR.
+      Inspect the authorized current code range described in active.patch and the approved plan at active scope's reviewed_sha.
+      Use the exact scope and only its applicable unit IDs. Inspect and run representative tests; report structured
+      verification_evidence for each unit. Do not edit any files, stage/commit, push, or use the old run's receipts
+      as claims about the current tree. If verification or scope cannot be established without edits or a human
+      decision, stop with the actual blocker. Return an implementation-shaped receipt for the verification gate only;
+      status=complete attests to the evidence investigation, not to implementing or fixing code. Include proof paths in
+      handoff, simplified_through=null and any settled decision conflicts. The driver independently runs mandatory checks.
+    output_format: *implement_receipt
   - id: final_scope
     depends_on: [modules, modules_route]
     trigger_rule: none_failed_min_one_success

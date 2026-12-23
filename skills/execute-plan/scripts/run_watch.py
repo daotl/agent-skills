@@ -672,6 +672,7 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
             except OSError as exc:
                 artifact_errors.append(str(exc))
         switch_doc = _read_artifact_json(dir_fd, 'execute-plan-switch.json', artifact_errors)
+        adoption_doc = _read_artifact_json(dir_fd, 'execute-plan-adoption.json', artifact_errors)
     finally:
         if dir_fd is not None:
             try:
@@ -716,6 +717,10 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         base_result['technical_details']['worktree_missing'] = True
     if artifact_errors:
         base_result['technical_details']['artifact_errors'] = artifact_errors
+    if isinstance(adoption_doc, dict) and adoption_doc.get('id') == inputs.get('adoption'):
+        base_result['adoption'] = _bound_value({
+            key: adoption_doc.get(key) for key in ('id', 'audit', 'next_stage', 'source_runs', 'parent_run_id')
+        })
     routing_mismatch = None
     if isinstance(switch_doc, dict) and switch_doc.get('switch_id'):
         routing_verified, routing_mismatch = _check_switched_run_routing(
