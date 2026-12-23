@@ -432,6 +432,20 @@ class ReviewFixesTest(ExecutePlanFixtureMixin, unittest.TestCase):
         self.assertEqual(d.git('rev-parse', 'HEAD^'), sha)
         self.assertFalse(d.file_for('clean').exists())
 
+    def test_partial_fix_replays_its_first_journal_temp(self):
+        sha = self.prepare_partial_fix_retry()
+        with patch('journal_commit.os.link', side_effect=OSError('fixture stopped before journal link')), \
+             self.assertRaisesRegex(ValueError, 'fixture stopped before journal link'):
+            d.code_route()
+        path = d.code_journal()
+        prep = d.load('code-commit')['prepare']
+        pending = path.with_name('.execute-plan-code-' + prep['journal_id'] + '.tmp')
+        self.assertFalse(path.exists())
+        self.assertTrue(pending.exists())
+        self.assertEqual(d.code_route(), 'review')
+        self.assertEqual(d.git('rev-parse', 'HEAD^'), sha)
+        self.assertFalse(pending.exists())
+
     def test_partial_fix_does_not_retry_rejected_hook(self):
         sha = self.prepare_partial_fix_retry()
         hooks = self.out / 'hooks'

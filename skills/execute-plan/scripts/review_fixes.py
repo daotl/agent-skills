@@ -495,7 +495,8 @@ def context(d, attempt, raw, *, replay=None, saved_decision=None, capture=None, 
             capture['ce_raw'] = ce_raw
     policy = Path(d.CE_CONFIG)
     require(not policy.is_symlink() and not policy.parent.is_symlink(), 'unsafe peer policy path')
-    require(not (d.pr._read_ce_peer_config(strict=True) or {}).get('require_independent_peer'), 'independent peer required by policy')
+    require(not ((d.pr._read_ce_peer_config(strict=True) or {}).get('require_independent_peer')
+                 or (d.adoption_state() or {}).get('require_independent_peer')), 'independent peer required by policy')
     keys = ('run', 'partition', 'scope', 'verification', 'verified', 'recovery', 'review-patch',
             'switch', 'jump', 'continuation', 'completed', 'skipped', 'simplify', 'impl-handoff',
             'partial-review', 'switch-evidence')

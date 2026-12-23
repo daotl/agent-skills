@@ -83,8 +83,8 @@ class AdoptionSourceTest(unittest.TestCase):
     def load(self, common=None):
         return load_source(None, RUN, Path(PLAN), common or self.common, archon_fn=self.archon)
 
-    def record_partition(self):
-        groups = [{'refs': ['U1'], 'reason': 'one unit', 'acceptance': 'test it'}]
+    def record_partition(self, groups=None):
+        groups = groups or [{'refs': ['U1'], 'reason': 'one unit', 'acceptance': 'test it'}]
         state = pm.initial_state(PLAN, RUN, self.rev, self.rev, 'example-code-review.md', groups, b'')
         path = self.cwd / 'docs/example-plan-modules.md'
         path.write_text(pm.render_run(state))
@@ -143,6 +143,18 @@ class AdoptionSourceTest(unittest.TestCase):
         self.path('partition').symlink_to(self.path('run'))
         with self.assertRaisesRegex(ValueError, 'symlink'):
             self.load()
+
+    def test_named_deliverable_partition_does_not_require_unit_headings(self):
+        (self.cwd / PLAN).write_text('# Plan\nDeliver backend and client separately.\n')
+        self.git(self.cwd, 'add', PLAN)
+        self.git(self.cwd, 'commit', '-qm', 'approve named deliverables')
+        self.rev = self.git(self.cwd, 'rev-parse', 'HEAD')
+        self.run['metadata']['inputs']['rev'] = self.rev
+        self.put('run', {**json.loads(self.path('run').read_text()), 'rev': self.rev})
+        groups = [dict(refs=[scope], reason='distinct deliverable', acceptance='verify scope')
+                  for scope in ('backend', 'client')]
+        expected = self.record_partition(groups)
+        self.assertEqual(self.load()['partition'], expected)
 
     def test_partition_matches_committed_module_journal(self):
         partition = self.record_partition()

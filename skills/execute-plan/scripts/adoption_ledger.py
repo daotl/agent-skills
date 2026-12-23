@@ -293,6 +293,7 @@ def _active_plan(d, plan, head, scope, proof, selected, policy, cap, entries):
                   findings=[], used_rounds=0, fix_report=None)
     if not simplify and source['version'] not in {'0.6.0', '0.7.0', '0.8.0'} and not verify_at:
         active['first_stage'] = 'verify'
+    active['used_rounds'] = max((src.get('review_round_floor', {}).get(scope, 0) for src in selected), default=0)
     rounds = {}
     for src in selected:
         for r in src.get('reviews') or []:
@@ -540,7 +541,8 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                 ex = review_exclusions(plan)
                 patch = patch_summary(d, partition_origin(d, part), head, ex)
                 active = dict(scope='final-plan', base=patch['base'], patch=patch, imports=[], findings=[],
-                              used_rounds=0, first_stage='review', fix_report=None, verification=None)
+                              used_rounds=max((s.get('review_round_floor', {}).get('final-plan', 0) for s in peers), default=0),
+                              first_stage='review', fix_report=None, verification=None)
                 imports = d.git('log', '--reverse', '--format=%H', f'{resume_base}..{head}', *pathspec(ex)).splitlines()
                 active['imports'] = imports
                 if imports:

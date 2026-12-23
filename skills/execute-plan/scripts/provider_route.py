@@ -613,6 +613,20 @@ def format_role_routes(report):
     return f"Role routes: {'; '.join(parts)}" if parts else None
 
 
+def _adopted_execution_route(d):
+    from acceptance_cli import archon
+    route = wc.read_pinned_route(d.WORKFLOWS)
+    if route.get('provider') and not is_underspecified_generic_router(route):
+        return route
+    identity = d.load('run')
+    run = archon('workflow', 'get', identity['run_id'], '--verbose')
+    _require(run.get('id') == identity['run_id'] and run.get('workflow_name') == 'execute-plan'
+             and Path(run.get('working_path', '')).resolve() == Path(identity['workspace']),
+             'cannot verify the adopted review execution route')
+    provider, model, effort = extract_ai_configuration_route(run)
+    return {k: route.get(k) or value for k, value in (('provider', provider), ('model', model), ('effort', effort))}
+
+
 def active_route_context(d):
     """Return active switched/inherited (route, peer_eligibility, lineage) from run artifacts, or (None, {}, {})."""
     if not os.environ.get('ARTIFACTS_DIR'):
@@ -628,8 +642,9 @@ def active_route_context(d):
         }
         return res, peer_elig, lineage
     for key in ('adoption', 'adoption-baseline'):
-        if d.file_for(key).exists() and d.load(key).get('require_independent_peer') is True:
-            return wc.read_pinned_route(d.WORKFLOWS), {'require_independent_peer': True}, {}
+        if d.file_for(key).exists() and (d.load(key).get('require_independent_peer') is True
+                                      or (_read_ce_peer_config() or {}).get('require_independent_peer')):
+            return _adopted_execution_route(d), {'require_independent_peer': True, 'adoption_bound': True}, {}
     for key in ('continuation', 'jump'):
         if d.file_for(key).exists():
             doc = d.load(key)
@@ -737,6 +752,10 @@ def validate_switched_external_review(d, ext, *, route_context=None):
         )
         if active_route is None and route_context is None:
             active_route = wc.read_pinned_route(d.WORKFLOWS)
+        if peer_elig.get('adoption_bound'):
+            _require(isinstance(active_route, dict) and _valid_route_id(active_route.get('provider'))
+                     and not is_underspecified_generic_router(active_route),
+                     'cannot prove peer independence without the adopted review primary execution route')
     if ext is not None and ext['status'] == 'completed':
         has_peer_id = bool(_split_route_segments(ext.get('provider')) or _split_route_segments(ext.get('route')))
         if require_peer_id:

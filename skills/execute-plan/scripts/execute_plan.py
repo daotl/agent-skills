@@ -1942,8 +1942,14 @@ def _recovery_context(action, allow_code_fixes, *, prepared_fix=False):
     plan = plan_path(load('plan'))
     changes = inspected_changes() if kind == 'plan' else dirty()
     if prepared_fix:
-        # resume_code_prepare independently checks the append and the exact staged tree.
-        changes.discard(str(code_journal()))
+        from journal_commit import inspect_pending_append
+        intent = load('code-commit')
+        journal = code_journal()
+        pending, exists, _ = inspect_pending_append(sys.modules[__name__], journal, intent['parent'],
+            intent['prepare'], '.execute-plan-code-', 'invalid prepared review journal')
+        changes.discard(str(journal))
+        if exists:
+            changes.discard(str(pending))
     if kind == 'code' and allow_code_fixes:
         require(not any(map(protected, changes)), 'unexpected change to protected files during code fix')
     else:

@@ -168,16 +168,19 @@ def inspect(d, selector, authorization):
         require(not src.get('blocked'), f"source {src['id']} is blocked: {src.get('blocked')}")
         artifacts = src.get('artifacts') or {}
         linked_review = artifacts.get('switch') or artifacts.get('continuation') or {}
-        used = linked_review.get('used_rounds')
-        carried_scope = linked_review.get('active_scope') or linked_review.get('scope')
+        inherited = ((artifacts.get('adoption') or artifacts.get('adoption-baseline') or {}).get('active') or {})
+        used = linked_review.get('used_rounds', inherited.get('used_rounds'))
+        carried_scope = linked_review.get('active_scope') or linked_review.get('scope') or inherited.get('scope')
         if type(used) is int and used > 0 and carried_scope:
+            src['review_round_floor'] = {carried_scope: used}
+            offset = used - int(bool(inherited.get('fix_report')) and not linked_review)
             for review in src.get('reviews') or []:
                 if review['scope'] == carried_scope:
-                    review['logical_round'] = used + review['round']
+                    review['logical_round'] = offset + review['round']
         if src.get('runtime'):
             src['review_policy'] = pinned_policy(d, src['runtime'], src['rev'], source=src)
     peer_required = (linked or {}).get('require_independent_peer', False) or any(map(_requires_peer, sources))
-    policy['peer'] = {'require_independent_peer': peer_required}
+    policy['peer'] = {'require_independent_peer': peer_required, 'adoption_bound': True}
     selected = ledger.select_prefix(d, plan, rev, sources, selector['to'], policy=policy)
     srcs = [{k:s[k] for k in ('id', 'version', 'head', 'binding')} for s in sources]
     context = dict(**selected, plan=str(plan), rev=rev, common=str(common), destination=str(destination),

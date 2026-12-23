@@ -251,6 +251,8 @@ def inspect_run(d, run_id, add_rounds):
         expected_base = resolved[previous] if idx else d.partition_base(partition)
         if adopted_scope.get('scope') == scopes[idx]:
             expected_base = adopted_scope['base']
+        elif adoption and adoption.get('next_stage') == f'{scopes[idx]}:implement':
+            expected_base = adoption['audit']
         expected_scope = ic.build_module_context(
             d,
             partition,

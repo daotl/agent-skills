@@ -378,10 +378,17 @@ def _partition(git, plan, rev, head, run_id, kind, nodes, artifacts, call, adopt
         require(git.paths(reviewed, base) == {str(journal)}
                 and git.blob(base, journal) == prior + pm.render_run(initial).encode(),
                 'committed partition journal disagrees with source partition groups')
-    units = extract_unit_ids(git.blob(reviewed, plan).decode())
+    declarations = []
+    units = extract_unit_ids(git.blob(reviewed, plan).decode(), declarations)
     refs = [ref for group in groups for ref in group['refs']]
-    require((set(refs) == set(units) and len(refs) == len(set(refs))) or
-            (not units and scopes == ['whole-plan']), 'source partition does not cover reviewed plan units')
+    if units:
+        require(sorted(refs) == sorted(units) and len(set(units)) == len(units),
+                'source partition does not cover reviewed plan units')
+    else:
+        require(all(scope.strip() and '\n' not in scope and scope not in ('plan', 'final-plan') for scope in scopes)
+                and ('whole-plan' not in refs or refs == ['whole-plan']), 'invalid source deliverable scopes')
+    require(not declarations or len(declarations) == 1 and declarations[0].split() == scopes,
+            'source partition differs from the declared module order')
     require(all(state.get(k) == val for k, val in initial.items() if k not in ('modules', 'whole_plan')),
             'invalid source modules journal identity')
     require(isinstance(state['modules'], list) and len(state['modules']) == len(scopes), 'invalid modules journal state')

@@ -76,6 +76,22 @@ class AdoptionLedgerTest(unittest.TestCase):
         self.assertFalse(ctx['available'])
         self.assertTrue(any(e['boundary']=='partition' and e['status']=='rejected' for e in ctx['entries']))
 
+    def test_retained_round_floor_survives_stopping_before_another_review(self):
+        sources = self.sources()
+        source = sources[-1]
+        source['review_round_floor'] = {'U2': 8}
+        source['reviews'] = []
+        ctx = ledger.select_prefix(driver, self.plan, driver.head(), sources, 'U2:review')
+        self.assertTrue(ctx['available'])
+        self.assertEqual(ctx['active']['used_rounds'], 8)
+
+    def test_unknown_adopted_primary_route_cannot_attest_peer_independence(self):
+        peer = {'status': 'completed', 'provider': 'anthropic', 'route': 'claude'}
+        policy = {'require_independent_peer': True, 'adoption_bound': True}
+        with self.assertRaisesRegex(ValueError, 'primary execution route'):
+            driver.pr.validate_switched_external_review(driver, peer, route_context=({}, policy, True))
+        driver.pr.validate_switched_external_review(driver, peer, route_context=({'provider':'codex'}, policy, True))
+
     def test_plan_only_cap_cannot_hide_landed_implementation(self):
         ctx = self.preview('plan:accepted')
         self.assertFalse(ctx['available'])
