@@ -29,6 +29,7 @@ VERIFY_NODES = {
     '0.9.0': ('simplify_verified', 'simplify_skipped', 'reuse_verified'),
     '0.10.0': ('simplify_verified', 'simplify_skipped', 'reuse_verified'),
     '0.11.0': ('simplify_verified', 'simplify_skipped', 'reuse_verified'),
+    '0.11.1': ('simplify_verified', 'simplify_skipped', 'reuse_verified'),
 }
 STOPPED = ('failed', 'paused', 'cancelled', 'completed')
 
