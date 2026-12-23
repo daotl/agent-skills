@@ -61,6 +61,10 @@ def plan_parts(d, text):
     return (headings, declarations), unit_text, (front, '\n'.join(shared).strip())
 
 
+def partition_origin(d, partition):
+    return partition.get('historical_base', d.partition_base(partition))
+
+
 def names(partition):
     return [','.join(m['refs']) for m in partition['modules']]
 
@@ -367,7 +371,7 @@ def _skip_candidates(d, plan, head, scope, resume_base, sources):
         if not (ancestor(resume_base, jump) and ancestor(jump, head)):
             continue
         part = source['partition']
-        predecessor = d.partition_base(part)
+        predecessor = partition_origin(d, part)
         for earlier in names(part):
             if earlier == scope:
                 break
@@ -403,20 +407,20 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
     for source in partition_sources:
         part = source['partition']
         valid = (_matching_partition(d, plan, current, source)
-                 and ancestor(d.partition_base(part), head))
+                 and ancestor(partition_origin(d, part), head))
         if valid:
             d.modules(plan, part, text=approved_text(d, head, plan))
             choices.append(source)
         partition_rows.append(_entry(source, 'partition', 'adoptable' if valid else 'rejected',
                                      'matching_unit_headings_and_order' if valid else 'partition_inputs_changed',
-                                     head=d.partition_base(part), scopes=names(part)))
+                                     head=partition_origin(d, part), scopes=names(part)))
     empty = dict(available=False, next_stage='plan:review', plan_result=valid_plan, partition=None,
                  entries=plan_rows + partition_rows, adopted=[], completed={}, skipped={}, active=None, final_clean=False,
                  authorization_reasons=[])
     if not valid_plan:
         return empty
-    sizing_available = not any(ancestor(d.partition_base(s['partition']), head)
-                               and not equal_tree(d, d.partition_base(s['partition']), head, review_exclusions(plan))
+    sizing_available = not any(ancestor(partition_origin(d, s['partition']), head)
+                               and not equal_tree(d, partition_origin(d, s['partition']), head, review_exclusions(plan))
                                for s in partition_sources)
     empty.update(available=sizing_available, next_stage='partition', adopted=[valid_plan],
                  authorization_reasons=['human_plan_acceptance'] if valid_plan['boundary']=='plan:accepted' else [])
@@ -457,7 +461,7 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
             if _changes_to_unit(current, part_input, scope):
                 group['acceptance'] = 'Use the acceptance criteria in the currently approved unit text and shared plan requirements.'
         active, final_clean = None, False
-        resume_base = d.partition_base(part)
+        resume_base = partition_origin(d, part)
         next_stage = ''
         for scope in names(part):
             if cap and cap[0] == 'partition':
@@ -534,7 +538,7 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
             else:
                 reviews = [(s, r) for s in peers for r in (s.get('reviews') or []) if r.get('scope') == 'final-plan']
                 ex = review_exclusions(plan)
-                patch = patch_summary(d, d.partition_base(part), head, ex)
+                patch = patch_summary(d, partition_origin(d, part), head, ex)
                 active = dict(scope='final-plan', base=patch['base'], patch=patch, imports=[], findings=[],
                               used_rounds=0, first_stage='review', fix_report=None, verification=None)
                 imports = d.git('log', '--reverse', '--format=%H', f'{resume_base}..{head}', *pathspec(ex)).splitlines()

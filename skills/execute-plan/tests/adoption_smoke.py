@@ -112,3 +112,11 @@ print(json.dumps(result))
     assert json.loads(run(*driver, 'approve', plan, target_head, '--adopt', ctx['token'],
                           '--reason','synthetic adoption',cwd=target).stdout)['run_id'] == adopted['run_id']
     print('PASS: real Archon and Git, synthetic agents; one child, evidence then fresh review, no sizing or implementation; old run unchanged')
+
+    later = top / 'next-destination'
+    child_head = git('rev-parse', 'HEAD', cwd=adopted['workspace'])
+    git('worktree', 'add', '-qb', 'next-destination', str(later), child_head)
+    preview = json.loads(run(*driver, 'adopt-context', '--from-run', adopted['run_id'],
+                             '--to', 'U1:clean', cwd=later).stdout)
+    assert preview['available'] and preview['final_clean'], preview
+    print('PASS: subsequent read-only adoption accepts the newly audited source')

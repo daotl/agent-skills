@@ -367,7 +367,7 @@ def _partition(git, plan, rev, head, run_id, kind, nodes, artifacts, call, adopt
         after = git.blob(audit, code)
         entry = after[len(before):]
         require(adopted['rev'] == reviewed == rev and context['partition']['modules'] == groups
-                and git.partition_base(context['partition']) == base
+                and context['partition'].get('historical_base', git.partition_base(context['partition'])) == base
                 and git.paths(reviewed, audit) == {str(journal), str(code)}
                 and after.startswith(before) and entry.startswith(('\n## ' + audit_heading + '\n').encode())
                 and git.blob(audit, journal).startswith(prior + entry)
@@ -859,7 +859,7 @@ def _load_source(run_id, plan, common, call, ancestors=()):
         require(completed.get(name) == proof['commit'] and _clean_report(proof.get('report')),
                 'carried clean completion disagrees with the audited source')
         historical.append(proof)
-    source_base = git.partition_base(partition) if partition else None
+    source_base = partition.get('historical_base', git.partition_base(partition)) if partition else None
     contexts = [(p, _decode(n.get('output'))) for p, n in nodes.rows
                 if p and n['node_id'] == 'modules.module' and n['state'] == 'completed']
     for name, commit in resolved.items():

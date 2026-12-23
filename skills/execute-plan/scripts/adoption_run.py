@@ -415,7 +415,7 @@ def seed(d, plan, rev, adoption_id):
         part = None
         if selected:
             part = dict(reviewed_sha=rev, partition_sha=audit, modules=selected['modules'],
-                        historical_base=d.partition_base(selected))
+                        historical_base=ledger.partition_origin(d, selected))
             d.store('partition', part)
             d.store('modules-state', state)
             d.store('completed', ctx['completed'])
