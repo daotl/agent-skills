@@ -318,12 +318,49 @@ def _dispatch(record, env):
     return parse_run_id_from_output(proc.stdout)
 
 
+def _dispatched_record(d, common, cwd, token, authorization, parent):
+    root = lr.no_symlink_components(common, Path(CLAIMS))
+    adoption_id = token[:24]
+    intent = _read(root / (adoption_id + '-intent.json'))
+    if intent is None:
+        return None
+    slot = _read(root / (adoption_id + '.json'))
+    require(slot and slot.get('token') == token and slot.get('parent_run_id') == parent,
+            'adoption launch reservation mismatch')
+    workspace = Path(slot['workspace'])
+    require(workspace.is_dir(), 'adoption checkout is missing; launch intent retained, no redispatch')
+    gitdir = _worktree_gitdir(workspace, common, slot['branch'])
+    record = inspect_record(gitdir)
+    require(record is not None and record['workspace'] == str(workspace)
+            and record['context']['destination'] == str(cwd)
+            and record['parent_run_id'] == parent, 'adoption launch record identity mismatch')
+    _validate_context(record['context'], token, authorization)
+    require(_location(d, record['context']) == (adoption_id, slot['branch'], workspace)
+            and intent == _read(gitdir / INTENT) == _intent(record), 'adoption launch intent mismatch')
+    return record
+
+
+def _known_launch(d, record):
+    run_id = _reconcile(record)
+    require(run_id is not None, f"adoption {record['id']} launch acceptance is uncertain; intent retained, no redispatch")
+    return _record_launch(d, record, run_id)
+
+
 def launch(d, ctx, token, authorization, *, linked=None):
     """Recompute the preview under the existing writer/child locks and a repository launch lock."""
     require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
     cwd = Path.cwd().resolve()
     require(git_path(cwd, '--show-toplevel') == cwd, 'adoption must start from the destination checkout root')
     common = git_path(cwd, '--git-common-dir')
+    require(isinstance(token, str) and _TOKEN.fullmatch(token), 'invalid adoption context token')
+    parent_id = validate_run_uuid(linked.get('run_id', '')) if linked is not None else None
+    repository_lock = common / 'execute-plan-adoption-launch.lock'
+    intent_file = lr.no_symlink_components(common, Path(CLAIMS) / (token[:24] + '-intent.json'))
+    if intent_file.exists():
+        with _lock(d, repository_lock):
+            record = _dispatched_record(d, common, cwd, token, authorization, parent_id)
+            require(record is not None, 'adoption launch intent disappeared')
+            return _known_launch(d, record)
     env = {**os.environ, 'ARCHON_TELEMETRY_DISABLED': '1'}
     with ExitStack() as stack:
         parent = parent_gitdir = parent_project = None
@@ -338,7 +375,9 @@ def launch(d, ctx, token, authorization, *, linked=None):
         else:
             require(not _git(cwd, 'branch', '--show-current').startswith('execute-plan/'),
                     'use linked adoption from an execute-plan worktree')
-        stack.enter_context(_lock(d, common / 'execute-plan-adoption-launch.lock'))
+        stack.enter_context(_lock(d, repository_lock))
+        if record := _dispatched_record(d, common, cwd, token, authorization, parent):
+            return _known_launch(d, record)
 
         preview = ctx()
         _validate_context(preview, token, authorization)

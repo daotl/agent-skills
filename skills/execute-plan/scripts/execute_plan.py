@@ -872,12 +872,13 @@ def select():
     require(i < len(groups), 'no unfinished module')
     previous = scopes[i - 1] if i else None
     base = resolved[previous] if i else partition_base(partition)
-    if file_for('adoption').exists() and head() == load('adoption')['audit']:
-        imported = load('adoption').get('active') or {}
+    if adoption := adoption_state():
+        imported = adoption.get('active') or {}
+        saved = load('scope') if file_for('scope').exists() else {}
         if imported.get('scope') == scopes[i]:
             base = imported['base']
-        else:
-            base = head()  # Intake checked there was no unattributed work before this boundary.
+        elif head() == adoption['audit'] or (saved.get('scope') == scopes[i] and saved.get('base') == adoption['audit']):
+            base = adoption['audit']
     ctx = ic.build_module_context(
         sys.modules[__name__],
         partition,

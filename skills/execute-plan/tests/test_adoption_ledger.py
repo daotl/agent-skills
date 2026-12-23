@@ -76,6 +76,44 @@ class AdoptionLedgerTest(unittest.TestCase):
         self.assertFalse(ctx['available'])
         self.assertTrue(any(e['boundary']=='partition' and e['status']=='rejected' for e in ctx['entries']))
 
+    def test_plan_only_cap_cannot_hide_landed_implementation(self):
+        ctx = self.preview('plan:accepted')
+        self.assertFalse(ctx['available'])
+        self.assertTrue(any(row['reason_code'] == 'unattributed_committed_work' for row in ctx['entries']))
+
+    def test_explicit_implementation_cap_does_not_publish_cached_verification(self):
+        sources = self.sources()
+        sources[-1]['artifacts']['verification']['evidence'] = {'behavior_change': True, 'entries': []}
+        self.assertEqual(ledger.select_prefix(driver, self.plan, driver.head(), sources, 'U2:review')['next_stage'],
+                         'U2:review')
+        ctx = ledger.select_prefix(driver, self.plan, driver.head(), sources, 'U2:implement')
+        self.assertTrue(ctx['available'])
+        self.assertEqual(ctx['next_stage'], 'U2:verify')
+        self.assertIsNone(ctx['active']['verification'])
+
+    def test_single_module_clean_does_not_cover_paths_added_after_review(self):
+        self.plan.write_text('### U2. Whole plan\n')
+        approved = self.commit('approve a single module')
+        Path('module.py').write_text('x = 2\n')
+        reviewed = self.commit('implement U2')
+        log, _ = ledger.wc.plan_journal_paths(self.plan)
+        log.write_text('a clean review for the original patch\n')
+        clean = self.commit('code review (U2): no findings')
+        verification = dict(scope='U2', base=approved, sha=reviewed, driver=['git diff --check'])
+        source = dict(id='single', version='0.10.0', rev=approved, head=clean, review_policy={},
+                      partition=dict(reviewed_sha=approved, partition_sha=approved, modules=[self.groups[2]]),
+                      plan_result=dict(head=approved, outcome='accepted_by_human'),
+                      reviews=[dict(scope='U2', outcome='clean', round=1, base=approved, reviewed=reviewed, commit=clean,
+                                    patch_sha256=ledger.patch_summary(driver, approved, reviewed, ledger.journal_paths(self.plan))['sha256'],
+                                    verification=verification,
+                                    report=dict(coverage_complete=True, blockers=[], findings=[], summary='no findings'))])
+        self.assertTrue(ledger.select_prefix(driver, self.plan, clean, [source])['final_clean'])
+        Path('new_module.py').write_text('x = 2\n')
+        self.commit('unattributed path added after review')
+        ctx = ledger.select_prefix(driver, self.plan, driver.head(), [source])
+        self.assertFalse(ctx['final_clean'])
+        self.assertFalse(ctx['available'])
+
     def test_unrelated_tree_change_forces_fresh_checks(self):
         Path('checks.py').write_text('assert True\n')
         self.commit('add a check outside module scope')

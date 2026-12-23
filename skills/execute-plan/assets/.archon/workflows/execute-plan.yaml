@@ -156,9 +156,9 @@ nodes:
         python3 "$INPUTS_HOME/scripts/execute_plan.py" adoption-verify
       fi
   - id: continued_module_review
-    depends_on: [run_mode, adoption_verified]
+    depends_on: [run_mode, adoption_verified, adopted_simplify_skipped, adopted_simplify_verified]
     trigger_rule: none_failed_min_one_success
-    when: "$run_mode.output == 'continue_module' || $run_mode.output == 'switch_module_review' || $run_mode.output == 'adopt_module'"
+    when: "$run_mode.output == 'continue_module' || $run_mode.output == 'switch_module_review' || $run_mode.output == 'adopt_module' || $run_mode.output == 'adopt_simplify'"
     loop_group:
       max_iterations: 10
       until_bash: 'result=$code_result.output; test "$result" = clean'
@@ -390,7 +390,7 @@ nodes:
             Simplify only the active module, preserving behavior, proof tests and all scope exclusions. Read $ARTIFACTS_DIR/execute-plan-scope.json.
             How to do it: $simplify_method.output
             Never push, publish, deploy, change protected paths or rewrite history. Verify edits and commit locally. Report changed relative to impl_head, including resumed commits. Return complete only on a clean verified checkout with blocker null. Otherwise report blocked or failed with a concrete blocker and questions for human decisions. Report actual skills and versions, a concise summary and not_published truthfully. Use null mode_used for custom methods without CE depth.
-          output_format:
+          output_format: &simplify_receipt
             type: object
             additionalProperties: false
             required: [status, not_published, changed, mode_used, summary, skills, blocker]
@@ -423,6 +423,31 @@ nodes:
           bash: |
             scope=$module.output.scope
             python3 "$INPUTS_HOME/scripts/execute_plan.py" advance "$scope"
+  - id: adopted_simplify_route
+    depends_on: [adoption_verified, run_mode]
+    when: "$run_mode.output == 'adopt_simplify'"
+    bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" simplify-route
+  - id: adopted_simplify_skipped
+    depends_on: [adopted_simplify_route]
+    when: "$adopted_simplify_route.output == 'skip'"
+    bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" simplify-skip
+  - id: adopted_simplify_method
+    depends_on: [adopted_simplify_route]
+    when: "$adopted_simplify_route.output == 'run'"
+    bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" workflow-stage simplify
+  - id: adopted_simplify
+    depends_on: [adopted_simplify_method]
+    prompt: |
+      Simplify the adopted active module, preserving behavior, proof tests, and scope exclusions.
+      Read execute-plan-scope.json in $ARTIFACTS_DIR. How to do it: $adopted_simplify_method.output
+      Do not publish, change protected paths or rewrite history. Verify edits and commit locally.
+      Report whether the implementation changed and the actual skill and mode used, or a concrete blocker.
+    output_format: *simplify_receipt
+  - id: adopted_simplify_verified
+    depends_on: [adopted_simplify]
+    bash: |
+      receipt=$adopted_simplify.output
+      printf '%s' "$receipt" | python3 "$INPUTS_HOME/scripts/execute_plan.py" simplified
   - id: adoption_evidence
     depends_on: [adoption_verify_route]
     when: "$adoption_verify_route.output == 'evidence'"

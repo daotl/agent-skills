@@ -345,6 +345,7 @@ def validate_parent_chain(gitdir, parent_home, artifacts, parent_kind, parent_ch
         return run_id, original_limits, {
             '_kind': 'adoption', 'target_kind': 'final' if active.get('scope') == 'final-plan' else 'module',
             'scope': active.get('scope'), 'used_rounds': active.get('used_rounds', 0),
+            'prior_resolved_count': len(record['context']['completed']) + len(record['context']['skipped']),
             'inherited_peer_eligibility': {'require_independent_peer': marker.get('require_independent_peer', False)},
         }
 

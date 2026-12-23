@@ -133,6 +133,9 @@ def _exhausted_code_failure(run, record, parent_home, completed_count, stored_pa
                     max_outer = completed_count + 1
                 else:
                     raise ValueError(eligible)
+            elif stored_parent.get('_kind') == 'adoption':
+                previous = int(bool(stored_parent.get('scope') and stored_parent.get('target_kind') == 'module'))
+                max_outer = completed_count - stored_parent['prior_resolved_count'] - previous + 1
             else:
                 require(stored_parent.get('target_kind') == 'module', eligible)
                 parent_resolved = len(stored_parent['completed']) + len(stored_parent.get('skipped') or {})
@@ -382,8 +385,9 @@ def inspect_run(d, run_id, add_rounds):
         'has_modules_state': has_modules_state,
         'modules_state': modules_state,
         'inherited_route': inherited_route,
-        'adoption_baseline': adoption,
     }
+    if adoption is not None:
+        binding['adoption_baseline'] = adoption
     token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode('utf-8')).hexdigest()
 
     next_round = used_rounds + 1

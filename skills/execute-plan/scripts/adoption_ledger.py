@@ -78,11 +78,15 @@ def pathspec(exclusions):
     return ['--', '.', *(f':(exclude,literal){p}' for p in sorted(exclusions))]
 
 
+def patch_bytes(base, head, exclusions):
+    return subprocess.check_output(['git', 'diff', '--no-ext-diff', '--no-textconv', '--binary',
+                                    base, head, *pathspec(exclusions)])
+
+
 def patch_summary(d, base, head, exclusions):
-    args = ['git', 'diff', '--no-ext-diff', '--no-textconv', '--binary', base, head, *pathspec(exclusions)]
-    proc = subprocess.run(args, check=True, capture_output=True)
+    patch = patch_bytes(base, head, exclusions)
     paths = d.git_paths('diff', '--no-renames', '--name-only', '-z', base, head, *pathspec(exclusions))
-    return dict(base=base, head=head, sha256=hashlib.sha256(proc.stdout).hexdigest(),
+    return dict(base=base, head=head, sha256=hashlib.sha256(patch).hexdigest(),
                 paths=sorted(paths), excludes=sorted(exclusions))
 
 
@@ -137,7 +141,9 @@ def _target(raw, scopes):
 
 def _review_policy_ok(d, source, reviewed, head, policy, report):
     # Without comparable configuration/route and a current valid report, reuse is unsafe.
-    if source.get('review_policy') != policy or not isinstance(report, dict):
+    source_policy = source.get('review_policy')
+    if (source_policy is None or not isinstance(report, dict)
+            or {k:v for k,v in source_policy.items() if k != 'peer'} != {k:v for k,v in policy.items() if k != 'peer'}):
         return False
     if d.committed_config(reviewed) != d.committed_config(head):
         return False
@@ -194,7 +200,8 @@ def _matching_partition(d, plan, current, source):
 
 def _review_match(d, candidate, current_patch, source, head, policy, exclusions):
     loc = candidate.get('reviewed')
-    if not loc or not ancestor(loc, head) or not candidate.get('patch_sha256'):
+    if (not loc or not ancestor(loc, head) or not candidate.get('patch_sha256')
+            or any(blob(d, loc, p) != blob(d, head, p) for p in exclusions if p.endswith('-plan.md'))):
         return False
     if candidate.get('base') != current_patch['base']:
         return False
@@ -263,9 +270,12 @@ def _active_plan(d, plan, head, scope, proof, selected, policy, cap, entries):
     expected_checks = ['git diff --check', *map(shlex.join, d.selected_checks(set(patch['paths'])))]
     record = evidence['verification'] or {}
     same_checks = record.get('driver') == expected_checks
-    verify_ok = same_tree and same_checks
+    structured = isinstance(record.get('evidence'), dict) and type(record['evidence'].get('behavior_change')) is bool
+    verify_ok = same_tree and same_checks and structured and _stage_allowed('verify', cap)
     verify_status = 'adoptable' if verify_ok else 'stale'
-    reason = 'matching_driver_checks' if verify_ok else 'verification_input_changed' if verify_at else 'verification_missing'
+    reason = ('matching_driver_checks' if verify_ok else 'verification_missing' if not verify_at else
+              'verification_input_changed' if not (same_tree and same_checks) else
+              'current_structured_evidence_required' if not structured else 'beyond_selected_boundary')
     # Split runtimes may have a verification checkpoint before and after simplify.
     entries.extend(_entry(source, f'{scope}:{stage}', verify_status, reason, head=verify_at,
                           reearn=None if verify_ok else f'{scope}:verify')
@@ -305,8 +315,8 @@ def _active_plan(d, plan, head, scope, proof, selected, policy, cap, entries):
             active['used_rounds'] = max(active['used_rounds'], number)
         elif findings or outcome == 'incomplete':
             active['incomplete_review'] = True
-        if findings and outcome not in ('clean', 'fixed'):
-            active['findings'] = findings
+        if findings and outcome != 'clean':
+            active['findings'] = list(dict.fromkeys([*active['findings'], *findings]))
         if outcome == 'fixed':
             for fixed in ('fix','fix_verified'):
                 if _stage_allowed(f'{fixed}#{number}', cap):
@@ -326,21 +336,45 @@ def _clean_candidates(d, plan, head, scope, resume_base, current, sources, polic
                     or not review.get('commit') or not review.get('verification')):
                 continue
             base, reviewed, commit = review['base'], review['reviewed'], review['commit']
-            if not ancestor(resume_base, base) or not ancestor(commit, head):
+            if (not ancestor(resume_base, base) or not ancestor(commit, head)
+                    or not equal_tree(d, resume_base, base, review_exclusions(plan))):
                 continue
             if _changes_to_unit(current, plan_parts(d, approved_text(d, reviewed, plan)), scope):
                 continue
             paths = sorted(d.git_paths('diff', '--no-renames', '--name-only', '-z', base, reviewed,
                                        *pathspec(review_exclusions(plan))))
+            if len(source['partition']['modules']) == 1 and not equal_tree(d, reviewed, head, review_exclusions(plan)):
+                continue
             if not paths or d.git('--literal-pathspecs', 'log', '--format=%H', '--full-history',
                                   f'{commit}..{head}', '--', *paths):
                 continue
-            if review.get('patch_sha256') != patch_summary(d, base, reviewed, journal_paths(plan))['sha256']:
+            historical_patch = patch_summary(d, base, reviewed, journal_paths(plan))['sha256']
+            if (review.get('patch_sha256') != historical_patch
+                    and review.get('patch_sha256') != patch_summary(d, base, reviewed, review_exclusions(plan))['sha256']):
                 continue
             if not _review_policy_ok(d, source, reviewed, head, policy, review.get('report')):
                 continue
-            if cap is None or _stage_allowed(f"review#{review['round']}", cap):
+            if cap is None or _stage_allowed('clean', cap):
                 yield source, review
+
+def _skip_candidates(d, plan, head, scope, resume_base, sources):
+    for source in sources:
+        skipped = source.get('skipped') or {}
+        if scope not in skipped:
+            continue
+        entry = skipped[scope]
+        jump = entry['jump_commit']
+        if not (ancestor(resume_base, jump) and ancestor(jump, head)):
+            continue
+        part = source['partition']
+        predecessor = d.partition_base(part)
+        for earlier in names(part):
+            if earlier == scope:
+                break
+            predecessor = (source.get('completed') or {}).get(earlier) or skipped[earlier]['jump_commit']
+        if ancestor(predecessor, jump) and equal_tree(d, resume_base, predecessor, review_exclusions(plan)):
+            yield source, entry
+
 
 def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
     """Reduce observed ledgers to one compatible prefix plus an explicit first action."""
@@ -381,8 +415,16 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                  authorization_reasons=[])
     if not valid_plan:
         return empty
-    empty.update(available=True, next_stage='partition', adopted=[valid_plan],
+    sizing_available = not any(ancestor(d.partition_base(s['partition']), head)
+                               and not equal_tree(d, d.partition_base(s['partition']), head, review_exclusions(plan))
+                               for s in partition_sources)
+    empty.update(available=sizing_available, next_stage='partition', adopted=[valid_plan],
                  authorization_reasons=['human_plan_acceptance'] if valid_plan['boundary']=='plan:accepted' else [])
+    if not sizing_available:
+        empty['entries'] = [*empty['entries'], dict(boundary='size_modules', status='rejected',
+                                                  reason_code='unattributed_committed_work',
+                                                  source_run=valid_plan['source_run'],
+                                                  runtime_version=valid_plan['runtime_version'])]
     if cap and cap[0].startswith('plan'):
         return empty
     if not choices or cap and cap[0] == 'size_modules':
@@ -397,8 +439,8 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                 row = _entry(src, 'size_modules', 'adoptable', 'validated_sizing_proposal', head=sizing['base'])
                 empty['entries'].append(row)
                 if not cap or cap[0] in ('size_modules','partition'):
-                    return dict(empty, sizing=sizing, adopted=[valid_plan, row], next_stage='partition')
-        return dict(empty, available=cap is None)
+                    return dict(empty, available=True, sizing=sizing, adopted=[valid_plan, row], next_stage='partition')
+        return dict(empty, available=cap is None and sizing_available)
     results = []
     for choice in choices:
         part = choice['partition']
@@ -440,9 +482,7 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                                           'matching_clean_review', head=cr['reviewed']))
                     break
                 continue
-            skip = next(((s, s['skipped'][scope]) for s in peers if scope in (s.get('skipped') or {})
-                         and ancestor(resume_base, s['skipped'][scope]['jump_commit'])
-                         and ancestor(s['skipped'][scope]['jump_commit'], head)), None)
+            skip = next(_skip_candidates(d, plan, head, scope, resume_base, peers), None)
             if skip and not scope_cap:
                 src, state = skip
                 skip_plan = plan_parts(d, approved_text(d, state['from_head'], plan))
@@ -456,6 +496,7 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                 continue
             proofs = [(s, p) for s in peers if (p := _source_verification(d, s, scope))
                       and ancestor(resume_base, p['base']) and ancestor(p['implemented'], head)
+                      and equal_tree(d, resume_base, p['base'], review_exclusions(plan))
                       and (not p['verified'] or ancestor(p['verified'], head))]
             if proofs:
                 error = None
@@ -502,7 +543,7 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                     auth.append('imported_commits')
                 for src, r in reviews:
                     exact = _review_match(d, r, patch, src, head, policy, ex)
-                    number = r['round']
+                    number = r.get('logical_round', r['round'])
                     if cap and cap[0] == 'final' and not _stage_allowed(f'review#{number}', cap[1:]):
                         continue
                     entries.append(_entry(src, f'final:review#{number}', 'adoptable' if exact else 'stale',
@@ -510,7 +551,8 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                                           findings=(r.get('report') or {}).get('findings', []), head=r.get('reviewed')))
                     if r['outcome'] != 'incomplete':
                         active['used_rounds'] = max(active['used_rounds'], number)
-                    if exact and r['outcome'] == 'clean' and r.get('verification'):
+                    if (exact and r['outcome'] == 'clean' and r.get('verification')
+                            and (not cap or cap[0] != 'final' or _stage_allowed('clean', cap[1:]))):
                         final_clean = True
                         adopted.append(_entry(src, 'final:clean', 'adoptable', 'matching_review', head=r['reviewed']))
                         active['final_review'] = r
@@ -518,7 +560,8 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                         active['fix_report'] = r['report']
                         next_stage = 'final:fix'
                     elif r['outcome'] in ('findings','incomplete'):
-                        active['findings'] = (r.get('report') or {}).get('findings', [])
+                        new_findings = (r.get('report') or {}).get('findings', [])
+                        active['findings'] = list(dict.fromkeys([*active['findings'], *new_findings]))
                         auth.append('incomplete_review')
             if final_clean:
                 next_stage = 'done'

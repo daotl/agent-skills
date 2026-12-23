@@ -205,7 +205,7 @@ Use the **newly installed** driver, not an earlier run's pinned driver. The sour
 python3 "$driver" adopt-context --plan "$plan" --from-run "$old_a" --from-run "$old_b" --to U2:review
 ```
 
-Omit `--to` to choose the furthest compatible prefix. A preview names every selected source and runtime, stale proof and its next required step, and the Git base, paths and digest of the upcoming review. `:review#N` refers to a recorded round, not permission to skip that review. The same module group keeps its original base; changed plan requirements come from the newly approved plan. A stale verification or incomplete review does not mark work clean.
+Omit `--to` to choose the furthest compatible prefix. A preview names every selected source and runtime, stale proof and its next required step, and the Git base, paths and digest of the upcoming review. Add `--show-patch` to include the diff. `:review#N` refers to a recorded round, not permission to skip that review. The same module group keeps its original base; changed plan requirements come from the newly approved plan. A stale verification or incomplete review does not mark work clean.
 
 When `authorization_reasons` is nonempty, show the human the exact preview and obtain explicit approval for this adoption, including reused human acceptance, skips, incomplete review history and imported commits. Repeat the preview with `--authorized-by HUMAN --executed-by AGENT --reason REASON` to obtain a token bound to those actors and that reason. A person running the command directly may supply only `--reason`; do not use that form on a person's behalf. Clean-only work does not require those flags. Then apply the same token, with identical attribution flags when used:
 

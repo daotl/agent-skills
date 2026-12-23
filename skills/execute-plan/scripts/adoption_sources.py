@@ -307,7 +307,7 @@ def _plan_result(git, plan, head, nodes, artifacts, digests):
     return value, None
 
 
-def _check_skip(git, code, scope, entry, state):
+def _check_skip(git, code, scope, entry, state, *, audit_heading=None):
     commit = lr.validate_skipped_entry(scope, entry)
     old = entry['from_head']
     target = entry['target']
@@ -324,11 +324,11 @@ def _check_skip(git, code, scope, entry, state):
             and isinstance(obj.get('skipped_modules'), list) and scope in obj['skipped_modules'] for obj in objects),
             'committed skip audit disagrees with skip attribution or scope')
     require(state.get('skip') == {**{k: pm.collapse(v) for k, v in actors.items()}, 'head': old,
-            'status': 'skipped_by_human', 'target': target, 'log_heading': heading,
+            'status': 'skipped_by_human', 'target': target, 'log_heading': audit_heading or heading,
             **{k: entry[k] for k in ('jump_id', 'parent_run_id', 'recorded_at')}}, 'skip journal state disagrees with artifact')
 
 
-def _partition(git, plan, rev, head, run_id, kind, nodes, artifacts, call):
+def _partition(git, plan, rev, head, run_id, kind, nodes, artifacts, call, adopted=None):
     partition = artifacts.get('partition')
     completed = _object(artifacts.get('completed', {}), 'completed')
     skipped = _object(artifacts.get('skipped', {}), 'skipped')
@@ -343,8 +343,12 @@ def _partition(git, plan, rev, head, run_id, kind, nodes, artifacts, call):
     state = _object(state, 'modules-state (missing source journal artifact)')
     parent_run = state['run_id']
     require(_uuid(parent_run) and (kind != 'original' or parent_run == run_id), 'source partition identity mismatch')
-    if parent_run == run_id:
-        require(nodes.done('partition'), 'source partition has no completed Archon gate')
+    historical = 'historical_base' in partition
+    if historical:
+        require(adopted is not None and adopted['context'].get('partition') is not None,
+                'adopted partition lacks its private authorization')
+    elif parent_run == run_id:
+        require(nodes.done('partition', 'adoption_partition'), 'source partition has no completed Archon gate')
     else:
         _, origin = _evidence_runs(call, parent_run)
         require(origin.get('status') in STOPPED and _absolute(origin['working_path']) == git.cwd
@@ -354,10 +358,26 @@ def _partition(git, plan, rev, head, run_id, kind, nodes, artifacts, call):
                 'inherited partition has no completed Archon gate')
     reviewed = partition['reviewed_sha']
     prior = git.blob(reviewed, journal, optional=True) or b''
+    audit_heading = None
+    if historical:
+        context = adopted['context']
+        audit = partition['partition_sha']
+        audit_heading = 'Adopt prior run progress ' + adopted['id']
+        before = git.blob(reviewed, code, optional=True) or b''
+        after = git.blob(audit, code)
+        entry = after[len(before):]
+        require(adopted['rev'] == reviewed == rev and context['partition']['modules'] == groups
+                and git.partition_base(context['partition']) == base
+                and git.paths(reviewed, audit) == {str(journal), str(code)}
+                and after.startswith(before) and entry.startswith(('\n## ' + audit_heading + '\n').encode())
+                and git.blob(audit, journal).startswith(prior + entry)
+                and skipped == context['skipped'], 'adopted partition does not match its committed audit')
+        prior += entry
     initial = pm.initial_state(plan, parent_run, rev, reviewed, code.name, groups, prior)
-    require(git.paths(reviewed, base) == {str(journal)}
-            and git.blob(base, journal) == prior + pm.render_run(initial).encode(),
-            'committed partition journal disagrees with source partition groups')
+    if not historical:
+        require(git.paths(reviewed, base) == {str(journal)}
+                and git.blob(base, journal) == prior + pm.render_run(initial).encode(),
+                'committed partition journal disagrees with source partition groups')
     units = extract_unit_ids(git.blob(reviewed, plan).decode())
     refs = [ref for group in groups for ref in group['refs']]
     require((set(refs) == set(units) and len(refs) == len(set(refs))) or
@@ -372,7 +392,7 @@ def _partition(git, plan, rev, head, run_id, kind, nodes, artifacts, call):
         if scope in skipped:
             require(saved.get('status') == pm.SKIPPED_STATUS and saved.get('reviewed_sha') is None
                     and saved.get('verification') is None, 'skipped module journal state disagrees with skip artifact')
-            _check_skip(git, code, scope, skipped[scope], saved)
+            _check_skip(git, code, scope, skipped[scope], saved, audit_heading=audit_heading)
         elif scope in completed or saved.get('status') == 'completed':
             clean = completed.get(scope, (artifacts.get('clean') or [None, None, None])[2])
             require(saved.get('status') == 'completed' and isinstance(saved.get('verification'), dict),
@@ -391,7 +411,7 @@ def _partition(git, plan, rev, head, run_id, kind, nodes, artifacts, call):
     return partition, completed, skipped, state, scopes, resolved
 
 
-def _scope(git, plan, rev, head, partition, scopes, resolved, artifacts, nodes, version):
+def _scope(git, plan, rev, head, partition, scopes, resolved, artifacts, nodes, version, adopted=None):
     scope = artifacts.get('scope')
     if scope is None:
         require(not any(k in artifacts for k in ('verified', 'impl-verified', 'review-patch', 'code-commit')),
@@ -401,15 +421,21 @@ def _scope(git, plan, rev, head, partition, scopes, resolved, artifacts, nodes, 
     name, base = scope['scope'], scope['base']
     require(partition and scope.get('plan') == str(plan), 'scope does not name the approved plan')
     module_path = None
+    active = ((adopted or {}).get('context') or {}).get('active') or {}
+    historical = partition.get('historical_base')
     if name == 'final-plan':
-        require(len(scopes) > 1 and len(resolved) == len(scopes) and base == git.partition_base(partition)
+        require((len(scopes) > 1 or historical) and len(resolved) == len(scopes)
+                and base == (historical or git.partition_base(partition))
                 and scope.get('review_plan') == str(plan), 'invalid final review scope or base')
     else:
         require(name in scopes and scopes.index(name) in (len(resolved), len(resolved) - 1),
                 'source scope does not match partition progress')
         i = scopes.index(name)
         group = partition['modules'][i]
-        require(base == (resolved[scopes[i - 1]] if i else git.partition_base(partition))
+        expected_base = resolved[scopes[i - 1]] if i else git.partition_base(partition)
+        if active.get('scope') == name:
+            expected_base = active['base']
+        require(base == expected_base
                 and scope.get('reason') == group['reason'] and scope.get('acceptance') == group['acceptance']
                 and scope.get('review_plan') == (str(plan) if len(scopes) == 1 else None),
                 'source scope.base or review controls disagree with committed partition')
@@ -443,14 +469,18 @@ def _scope(git, plan, rev, head, partition, scopes, resolved, artifacts, nodes, 
     return scope, module_path
 
 
-def _patch(git, plan, base, reviewed):
+def _patch(git, plan, base, reviewed, *, adopted=False):
     git.ancestor(base, reviewed)
     code, modules = wc.plan_journal_paths(plan)
-    return git.raw('diff', '--no-ext-diff', '--no-textconv', '--binary', base, reviewed,
-                   '--', '.', f':(exclude){code}', f':(exclude){modules}')
+    if adopted:
+        from adoption_ledger import pathspec, review_exclusions
+        paths = pathspec(review_exclusions(plan))
+    else:
+        paths = ['--', '.', f':(exclude){code}', f':(exclude){modules}']
+    return git.raw('diff', '--no-ext-diff', '--no-textconv', '--binary', base, reviewed, *paths)
 
 
-def _patch_metadata(git, plan, head, scope, root, artifacts, digests):
+def _patch_metadata(git, plan, head, scope, root, artifacts, digests, *, adopted=False):
     meta = artifacts.get('review-patch')
     if meta is None:
         return None
@@ -466,13 +496,13 @@ def _patch_metadata(git, plan, head, scope, root, artifacts, digests):
     require(meta.get('patch_file') == str(file), 'source review patch path mismatch')
     raw = _read(file)
     require(type(meta.get('patch_bytes')) is int and meta['patch_bytes'] == len(raw)
-            and meta.get('patch_sha256') == _digest(raw) and raw == _patch(git, plan, meta['base'], reviewed),
+            and meta.get('patch_sha256') == _digest(raw) and raw == _patch(git, plan, meta['base'], reviewed, adopted=adopted),
             'source review patch digest or reviewed Git range mismatch')
     digests[file.name] = _digest(raw)
     return meta
 
 
-def _gate_artifacts(git, head, plan, scope, path, nodes, version, artifacts, reviews):
+def _gate_artifacts(git, head, plan, scope, path, nodes, version, artifacts, reviews, inherited=None, adopted=None):
     """Only expose implementation/fix artifacts when a deterministic gate corroborates them."""
     for key in ('verified', 'impl-verified'):
         receipt = artifacts.get(key)
@@ -489,7 +519,12 @@ def _gate_artifacts(git, head, plan, scope, path, nodes, version, artifacts, rev
         code, journal = wc.plan_journal_paths(plan)
         controls = scope.get('allowed_scope') or {}
         specs = controls.get('protected_paths', [])
-        changes = git.paths(base, checked) - {str(code), str(journal)}
+        exclusions = {str(code), str(journal)}
+        adoption_active = ((adopted or {}).get('context') or {}).get('active') or {}
+        if adoption_active.get('scope') == scope['scope'] or scope['scope'] == 'final-plan' and adopted:
+            allowed_metadata = {str(plan), str(plan.with_name(plan.stem + '-review.md'))}
+            exclusions |= allowed_metadata - git.paths(adopted['rev'], checked)
+        changes = git.paths(base, checked) - exclusions
         require(changes or scope['scope'] == 'final-plan', 'source verification records empty implementation')
         require(not any(wc.is_protected_path(pathname, str(plan.parent), specs) for pathname in changes),
                 'source verification changed a protected path')
@@ -498,17 +533,23 @@ def _gate_artifacts(git, head, plan, scope, path, nodes, version, artifacts, rev
         allowed = path is not None and nodes.checked_tree(git, {f'modules.{n}' for n in names}, path, checked)
         if key == 'verified':
             allowed = allowed or any(r['commit'] == checked and r['outcome'] in ('clean', 'fixed') for r in reviews)
+        if not allowed and adopted:
+            allowed = nodes.checked_tree(git, {'adoption_verified', 'adopted_simplify_verified',
+                                               'adopted_simplify_skipped'}, (), checked)
+        if not allowed and inherited is not None:
+            allowed = inherited(key, receipt)
         require(allowed, f'source {key} artifact has no matching completed Archon gate')
     verified = artifacts.get('verified')
-    if verified:
+    impl = artifacts.get('impl-verified')
+    gate = verified or impl
+    if gate:
         verification = _object(artifacts.get('verification'), 'verification (missing source gate evidence)')
-        require([verification.get(k) for k in ('scope', 'base', 'sha')] == verified
+        require([verification.get(k) for k in ('scope', 'base', 'sha')] == gate
                 and isinstance(verification.get('driver'), list) and 'git diff --check' in verification['driver']
                 and all(isinstance(check, str) and check.strip() for check in verification['driver']),
                 'verification metadata disagrees with verified scope/base/commit or driver checks')
     else:
         artifacts.pop('verification', None)
-    impl = artifacts.get('impl-verified')
     if 'simplify' in artifacts:
         simp = _object(artifacts['simplify'], 'simplify')
         if not verified:
@@ -540,7 +581,7 @@ def _clean_report(report):
             and all(not report.get(k) for k in ('blockers', 'decisions', 'missing_tasks', 'prerequisites')))
 
 
-def _reviews(git, plan, head, scope, module_path, nodes, artifacts, meta):
+def _reviews(git, plan, head, scope, module_path, nodes, artifacts, meta, *, adopted=False):
     if scope is None:
         return [], None
     recovery = artifacts.get('recovery')
@@ -571,13 +612,17 @@ def _reviews(git, plan, head, scope, module_path, nodes, artifacts, meta):
     for path in paths:
         prefix = '.'.join(name for name, _ in path) + '.'
         reviewed = nodes.output(path, prefix + 'code_sha')
+        resumed_fix = reviewed is None and nodes.output(path, prefix + 'code_route') == 'fix'
+        if resumed_fix:
+            reviewed = nodes.output(path, prefix + 'fix_sha')
         if reviewed is None:
             continue
         reviewed = _sha(reviewed)
         git.ancestor(scope['base'], reviewed)
         git.ancestor(reviewed, head)
         receipt = _decode(nodes.output(path, prefix + 'code_receipt'))
-        report = receipt if isinstance(receipt, dict) else _decode(nodes.output(path, prefix + 'code_review'))
+        report = receipt if isinstance(receipt, dict) else _decode(nodes.output(
+            path, prefix + ('fix_context' if resumed_fix else 'code_review')))
         if recovery.get('kind') == 'code' and recovery.get('sha') == reviewed and recovery.get('scope') == scope:
             report = recovery.get('report', report)
         result = nodes.output(path, prefix + 'code_result') or nodes.output(path, prefix + 'code_commit')
@@ -600,7 +645,7 @@ def _reviews(git, plan, head, scope, module_path, nodes, artifacts, meta):
                 require(isinstance(report, dict) and report.get('findings')
                         and nodes.done(prefix + 'fix_verified', path=path), 'findings commit lacks a completed fix gate')
             outcome = 'clean' if clean else 'fixed'
-            patch_hash = _digest(_patch(git, plan, scope['base'], reviewed))
+            patch_hash = _digest(_patch(git, plan, scope['base'], reviewed, adopted=adopted))
             if intent_commit == commit:
                 verification = intent.get('verification')
         elif action == 'fix' and nodes.done(prefix + 'code_receipt', path=path) and isinstance(report, dict):
@@ -700,11 +745,12 @@ def _blocked(record, artifacts):
     return None
 
 
-def _load_source(run_id, plan, common, call):
+def _load_source(run_id, plan, common, call, ancestors=()):
     require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
     plan = Path(plan)
     require(not plan.is_absolute() and '..' not in plan.parts and plan.name.endswith('-plan.md'), 'invalid source plan path')
     run_id, run = _evidence_runs(call, run_id)
+    require(run_id not in ancestors and len(ancestors) < 32, 'cyclic or excessive source recovery chain')
     status = run.get('status')
     require(status in STOPPED, f'source run status {status!r} is not stopped')
     if status != 'paused':
@@ -776,6 +822,12 @@ def _load_source(run_id, plan, common, call):
     require(all(marker.get(k) == v for k, v in expected.items()) and artifacts.get('plan') == str(plan),
             'source run intake, plan, or branch binding mismatch')
     lineage = None
+    adopted = None
+    if kind == 'adoption' or 'adoption-baseline' in artifacts:
+        from adoption_launch import inspect_record
+        adopted = inspect_record(gitdir)
+        require(adopted and adopted['workspace'] == str(cwd), 'missing bound source adoption authorization')
+        digests['adoption_record'] = adopted['digest']
     if kind != 'original':
         _, _, lineage = lr.validate_parent_chain(gitdir, home, root, kind, child_id, run_id)
     # A resumed run may have successful earlier deterministic gates even when the final
@@ -784,8 +836,8 @@ def _load_source(run_id, plan, common, call):
             or nodes.done('modules.implement') and 'scope' in artifacts):
         nodes.add_archived(run_id, run, call)
     partition, completed, skipped, state, scopes, resolved = _partition(
-        git, plan, rev, head, run_id, kind, nodes, artifacts, call)
-    scope, module_path = _scope(git, plan, rev, head, partition, scopes, resolved, artifacts, nodes, version)
+        git, plan, rev, head, run_id, kind, nodes, artifacts, call, adopted)
+    scope, module_path = _scope(git, plan, rev, head, partition, scopes, resolved, artifacts, nodes, version, adopted)
     plan_result, plan_blocked = _plan_result(git, plan, head, nodes, artifacts, digests)
     sizing_base = nodes.output((), 'sizing_base')
     proposal = _decode(nodes.output((), 'size_modules'))
@@ -794,18 +846,34 @@ def _load_source(run_id, plan, common, call):
         git.ancestor(sizing_base, head)
         git.blob(sizing_base, plan)
         sizing = {'base': sizing_base, 'proposal': proposal}
-    patch = _patch_metadata(git, plan, head, scope, root, artifacts, digests)
-    reviews, code_blocked = _reviews(git, plan, head, scope, module_path, nodes, artifacts, patch)
+    adopted_context = (adopted or {}).get('context') or {}
+    adopted_scope = adopted_context.get('active') or {}
+    uses_retained_patch = bool(adopted and scope and (scope['scope'] == 'final-plan' or
+                              (scope['scope'], scope['base']) == (adopted_scope.get('scope'), adopted_scope.get('base'))))
+    patch = _patch_metadata(git, plan, head, scope, root, artifacts, digests, adopted=uses_retained_patch)
+    reviews, code_blocked = _reviews(git, plan, head, scope, module_path, nodes, artifacts, patch,
+                                     adopted=uses_retained_patch)
     historical = []
+    for name, proof in (adopted_context.get('completed_reviews') or {}).items():
+        git.ancestor(proof['commit'], head)
+        require(completed.get(name) == proof['commit'] and _clean_report(proof.get('report')),
+                'carried clean completion disagrees with the audited source')
+        historical.append(proof)
     source_base = git.partition_base(partition) if partition else None
     contexts = [(p, _decode(n.get('output'))) for p, n in nodes.rows
                 if p and n['node_id'] == 'modules.module' and n['state'] == 'completed']
     for name, commit in resolved.items():
         if name in completed and (scope is None or name != scope['scope']):
+            if adopted_scope.get('scope') == name:
+                prior = {'scope': name, 'base': adopted_scope['base'], 'plan': str(plan),
+                         'review_plan': str(plan) if len(scopes) == 1 else None}
+                rounds, _ = _reviews(git, plan, commit, prior, None, nodes, {}, None, adopted=True)
+                historical.extend(rounds)
             for path, old_scope in contexts:
                 if (isinstance(old_scope, dict) and old_scope.get('scope') == name
                         and old_scope.get('base') == source_base and old_scope.get('plan') == str(plan)):
-                    rounds, _ = _reviews(git, plan, commit, old_scope, path, nodes, {}, None)
+                    retained_patch = bool(adopted and old_scope['scope'] == adopted_scope.get('scope'))
+                    rounds, _ = _reviews(git, plan, commit, old_scope, path, nodes, {}, None, adopted=retained_patch)
                     historical.extend(rounds)
         source_base = commit
     reviews = historical + reviews
@@ -832,7 +900,23 @@ def _load_source(run_id, plan, common, call):
             review['verification'] = {**verification, 'scope': review['scope'],
                                       'base': review['base'], 'sha': review['reviewed']}
     implementation, delivery_blocked = _implementation_delivery(git, plan, head, scope, module_path, nodes, artifacts)
-    _gate_artifacts(git, head, plan, scope, module_path, nodes, version, artifacts, reviews)
+    parent_proof = None
+    def inherited(key, receipt):
+        nonlocal parent_proof
+        if kind not in ('continuation', 'switch') or not lineage or lineage.get(key.replace('-', '_')) != receipt:
+            return False
+        if parent_proof is None:
+            parent_proof = _load_source(lineage['parent_run_id'], plan, common, call, (*ancestors, run_id))
+            digests['inherited_gate_source'] = _json_digest(parent_proof['binding'])
+        return not parent_proof.get('blocked') and parent_proof['artifacts'].get(key) == receipt
+    _gate_artifacts(git, head, plan, scope, module_path, nodes, version, artifacts, reviews, inherited, adopted)
+    if plan_result is None and adopted:
+        retained = adopted['context'].get('plan_result') or {}
+        if retained.get('boundary') == 'plan:accepted':
+            require(git.blob(retained['head'], plan) == git.blob(adopted['rev'], plan),
+                    'adopted acceptance plan disagrees with its source')
+            plan_result = {'outcome':'accepted_by_human', 'head':retained['head'],
+                           'attribution':retained.get('attribution')}
     require(git.git('rev-parse', '--verify', 'HEAD^{commit}') == head
             and not git.git('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'),
             'source checkout changed while reading evidence')

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
@@ -150,6 +151,37 @@ class AdoptionSourceTest(unittest.TestCase):
         self.put('partition', partition)
         with self.assertRaisesRegex(ValueError, 'partition|journal'):
             self.load()
+
+    def test_adopted_partition_is_proved_by_the_audit_not_a_partition_node(self):
+        historical = self.record_partition()
+        approved = historical['partition_sha']
+        aid = 'abcdef123456abcdef123456'
+        code, journal = wc.plan_journal_paths(PLAN)
+        entry = f'\n## Adopt prior run progress {aid}\n\n- saved source partition\n'
+        prefix = (self.cwd / journal).read_bytes() + entry.encode()
+        state = pm.initial_state(PLAN, RUN, approved, approved, code.name, historical['modules'], prefix)
+        (self.cwd / journal).write_bytes(prefix + pm.render_run(state).encode())
+        (self.cwd / code).write_text(entry)
+        self.git(self.cwd, 'add', str(code), str(journal))
+        self.git(self.cwd, 'commit', '-qm', 'execute-plan: adopt prior run progress ' + aid)
+        audit = self.git(self.cwd, 'rev-parse', 'HEAD')
+        self.record['nodes'] = [{'node_id': 'intake', 'state': 'completed'}]
+        self.run['metadata']['inputs'].update(rev=approved, adoption=aid)
+        marker = json.loads(self.path('run').read_text())
+        self.put('run', {**marker, 'rev': approved})
+        self.put('adoption', {'id': aid, 'active': None, 'require_independent_peer': False})
+        self.put('partition', {'reviewed_sha':approved, 'partition_sha':audit, 'historical_base':approved,
+                              'modules':historical['modules']})
+        self.put('modules-state', state)
+        record = dict(id=aid, workspace=str(self.cwd), digest='bound-record', rev=approved, context={
+            'partition': historical, 'completed': {}, 'skipped': {},
+            'original_limits': {'plan_review': 3, 'code_review': 3, 'final_review': 3},
+            'active':None, 'require_independent_peer':False,
+        })
+        with patch('adoption_launch.inspect_record', return_value=record):
+            result = self.load()
+            self.assertEqual(result['partition']['partition_sha'], audit)
+            self.assertEqual(result['partition']['historical_base'], approved)
 
     def test_gate_requires_attempt_checkout_not_just_a_completed_node(self):
         self.version('0.8.0')

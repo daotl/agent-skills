@@ -118,6 +118,11 @@ def observe_git_state(d, base=None):
                 d, '--literal-pathspecs', 'diff', '--no-renames', '--name-only', '-z',
                 adoption['approved'], head_sha, '--', *sorted(historical_metadata))
             driver_journals |= historical_metadata - changed_after_approval
+            journal_paths = {str(p) for p in wc.plan_journal_paths(plan)}
+            changed_since_audit = _git_paths_readonly(
+                d, '--literal-pathspecs', 'diff', '--no-renames', '--name-only', '-z',
+                adoption['audit'], head_sha, '--', *sorted(journal_paths))
+            driver_journals |= journal_paths - changed_since_audit
     working_set = set(staged) | set(unstaged) | set(untracked)
     protected_candidates = working_set | (set(committed) - driver_journals)
     protected_paths = sorted(

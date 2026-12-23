@@ -95,17 +95,33 @@ def runtime_inputs(home):
                           for path in sorted(files)})
 
 def _linked_destination(d, run, common, destination):
-    from adoption_sources import load_source
-    meta = archon('workflow', 'get', run, '--verbose')
-    require(meta.get('id') == run and Path(meta['working_path']).resolve() == destination,
-            'invoke adopt from the exact stopped destination worktree root')
-    inputs = meta['metadata']['inputs']
-    src = load_source(d, run, Path(inputs['plan']), common)
-    require(src['id'] == run and not src.get('blocked'),
-            'destination is not eligible to adopt; resolve its active blocker first')
-    artifacts = Path(meta['output_root']).resolve() / 'artifacts' / 'runs' / run
-    return dict(run_id=run, gitdir=src['gitdir'], artifacts=str(artifacts), project_id=src['project_id'],
-                evidence=src['binding']), inputs['plan']
+    from acceptance_cli import resolve_run, validate_run_uuid
+    from adoption_sources import _blocked
+    validate_run_uuid(run)
+    meta, terminal, cwd, gitdir, run_common, project, root, inputs, runtime = resolve_run(
+        run, allowed_statuses=('failed', 'cancelled', 'paused', 'completed'),
+        check_runtime=lr.resolve_parent_runtime)
+    require(cwd == destination and run_common == common, 'linked destination repository changed')
+    if runtime[1] == 'adoption':
+        lr.validate_parent_chain(gitdir, runtime[0], root, runtime[1], runtime[2], run)
+    documents = {}
+    for key in ('stage-blocker', 'recovery', 'switch', 'continuation', 'jump', 'adoption', 'adoption-baseline'):
+        documents[key] = lr.read_artifact(root, key, required=False)
+    require(not _blocked(terminal, documents), 'destination is not eligible to adopt; resolve its active blocker first')
+    lr.check_no_pending_commit_intent(root, d.head(), action_label='adopting')
+    return dict(run_id=run, gitdir=str(gitdir), artifacts=str(root), project_id=project,
+                evidence=ledger.digest([meta, documents]),
+                require_independent_peer=_requires_peer({'artifacts': documents})), inputs['plan']
+
+
+def _requires_peer(source):
+    artifacts = source.get('artifacts') or {}
+    return (any((artifacts.get(key) or {}).get('require_independent_peer') is True
+                for key in ('adoption', 'adoption-baseline'))
+            or any(((artifacts.get(key) or {}).get(field) or {}).get('require_independent_peer') is True
+               for key, field in (('switch', 'peer_eligibility'),
+                                  ('continuation', 'inherited_peer_eligibility'),
+                                  ('jump', 'inherited_peer_eligibility'))))
 
 
 def inspect(d, selector, authorization):
@@ -160,14 +176,10 @@ def inspect(d, selector, authorization):
                     review['logical_round'] = used + review['round']
         if src.get('runtime'):
             src['review_policy'] = pinned_policy(d, src['runtime'], src['rev'], source=src)
+    peer_required = (linked or {}).get('require_independent_peer', False) or any(map(_requires_peer, sources))
+    policy['peer'] = {'require_independent_peer': peer_required}
     selected = ledger.select_prefix(d, plan, rev, sources, selector['to'], policy=policy)
     srcs = [{k:s[k] for k in ('id', 'version', 'head', 'binding')} for s in sources]
-    peer_required = any(
-        ((s.get('artifacts') or {}).get(key) or {}).get(peer_key, {}).get('require_independent_peer') is True
-        for s in sources for key, peer_key in (('switch', 'peer_eligibility'),
-                                              ('continuation', 'inherited_peer_eligibility'),
-                                              ('jump', 'inherited_peer_eligibility'))
-    )
     context = dict(**selected, plan=str(plan), rev=rev, common=str(common), destination=str(destination),
                    project_id=None if linked is None else linked['project_id'], linked=linked,
                    source_runs=srcs, requested_boundary=selector['to'], authorization=authorization,
@@ -205,6 +217,7 @@ def dispatch(d, command, *argv):
         parser.add_argument('--rev')
         parser.add_argument('--to')
         parser.add_argument('--run')
+        parser.add_argument('--show-patch', action='store_true')
     elif command == 'approve':
         parser.add_argument('plan')
         parser.add_argument('rev')
@@ -216,7 +229,13 @@ def dispatch(d, command, *argv):
     args = parser.parse_args(argv)
     authorization = parse_auth(args)
     if command == 'adopt-context':
-        return inspect(d, dict(sources=args.from_run, plan=args.plan, rev=args.rev, to=args.to, run=args.run), authorization)
+        ctx = inspect(d, dict(sources=args.from_run, plan=args.plan, rev=args.rev, to=args.to, run=args.run), authorization)
+        if args.show_patch and ctx.get('active'):
+            info = ctx['active']['patch']
+            patch = ledger.patch_bytes(info['base'], info['head'], info['excludes'])
+            require(hashlib.sha256(patch).hexdigest() == info['sha256'], 'review patch changed during preview')
+            ctx['review_diff'] = patch.decode('utf-8', errors='replace')
+        return ctx
     from adoption_launch import launch
     token = args.adopt if command == 'approve' else args.context
     selector, binding = _decode(token)
@@ -232,16 +251,17 @@ def dispatch(d, command, *argv):
     linked = None
     if selector['run'] is not None:
         from acceptance_cli import git_path
-        destination = Path.cwd().resolve()
-        linked, _ = _linked_destination(d, selector['run'], git_path(destination, '--git-common-dir'), destination)
+        linked = dict(run_id=selector['run'], gitdir=str(git_path(Path.cwd(), '--absolute-git-dir')))
     return launch(d, recompute, binding, authorization, linked=linked)
 
 
 def _records_for_audit(ctx):
     selected = {(r['boundary'], r['source_run']) for r in ctx['adopted']}
     active_scope = (ctx.get('active') or {}).get('scope', '')
+    rechecks = {f"{item['scope']}:verify" for item in ctx.get('recheck', [])}
     history = [r for r in ctx['entries'] if r['status'] == 'stale'
-               and (r['boundary'].startswith(active_scope + ':') or r['boundary'].startswith('final:'))]
+               and (r['boundary'].startswith(active_scope + ':') or r['boundary'].startswith('final:')
+                    or r['boundary'] in rechecks)]
     return ctx['adopted'] + [r for r in history if (r['boundary'], r['source_run']) not in selected]
 
 
@@ -480,7 +500,9 @@ def _recheck_completed(d, marker):
     d.store('adoption-recheck', {'head': marker['audit'], 'checks': checked})
 
 def _needs_evidence(selected):
-    return selected['scope'] != 'final-plan' and (not selected.get('verification') or selected.get('needs_simplify'))
+    return selected['scope'] != 'final-plan' and (
+        not (selected.get('verification') or {}).get('evidence') or selected.get('needs_simplify')
+    )
 
 def verification_route(d):
     d.require_branch()

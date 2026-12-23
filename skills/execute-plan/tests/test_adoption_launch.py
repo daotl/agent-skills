@@ -79,6 +79,15 @@ class AdoptionLaunchTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse', 'HEAD'), self.rev)
         self.assertEqual(self.git('status', '--porcelain'), '')
 
+    def test_retry_reads_a_positive_launch_proof_without_recomputing_the_preview(self):
+        context = self.preview()
+        self.dispatch.side_effect = [RUN]
+        first = self.launch(context)
+        def source_changed():
+            self.fail('a dispatched run does not need a second source preview')
+        self.assertEqual(al.launch(driver, source_changed, context['token'], AUTH), first)
+        self.assertEqual(self.dispatch.call_count, 1)
+
     def test_distinct_previews_launch_separate_worktrees_and_same_token_reuses_run(self):
         self.dispatch.side_effect = [RUN, OTHER]
         first = self.launch()
