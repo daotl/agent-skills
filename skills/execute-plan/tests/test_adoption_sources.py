@@ -190,7 +190,8 @@ class AdoptionSourceTest(unittest.TestCase):
             'original_limits': {'plan_review': 3, 'code_review': 3, 'final_review': 3},
             'active':None, 'require_independent_peer':False,
         })
-        with patch('adoption_launch.inspect_record', return_value=record):
+        with patch('adoption_launch.inspect_record', return_value=record), \
+             patch('adoption_launch._proofs', return_value=RUN):
             result = self.load()
             self.assertEqual(result['partition']['partition_sha'], audit)
             self.assertEqual(result['partition']['historical_base'], approved)

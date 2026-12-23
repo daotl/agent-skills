@@ -148,7 +148,7 @@ def _switch_limits(ctx):
     extra = {'continued_module_review': limits['code_review']}
     if mode == 'normal':
         limits['plan_review'] = resume['remaining_rounds']
-    elif mode == 'switch_module_review':
+    elif mode in ('switch_module_review', 'switch_adoption_evidence'):
         extra = {'continued_module_review': resume['remaining_rounds']}
     elif mode == 'switch_final':
         limits['final_review'] = resume['remaining_rounds']
@@ -483,6 +483,8 @@ def _stage_and_claim_switch(d, root, gitdir, ctx, state, args, env, call_run):
             'scope_ctx': state['scope_ctx'], 'verified': state['verified'],
             'implemented': state['implemented'], 'verification': state['verification'],
             'stage_blocker': state['stage_blocker'], **module_checkpoint_fields(state),
+            'adoption_resume': state.get('adoption_resume'),
+            'adoption_baseline': state.get('adoption_baseline'),
             'modules_state': state['modules_state'], 'has_modules_state': state['has_modules_state'],
             'fix_receipt': state['fix_receipt'], 'stage_resume': state['stage_resume'],
             'partial_review': state['partial_review'], 'evidence_reuse': ctx['evidence_reuse'],
@@ -913,7 +915,7 @@ def seed_switch(d, plan, rev, switch_id):
             and record.get('switch_id') == switch_id
             and record.get('plan') == str(plan)
             and record.get('rev') == rev
-            and record.get('branch') == d.branch(plan, rev),
+            and record.get('branch') == lr.existing_run_branch(d, plan, rev),
             'provider switch record does not match the approved plan or branch')
     require(d.git('branch', '--show-current') == record['branch'], 'not on the expected switch branch')
     require(d.head() == record['head'], 'switch HEAD no longer matches the authorized commit')
@@ -933,6 +935,11 @@ def seed_switch(d, plan, rev, switch_id):
                               'provider switch authorization belongs to a different run')
 
     if not d.file_for('switch').exists():
+        if checkpoint := record.get('adoption_resume'):
+            from adoption_run import seed_evidence_switch
+            seed_evidence_switch(d, gitdir, checkpoint)
+        if baseline := record.get('adoption_baseline'):
+            d.store('adoption-baseline', baseline)
         obs = sd.observe_git_state(d, base=record.get('base'))
         require(sd.worktree_digest(d, obs) == record['worktree_digest'],
                 'worktree changed after provider switch authorization; inspect checkout')

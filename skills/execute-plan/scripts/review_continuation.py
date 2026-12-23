@@ -124,7 +124,7 @@ def _exhausted_code_failure(run, record, parent_home, completed_count, stored_pa
                 max_outer = completed_count - stored_parent['prior_resolved_count'] + 1
             elif stored_parent.get('_kind') == 'switch':
                 mode = stored_parent.get('resume_mode')
-                if mode == 'switch_module_review':
+                if mode in ('switch_module_review', 'switch_adoption_evidence'):
                     parent_resolved = len(stored_parent.get('completed') or {}) + len(stored_parent.get('skipped') or {})
                     max_outer = completed_count - parent_resolved
                 elif mode == 'switch_module_implement':
@@ -199,6 +199,27 @@ def _exhausted_code_failure(run, record, parent_home, completed_count, stored_pa
     return target_kind, prior_limit, failure
 
 
+def _used_review_rounds(parent, adoption, scope, node, iterations):
+    if parent is None:
+        return iterations
+    kind = parent['_kind']
+    mode = parent.get('resume_mode')
+    continued = node == 'continued_module_review'
+    final = node == 'final_review'
+    if kind == 'continuation' and (continued or (final and parent.get('target_kind') == 'final')):
+        return parent['used_rounds'] + iterations
+    same_switch = kind == 'switch' and parent.get('active_scope') == scope and (
+        (continued and mode in ('switch_module_review', 'switch_adoption_evidence')) or (final and mode == 'switch_final'))
+    same_adoption = kind == 'adoption' and parent.get('scope') == scope
+    if not (same_switch or same_adoption):
+        return iterations
+    initial = adoption or {}
+    imported = initial.get('active') or {}
+    # At the audit HEAD, a retained fix consumes one loop iteration but no additional review round.
+    imported_fix = imported.get('scope') == scope and bool(imported.get('fix_report')) and (
+        same_adoption or parent.get('head') == initial.get('audit'))
+    return parent['used_rounds'] + iterations - bool(imported_fix)
+
 def inspect_run(d, run_id, add_rounds):
     """Validate all continuation preconditions and return (context_dict, internal_state)."""
     run, record, cwd, gitdir, common, project_id, artifacts, inputs, (parent_home, parent_kind, parent_child_id) = resolve_failed_run(
@@ -242,7 +263,8 @@ def inspect_run(d, run_id, add_rounds):
     )
 
     scope_ctx = lr.read_artifact(artifacts, 'scope', required=True)
-    adoption = lr.read_artifact(artifacts, 'adoption' if parent_kind == 'adoption' else 'adoption-baseline', required=False)
+    adoption = lr.read_artifact(artifacts, 'adoption', required=False) or lr.read_artifact(
+        artifacts, 'adoption-baseline', required=False)
     adopted_scope = (adoption or {}).get('active') or {}
     if target_kind == 'module':
         idx = len(resolved_keys)
@@ -335,23 +357,7 @@ def inspect_run(d, run_id, add_rounds):
             require(verification == expected_v,
                     'parent verification artifact disagrees with last committed findings verification')
 
-    if stored_parent is not None and stored_parent.get('_kind') == 'continuation':
-        same_continued_scope = (
-            failure['node_id'] == 'continued_module_review'
-            or (failure['node_id'] == 'final_review' and stored_parent['target_kind'] == 'final')
-        )
-        used_rounds = (stored_parent['used_rounds'] + prior_limit) if same_continued_scope else prior_limit
-    elif stored_parent is not None and stored_parent.get('_kind') == 'switch':
-        same_switched_scope = (
-            (failure['node_id'] == 'continued_module_review' and stored_parent.get('resume_mode') == 'switch_module_review')
-            or (failure['node_id'] == 'final_review' and stored_parent.get('resume_mode') == 'switch_final')
-        )
-        used_rounds = (stored_parent.get('used_rounds', 0) + prior_limit) if same_switched_scope else prior_limit
-    elif (stored_parent is not None and stored_parent.get('_kind') == 'adoption'
-          and stored_parent.get('scope') == scope_name):
-        used_rounds = stored_parent['used_rounds'] + prior_limit
-    else:
-        used_rounds = prior_limit
+    used_rounds = _used_review_rounds(stored_parent, adoption, scope_name, failure['node_id'], prior_limit)
 
     evidence = read_simplify_evidence(
         d, artifacts, scope_name, base_sha, head, implemented, verification, review=True,

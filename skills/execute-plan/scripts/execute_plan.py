@@ -680,9 +680,13 @@ def resolved_modules(scopes=None):
 def run_mode():
     require_branch()
     if file_for('adoption').exists():
-        from adoption_run import validate_seeded
+        from adoption_run import validate_seeded, validate_resumed_evidence
         resumed = load('adoption')
-        validate_seeded(sys.modules[__name__], resumed)
+        if file_for('switch').exists():
+            require(load('switch')['resume_mode'] == 'switch_adoption_evidence', 'unexpected adopted switch mode')
+            validate_resumed_evidence(sys.modules[__name__], resumed)
+        else:
+            validate_seeded(sys.modules[__name__], resumed)
         if resumed['next_stage'] == 'partition':
             return 'adopt_sized' if resumed.get('sizing') else 'adopt_sizing'
         if resumed['final_clean']:

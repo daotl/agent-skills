@@ -56,7 +56,7 @@ _PROVIDER_CLI_MAP = {
 }
 
 _WRITE_STAGES = frozenset({'plan_review', 'implement', 'simplify', 'fix_code'})
-_EXEC_STAGES = frozenset({'implement', 'simplify', 'fix_code'})
+_EXEC_STAGES = frozenset({'implement', 'simplify', 'fix_code', 'adoption_evidence'})
 
 _PROBE_SKIP_EXTENSIONS = frozenset({
     '.db', '.db-wal', '.db-shm', '.db-journal',

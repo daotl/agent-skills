@@ -49,6 +49,7 @@ class AdoptionLaunchTests(unittest.TestCase):
         self.lookup = self.enterContext(patch.object(al, 'archon', return_value={'runs': []}))
         self.enterContext(patch.object(driver, 'archon_project', return_value=(PROJECT, 'origin')))
         self.enterContext(patch.object(driver, 'project_identity', return_value='origin'))
+        self.real_build_runtime = al.wc.build_pinned_runtime
         self.build = self.enterContext(patch.object(al.wc, 'build_pinned_runtime', side_effect=self.build_runtime))
 
     @staticmethod
@@ -70,6 +71,71 @@ class AdoptionLaunchTests(unittest.TestCase):
     def launch(self, ctx=None, **kwargs):
         ctx = self.preview() if ctx is None else ctx
         return al.launch(driver, lambda: ctx, ctx['token'], AUTH, **kwargs)
+
+    def test_launch_pins_effective_route(self):
+        route = {'provider': 'pi', 'model': 'test/route-b', 'effort': 'medium'}
+        ctx = {**self.preview(), 'policy': {'route': route}, 'routing': {'override': route}}
+        ctx['token'] = al.context_token(ctx)
+        executable = self.root / 'archon'
+        executable.write_text('#!/bin/sh\ntest "${1:-}" = validate\n')
+        executable.chmod(0o755)
+        self.build.side_effect = self.real_build_runtime
+
+        def dispatch(record, _env):
+            self.assertEqual(al.wc.read_pinned_route(Path(record['runtime']) / 'assets'), route)
+            return RUN
+
+        self.dispatch.side_effect = dispatch
+        with patch.dict(os.environ, {'PATH': f'{self.root}{os.pathsep}{os.environ["PATH"]}'}):
+            self.launch(ctx)
+        self.dispatch.assert_called_once()
+
+    def test_inherited_route_requires_matching_switch_event_and_pins_the_destination(self):
+        from adoption_run import _select_route
+        from linked_run import SWITCH_DIR_NAME
+        from workflow_config import WORKFLOW_SUBPATH
+        target = {'provider': 'pi', 'model': 'test/route-b', 'effort': 'medium'}
+        switch_id = 'ab' * 12
+        runtime = self.source_gitdir / SWITCH_DIR_NAME / switch_id / 'runtime'
+        workflow = runtime / 'assets' / WORKFLOW_SUBPATH
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text('name: execute-plan\nprovider: pi\nmodel: test/route-b\neffort: medium\n')
+        sd = runtime.parent
+        lineage = {'_kind': 'switch', 'switch_id': switch_id, 'resolved_route': target}
+        for name, value in {'record': lineage, 'claimed-run': {'run_id': RUN, 'workspace': str(self.source)}}.items():
+            (sd / f'{name}.json').write_text(json.dumps(value))
+        linked = dict(run_id=RUN, gitdir=str(self.source_gitdir), runtime=str(runtime), lineage=lineage)
+        with self.assertRaisesRegex(ValueError, 'routing proof'):
+            _select_route(None, linked, [])
+        proof = sd / 'proof.json'
+        proof.write_text(json.dumps(dict(verified=True, child_run_id=OTHER, observed_route=target)))
+        with self.assertRaisesRegex(ValueError, 'matching routing proof'):
+            _select_route(None, linked, [])
+        proof.write_text(json.dumps(dict(verified=True, child_run_id=RUN, observed_route=target)))
+        self.assertEqual(_select_route(None, linked, [])[0], target)
+        self.assertEqual(_select_route(None, None, [{**linked, 'id': RUN}])[0], target)
+        pending = json.dumps(dict(verified=False, child_run_id=RUN, observed_route={}))
+        proof.write_text(pending)
+        child = dict(id=RUN, workflow_name='execute-plan', working_path=str(self.source), metadata={
+            'inputs': {'switch': switch_id, 'home': str(runtime)},
+            'workflow_source': {'origin': str(runtime / 'assets')},
+        })
+        event = dict(type='node_complete', node_id='adoption_evidence', **target)
+        with patch('linked_run.archon', return_value=child), \
+             patch('provider_routing.fetch_workflow_logs', return_value=json.dumps(event)) as logs:
+            self.assertEqual(_select_route(None, linked, [])[0], target)
+            logs.assert_called_once_with(RUN)
+            logs.return_value = json.dumps({**event, 'model': 'test/wrong-route'})
+            with self.assertRaisesRegex(ValueError, 'matching routing proof'):
+                _select_route(None, linked, [])
+        child['metadata']['workflow_source']['origin'] = '/wrong/runtime'
+        with patch('linked_run.archon', return_value=child), patch('provider_routing.fetch_workflow_logs') as logs:
+            with self.assertRaisesRegex(ValueError, 'exact inherited switch child'):
+                _select_route(None, linked, [])
+            logs.assert_not_called()
+        self.assertEqual(proof.read_text(), pending)
+        override = {**target, 'model': 'test/route-c'}
+        self.assertEqual(_select_route(override, linked, [])[0], override)
 
     def assert_source_unchanged(self):
         self.assertEqual(self.git('-C', str(self.source), 'rev-parse', 'HEAD'), self.rev)

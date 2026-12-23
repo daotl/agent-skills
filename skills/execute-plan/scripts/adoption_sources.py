@@ -831,7 +831,7 @@ def _load_source(run_id, plan, common, call, ancestors=()):
             'source run intake, plan, or branch binding mismatch')
     lineage = None
     adopted = None
-    if kind == 'adoption' or 'adoption-baseline' in artifacts:
+    if kind == 'adoption' or 'adoption-baseline' in artifacts or 'adoption' in artifacts:
         from adoption_launch import inspect_record
         adopted = inspect_record(gitdir)
         require(adopted and adopted['workspace'] == str(cwd), 'missing bound source adoption authorization')
@@ -933,7 +933,7 @@ def _load_source(run_id, plan, common, call, ancestors=()):
                     'runtime': runtime_digest, 'run': _json_digest(run), 'attempts': _json_digest(nodes.archived),
                     'artifacts': digests, 'lineage': _json_digest(lineage), 'branch': branch, 'head': head},
                 partition=partition, modules_state=state, completed=completed, skipped=skipped, scope=scope,
-                artifacts=artifacts, plan_result=plan_result, sizing=sizing, reviews=reviews,
+                artifacts=artifacts, lineage=lineage, plan_result=plan_result, sizing=sizing, reviews=reviews,
                 implementation=implementation, blocked=plan_blocked or code_blocked or delivery_blocked
                 or _blocked(record, artifacts))
 

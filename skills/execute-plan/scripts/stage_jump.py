@@ -127,7 +127,7 @@ def inspect_jump(d, run_id, target_raw):
     require(not d.dirty(),
             'working tree or index is dirty; commit, stash, or clean uncommitted changes before jumping')
     plan = d.plan_path(inputs['plan'])
-    expected_branch = d.branch(plan, rev)
+    expected_branch = lr.existing_run_branch(d, plan, rev)
     require(d.git('branch', '--show-current') == expected_branch,
             'not on the run branch for this plan and revision')
     d.git('cat-file', '-e', f'{rev}:{plan}')
@@ -193,11 +193,13 @@ def inspect_jump(d, run_id, target_raw):
         )
 
     active_scope = scopes[resolved_count]
+    journal_base = lr.adoption_journal_base(d, partition, current_base, head)
     code_log_blob = lr.trusted_code_log_blob(
-        d, artifacts, plan, active_scope, current_base, head, stored_parent=stored_parent
+        d, artifacts, plan, active_scope, current_base, head, stored_parent=stored_parent, journal_base=journal_base
     )
     lr.validate_preserved_commits_and_config(
-        d, plan, rev, part_base, current_base, head, expected_code_log_blob=code_log_blob
+        d, plan, rev, part_base, current_base, head, expected_code_log_blob=code_log_blob,
+        journal_base=journal_base, adoption='historical_base' in partition
     )
 
     if target_kind == 'final':
@@ -545,7 +547,7 @@ def seed_jump(d, plan, rev, jump_id):
             and record.get('jump_id') == jump_id
             and record.get('plan') == str(plan)
             and record.get('rev') == rev
-            and record.get('branch') == d.branch(plan, rev),
+            and record.get('branch') == lr.existing_run_branch(d, plan, rev),
             'jump record does not match the approved plan or branch')
     require(d.git('branch', '--show-current') == record['branch'], 'not on the expected jump branch')
 
@@ -575,6 +577,8 @@ def seed_jump(d, plan, rev, jump_id):
     lr.validate_preserved_commits_and_config(
         d, plan, rev, part_base, record['current_base'], pre_jump_head,
         expected_code_log_blob=record['code_log_blob'],
+        journal_base=lr.adoption_journal_base(d, record['partition'], record['current_base'], pre_jump_head),
+        adoption='historical_base' in record['partition'],
     )
     if head != pre_jump_head:
         lr.require_config_unchanged(d, rev, head)

@@ -77,7 +77,8 @@ def _decode(token):
     except ValueError as exc:
         raise ValueError('invalid adoption token') from exc
     require(isinstance(data, dict) and set(data) == {'selector', 'binding'} and
-            isinstance(data['selector'], dict) and set(data['selector']) == {'sources','plan','rev','to','run'} and
+            isinstance(data['selector'], dict)
+            and set(data['selector']) - {'route'} == {'sources','plan','rev','to','run'} and
             isinstance(data['binding'], str) and re.fullmatch(r'[a-f0-9]{64}', data['binding']),
             'invalid adoption token fields')
     return data['selector'], data['binding']
@@ -102,15 +103,14 @@ def _linked_destination(d, run, common, destination):
         run, allowed_statuses=('failed', 'cancelled', 'paused', 'completed'),
         check_runtime=lr.resolve_parent_runtime)
     require(cwd == destination and run_common == common, 'linked destination repository changed')
-    if runtime[1] == 'adoption':
-        lr.validate_parent_chain(gitdir, runtime[0], root, runtime[1], runtime[2], run)
+    _, _, lineage = lr.validate_parent_chain(gitdir, runtime[0], root, runtime[1], runtime[2], run)
     documents = {}
     for key in ('stage-blocker', 'recovery', 'switch', 'continuation', 'jump', 'adoption', 'adoption-baseline'):
         documents[key] = lr.read_artifact(root, key, required=False)
     require(not _blocked(terminal, documents), 'destination is not eligible to adopt; resolve its active blocker first')
     lr.check_no_pending_commit_intent(root, d.head(), action_label='adopting')
     return dict(run_id=run, gitdir=str(gitdir), artifacts=str(root), project_id=project,
-                evidence=ledger.digest([meta, documents]),
+                evidence=ledger.digest([meta, documents, lineage]), runtime=str(runtime[0]), lineage=lineage,
                 require_independent_peer=_requires_peer({'artifacts': documents})), inputs['plan']
 
 
@@ -123,6 +123,38 @@ def _requires_peer(source):
                                   ('continuation', 'inherited_peer_eligibility'),
                                   ('jump', 'inherited_peer_eligibility'))))
 
+
+_ROUTE_FIELDS = ('provider', 'model', 'effort')
+
+
+def _explicit_route(provider, model, effort):
+    if provider is model is effort is None:
+        return None
+    require(provider is not None and model is not None, 'adoption route requires both --provider and --model')
+    return {k: wc.yaml_safe_scalar(v, k) if v is not None else None
+            for k, v in zip(_ROUTE_FIELDS, (provider, model, effort))}
+
+
+def _select_route(requested, linked, sources):
+    if requested is not None:
+        require(isinstance(requested, dict) and set(requested) == set(_ROUTE_FIELDS), 'invalid adoption route')
+        return _explicit_route(*(requested[k] for k in _ROUTE_FIELDS)), {'source': 'explicit'}
+
+    def bound_route(item):
+        if not item or not item.get('runtime'):
+            return None, None
+        return lr.verified_adoption_route(Path(item['gitdir']), Path(item['runtime']), item.get('lineage'))
+
+    route, proof = bound_route(linked)
+    if route is not None:
+        return route, {'destination': linked['run_id'], 'proof': proof}
+    candidates = [(source['id'], *bound_route(source)) for source in sources]
+    routes = [route for _, route, _ in candidates if route is not None]
+    require(not routes or all(route == routes[0] for route in routes),
+            'adoption sources disagree on execution route; pass an explicit --provider and --model')
+    if routes:
+        return routes[0], {'sources': {rid: proof for rid, route, proof in candidates if route is not None}}
+    return None, None
 
 def inspect(d, selector, authorization):
     from adoption_sources import load_source
@@ -181,6 +213,15 @@ def inspect(d, selector, authorization):
             src['review_policy'] = pinned_policy(d, src['runtime'], src['rev'], source=src)
     peer_required = (linked or {}).get('require_independent_peer', False) or any(map(_requires_peer, sources))
     policy['peer'] = {'require_independent_peer': peer_required, 'adoption_bound': True}
+    route, proof = _select_route(selector.get('route'), linked, sources)
+    if route is not None:
+        from provider_preflight import preflight_route
+        preflight = preflight_route(route, ('adoption_evidence', 'implement', 'simplify', 'fix_code'))
+        policy['route'] = {k: preflight['resolved'][k] for k in route}
+        routing = dict(override=policy['route'], provenance=proof,
+                       preflight={k: v for k, v in preflight.items() if not k.startswith('_')})
+    else:
+        preflight, routing = None, None
     selected = ledger.select_prefix(d, plan, rev, sources, selector['to'], policy=policy)
     srcs = [{k:s[k] for k in ('id', 'version', 'head', 'binding')} for s in sources]
     context = dict(**selected, plan=str(plan), rev=rev, common=str(common), destination=str(destination),
@@ -188,7 +229,8 @@ def inspect(d, selector, authorization):
                    source_runs=srcs, requested_boundary=selector['to'], authorization=authorization,
                    worktree=dict(branch=d.git('branch','--show-current'), status=status,
                                  tree=d.git('rev-parse',f'{rev}^{{tree}}')),
-                   plan_blob=ledger.blob(d, rev, plan), policy=policy, require_independent_peer=peer_required,
+                   plan_blob=ledger.blob(d, rev, plan), policy=policy, routing=routing,
+                   require_independent_peer=peer_required,
                    worktree_digest=index_entries_digest(),
                    runtime_inputs=runtime_inputs(d.HOME),
                    remote_routes=hashlib.sha256(d.git('remote', '-v').encode()).hexdigest())
@@ -204,8 +246,12 @@ def inspect(d, selector, authorization):
         else:
             context['extra_nodes'] = {'continued_module_review': remaining}
     # Canonicalize aliases and implicit inputs so apply is bound to the exact resolved objects.
-    exact = {**selector, 'sources': [s['id'] for s in sources], 'plan': str(plan), 'rev': rev}
-    if selected['available'] and not (selected['authorization_reasons'] and not authorization):
+    exact = {**selector, 'sources': [s['id'] for s in sources], 'plan': str(plan), 'rev': rev,
+             'route': selector.get('route')}
+    if preflight is not None and not preflight['passed']:
+        context['available'] = False
+        context['route_blockers'] = preflight['actionable_instructions']
+    if context['available'] and not (selected['authorization_reasons'] and not authorization):
         context['token'] = _encode(context, exact)
     else:
         context['token'] = None
@@ -228,11 +274,16 @@ def dispatch(d, command, *argv):
     else:
         parser.add_argument('--run', required=True)
         parser.add_argument('--context', required=True)
+    if command in ('adopt-context', 'approve'):
+        for field in _ROUTE_FIELDS:
+            parser.add_argument(f'--{field}')
     decision_options(parser, reason_help='explicit authorization of the inspected adoption')
     args = parser.parse_args(argv)
     authorization = parse_auth(args)
     if command == 'adopt-context':
-        ctx = inspect(d, dict(sources=args.from_run, plan=args.plan, rev=args.rev, to=args.to, run=args.run), authorization)
+        route = _explicit_route(*(getattr(args, field) for field in _ROUTE_FIELDS))
+        ctx = inspect(d, dict(sources=args.from_run, plan=args.plan, rev=args.rev, to=args.to, run=args.run,
+                              route=route), authorization)
         if args.show_patch and ctx.get('active'):
             info = ctx['active']['patch']
             patch = ledger.patch_bytes(info['base'], info['head'], info['excludes'])
@@ -243,6 +294,9 @@ def dispatch(d, command, *argv):
     token = args.adopt if command == 'approve' else args.context
     selector, binding = _decode(token)
     if command == 'approve':
+        explicit = _explicit_route(*(getattr(args, field) for field in _ROUTE_FIELDS))
+        require(explicit is None or explicit == selector.get('route'),
+                'adoption route differs from the preview token; run adopt-context again')
         require(selector['run'] is None and str(d.plan_path(args.plan)) == selector['plan'] and args.rev == selector['rev'],
                 'adoption token does not match the approved plan and revision')
     else:
@@ -442,15 +496,17 @@ def seed(d, plan, rev, adoption_id):
     return str(plan)
 
 
-def validate_seeded(d, marker):
-    from adoption_launch import read_record
-    record = read_record(d, marker['id'])
+def validate_seeded(d, marker, *, record=None, intent=None):
+    if record is None:
+        from adoption_launch import read_record
+        record = read_record(d, marker['id'])
     ctx = record['context']
     fields = ('active', 'final_clean', 'next_stage', 'sizing')
     require(all(marker.get(key) == ctx.get(key) for key in fields) and marker['approved'] == ctx['rev']
             and marker['require_independent_peer'] == ctx.get('require_independent_peer', False),
             'adoption stage marker disagrees with the authorized context')
-    intent = d.load('adoption-commit')
+    if intent is None:
+        intent = d.load('adoption-commit')
     audit = marker['audit']
     require(isinstance(audit, str) and REV_RE.fullmatch(audit) and intent['parent'] == ctx['rev'],
             'invalid adoption audit anchor')
@@ -506,6 +562,72 @@ def _needs_evidence(selected):
     return selected['scope'] != 'final-plan' and (
         not (selected.get('verification') or {}).get('evidence') or selected.get('needs_simplify')
     )
+
+def inspect_evidence_switch(d, artifacts, diagnosis):
+    """An interrupted evidence collector may replay only the already-committed adoption."""
+    if diagnosis.get('stuck_node') != 'adoption_evidence':
+        return None
+    require(diagnosis.get('category') in ('quota_exhausted', 'adapter_unavailable', 'transient_disconnect'),
+            'adoption evidence failure needs inspection before switching providers')
+    marker = lr.read_artifact(artifacts, 'adoption')
+    intent = lr.read_artifact(artifacts, 'adoption-commit')
+    require(marker.get('active') and not marker['final_clean'] and _needs_evidence(marker['active'])
+            and not any(lr.read_artifact(artifacts, key, required=False) is not None for key in (
+                'adoption-verified', 'verified', 'impl-verified', 'recovery', 'stage-blocker', 'stage-resume')),
+            'adoption evidence switch requires an unfinished, unblocked evidence checkpoint')
+    gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+    from adoption_launch import inspect_record
+    record = inspect_record(gitdir)
+    require(record is not None and record['id'] == marker['id'], 'missing original adoption authorization')
+    validate_seeded(d, marker, record=record, intent=intent)
+    _verify_scope(d, marker, marker['active'])
+    boundary = {k: lr.read_artifact(artifacts, k, required=(k != 'skipped'))
+                for k in ('partition', 'completed', 'skipped', 'scope', 'modules-state')}
+    ctx = record['context']
+    require(boundary['completed'] == ctx['completed'] and (boundary['skipped'] or {}) == ctx['skipped']
+            and boundary['partition']['modules'] == ctx['partition']['modules']
+            and boundary['partition']['partition_sha'] == marker['audit'], 'adoption prefix changed before evidence recovery')
+    return {'marker': marker, 'intent': intent, 'record_digest': record['digest'], 'boundary': boundary}
+
+
+def evidence_switch_stage(checkpoint, pending, scope, limit):
+    active = checkpoint['marker']['active']
+    require(pending and pending[0] == active['scope'], 'adoption evidence scope differs from the active module')
+    remaining = pending[1:]
+    required = ['adoption_evidence', 'code_review', 'fix_code', 'final_review']
+    if active.get('needs_simplify'):
+        required.append('simplify')
+    if remaining:
+        required.append('implement')
+    used = active['used_rounds']
+    iterations = limit - used + bool(active.get('fix_report'))
+    require(iterations >= 1, 'adopted review round budget is exhausted')
+    return dict(resume_mode='switch_adoption_evidence', first_unfinished_stage='adoption_evidence',
+                adoption_resume=checkpoint, active_scope=active['scope'], base_sha=active['base'],
+                required_stages=required, remaining_modules=remaining, used_rounds=used,
+                current_budget=limit, remaining_rounds=iterations, scope_ctx=scope)
+
+def seed_evidence_switch(d, gitdir, checkpoint):
+    from adoption_launch import inspect_record
+    auth = inspect_record(gitdir)
+    require(auth is not None and auth['digest'] == checkpoint['record_digest'], 'original adoption authorization changed')
+    marker, intent = checkpoint['marker'], checkpoint['intent']
+    validate_seeded(d, marker, record=auth, intent=intent)
+    d.store('adoption-commit', intent)
+    d.store('adoption', marker)
+
+
+def validate_resumed_evidence(d, marker):
+    from adoption_launch import inspect_record
+    gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+    sw = d.load('switch')
+    path = lr.no_symlink_components(gitdir, Path(lr.SWITCH_DIR_NAME) / sw['switch_id'] / 'record.json')
+    checkpoint = lr.read_json_file(path)['adoption_resume']
+    auth = inspect_record(gitdir)
+    require(auth is not None and auth['digest'] == checkpoint['record_digest']
+            and marker == checkpoint['marker'] and d.load('adoption-commit') == checkpoint['intent'],
+            'switched adoption checkpoint changed')
+    validate_seeded(d, marker, record=auth, intent=checkpoint['intent'])
 
 def verification_route(d):
     d.require_branch()

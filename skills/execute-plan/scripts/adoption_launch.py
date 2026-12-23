@@ -208,15 +208,19 @@ def _stage(d, ctx, authorization, adoption_id, branch, workspace, root, parent, 
             'adoption worktree no longer matches the clean approved revision')
     require(d.project_identity({'executionCwd': str(workspace)}, env) == expected,
             'adoption worktree remote differs from the approved remote')
+    route = (ctx.get('routing') or {}).get('override')
     if not runtime.exists():
         with tempfile.TemporaryDirectory(dir=gitdir) as tmp:
             snapshot = wc.build_pinned_runtime(
                 d.HOME, d.TEMPLATES, d.WORKFLOWS, Path(tmp) / 'runtime', limits,
-                extra_nodes=extra_nodes, rewrite=bool(rendered_limits or extra_nodes or wc.has_loop_overrides(cfg)),
-                env=env, run_fn=partial(subprocess.run, stdout=sys.stderr),
+                extra_nodes=extra_nodes, route=route,
+                rewrite=bool(rendered_limits or extra_nodes or wc.has_loop_overrides(cfg)),
+                env=env, run_fn=subprocess.run if route else partial(subprocess.run, stdout=sys.stderr),
             )
             snapshot.rename(runtime)
     require(runtime.is_dir(), 'private adoption runtime is missing')
+    if route is not None:
+        require(wc.read_pinned_route(runtime / 'assets') == route, 'private adoption runtime route changed')
     record = _seal(dict(schema=1, id=adoption_id, branch=branch, context=ctx, authorization=authorization,
                         plan=ctx['plan'], rev=ctx['rev'], common=str(common), workspace=str(workspace),
                         gitdir=str(gitdir), runtime=str(runtime), runtime_fingerprint=_runtime_fingerprint(runtime),

@@ -8,9 +8,14 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import test_adoption_ledger as fixtures
+from fixture_env import finish_code
 from verification_fixture import make_entry, make_impl_receipt
 import adoption_ledger as ledger
 import adoption_run as adoption
+from provider_inspect import _active_module_budget, _code_round_usage, inspect_switch
+from provider_switch import seed_switch
+from stage_jump import inspect_jump
+from review_continuation import _used_review_rounds, inspect_run
 import execute_plan as d
 
 
@@ -80,6 +85,172 @@ class AdoptionReplayTest(unittest.TestCase):
         self.assertEqual(d.advance_continued(), 'again')
         self.assertEqual(d.select()['scope'], 'U3')
         self.assertEqual(d.implementation_route(), 'implement')
+
+    def test_failed_adoption_model_node_is_a_resumable_checkpoint(self):
+        dest = self._replay()
+        d.init()
+        audit = d.head()
+        marker = d.load('adoption')
+        diagnosis = {'category': 'quota_exhausted', 'stuck_node': 'adoption_evidence'}
+        record = {**self.record, 'digest': 'fixture-digest',
+                  'context': {**self.record['context'], 'require_independent_peer': False}}
+        self.enterContext(patch('adoption_launch.inspect_record', return_value=record))
+        state = adoption.inspect_evidence_switch(d, d.file_for('run').parent, diagnosis)
+        self.assertEqual(state['marker'], marker)
+        self.assertEqual(state['intent'], d.load('adoption-commit'))
+        self.assertEqual(d.head(), audit)
+        self.assertEqual(d.git('rev-list', '--count', f'{dest}..HEAD'), '1')
+        self.assertIsNone(adoption.inspect_evidence_switch(d, d.file_for('run').parent,
+                                                            {**diagnosis, 'stuck_node': 'modules.implement'}))
+
+    def test_switch_context_and_intake_resume_adoption_without_moving_git(self):
+        dest = self._replay()
+        d.init()
+        audit = d.head()
+        run = d.load('run')
+        gitdir = Path(run['git_dir'])
+        parent = Path(run['artifacts_dir'])
+        marker = d.load('adoption')
+        branch = d.git('branch', '--show-current')
+        journal_bytes = {path: Path(path).read_bytes() for path in ledger.journal_paths(self.plan)}
+        limits = d.review_limits()
+        ctx = {**self.record['context'], 'require_independent_peer': False, 'original_limits': limits}
+        record = {**self.record, 'context': ctx, 'digest': 'fixture-digest', 'branch': branch,
+                  'plan': str(self.plan), 'rev': dest, 'gitdir': str(gitdir)}
+        (gitdir / 'execute-plan-adoption.json').touch()
+        self.enterContext(patch('adoption_launch.inspect_record', return_value=record))
+        self.enterContext(patch('adoption_launch._proofs', return_value=run['run_id']))
+        failure = dict(first_failed_node='adoption_evidence', nodes=[dict(node_id='adoption_evidence',
+            state='failed', error='The ChatGPT user has reached their Subscription Sharing usage limit')])
+        run_doc = dict(status='failed', metadata={})
+        run_info = (run_doc, failure, Path.cwd(), gitdir, gitdir, 'fixture-project', parent,
+                    {'rev': dest, 'plan': str(self.plan)}, (d.HOME, 'adoption', record['id']))
+        self.enterContext(patch('provider_inspect.resolve_run', return_value=run_info))
+        self.enterContext(patch('stage_jump.resolve_run', return_value=run_info))
+        self.enterContext(patch('review_continuation.resolve_failed_run', return_value=run_info))
+        route = dict(provider='pi', model='fixture/route-b', effort='medium', scope='remaining')
+        preflight = dict(passed=True, requested=route, resolved={k:v for k,v in route.items() if k != 'scope'},
+                         observed={}, cli_reachable=True, cli_path='/fixture', workflow_adapter_available=True,
+                         installed_providers=['pi'], execution_path='fixture', unsupported_capabilities=[],
+                         actionable_instructions=[], checks=[])
+        kwargs = dict(archon_fn=lambda *_: None)
+        with patch('provider_inspect.preflight_route', return_value=preflight):
+            preview, state = inspect_switch(d, run['run_id'], 'pi', 'fixture/route-b', 'medium', 'remaining', **kwargs)
+        self.assertEqual(preview['resume_plan']['first_unfinished_stage'], 'adoption_evidence')
+        self.assertEqual(preview['stop_diagnosis']['category'], 'quota_exhausted')
+        jumped, _ = inspect_jump(d, run['run_id'], 'U3:implement')
+        self.assertEqual(jumped['branch'], branch)
+        with self.assertRaisesRegex(ValueError, 'not.*exhaust|round budget'):
+            inspect_run(d, run['run_id'], 2)
+        d.git('switch', '-qc', 'different-branch')
+        for action in (lambda: inspect_switch(d, run['run_id'], 'pi', 'fixture/route-b', 'medium', 'remaining'),
+                       lambda: inspect_jump(d, run['run_id'], 'U3:implement'), lambda: inspect_run(d, run['run_id'], 2)):
+            with self.assertRaisesRegex(ValueError, 'not on the run branch'):
+                action()
+        d.git('switch', '-q', branch)
+        switch_id = 'a' * 24
+        switch_dir = gitdir / 'execute-plan-switches' / switch_id
+        runtime = switch_dir / 'runtime'
+        runtime.mkdir(parents=True)
+        child = gitdir / 'child-artifacts'
+        child.mkdir()
+        resume = preview['resume_plan']
+        keys = ('resume_mode', 'first_unfinished_stage', 'active_scope', 'used_rounds', 'current_budget',
+                'remaining_rounds', 'original_limits', 'plan_accepted_by_human')
+        stored = {**state, **{k: resume[k] for k in keys}, 'switch_id': switch_id, 'parent_run_id': run['run_id'],
+                  'plan': str(self.plan), 'rev': dest, 'head': audit, 'branch': branch, 'base': self.base,
+                  'root_run_id': preview['root_run_id'],
+                  'created_at': 'fixture', 'authorization': {}, 'scope': 'remaining', 'old_route': {},
+                  'requested_route': route, 'resolved_route': preflight['resolved'], 'peer_eligibility': {},
+                  'stop_diagnosis': preview['stop_diagnosis'], 'patch_sha256': None,
+                  'worktree_digest': preview['worktree_state']['worktree_digest'], 'evidence_reuse': preview['evidence_reuse']}
+        (switch_dir / 'record.json').write_text(json.dumps(stored, default=str))
+        with patch.object(d, 'HOME', runtime), patch.dict(os.environ, {'ARTIFACTS_DIR': str(child), 'INPUTS_HOME': str(runtime),
+                'INPUTS_ADOPTION': '', 'INPUTS_SWITCH': switch_id}):
+            seed_switch(d, self.plan, dest, switch_id)
+            self.assertEqual(d.run_mode(), 'adopt_module')
+            self.assertEqual(adoption.verification_route(d), 'evidence')
+            self.assertEqual(d.load('adoption'), marker)
+            self.assertEqual(d.load('scope')['base'], self.base)
+            self.assertEqual(d.head(), audit)
+            self.assertEqual(journal_bytes, {path: Path(path).read_bytes() for path in journal_bytes})
+            receipt = make_impl_receipt(evidence=[make_entry('U2', added=['test_module.py'],
+                                                            commands=[('python3 test_module.py', 'passed')])])
+            self.assertEqual(adoption.verify(d, json.dumps(receipt)), 'verified')
+            self.assertEqual(d.code_route(), 'review')
+        self.assertEqual(d.git('rev-list', '--count', f'{dest}..HEAD'), '1')
+
+        # Use a real findings commit to make the original adopted branch eligible for continuation.
+        self.assertEqual(adoption.verify(d, json.dumps(receipt)), 'verified')
+        reviewed = d.begin('code')
+        finding, = adoption.findings_ids(marker['active'])
+        report = d.review_receipt('code', reviewed, dict(coverage_complete=True, blockers=[],
+            findings=['One remaining fixture change'], summary=f'Adopted finding {finding}: resolved.'))
+        self.assertEqual(d.review_action(reviewed, report), 'fix')
+        Path('module.py').write_text('x = 2  # retained behavior\n')
+        self.assertEqual(finish_code(d, reviewed, report), 'again')
+        node = 'continued_module_review'
+        exhausted = dict(first_failed_node=node, nodes=[dict(node_id=node, state='failed',
+                          failure_kind='max_iterations', error='exceeded max iterations (1)')])
+        run_doc.update(completed_at='2026-12-23T10:00:00Z', loop_rounds=[{
+            'loop_group_path': [{'groupId': node, 'iteration': 1}],
+            'nodes': [{'node_id': node + '.code_result', 'state': 'completed', 'output': 'again'}],
+        }])
+        exhausted_info = (run_doc, exhausted, *run_info[2:])
+        with patch('review_continuation.resolve_failed_run', return_value=exhausted_info), \
+             patch.object(d.wc, 'read_pinned_limit', return_value=1):
+            ctx, _ = inspect_run(d, run['run_id'], 2)
+        self.assertEqual((ctx['branch'], ctx['scope'], ctx['base']), (branch, 'U2', self.base))
+        self.assertTrue(ctx['token'])
+
+    def test_explicit_adoption_route_keeps_equivalent_clean_plan_policy(self):
+        runtime = d.HOME
+        rev = d.head()
+        route = {'provider': 'pi', 'model': 'test/route-b', 'effort': 'medium'}
+        source = dict(id='a' * 36, rev=rev, head=rev, runtime=str(runtime), version='0.11.0', binding={},
+                      plan_result=dict(outcome='clean', head=rev, report=dict(
+                          coverage_complete=True, findings=[], blockers=[], summary='clean')))
+        selector = dict(sources=[source['id']], plan=str(self.plan), rev=rev, to='plan:clean', run=None, route=route)
+        preflight = {'passed': True, 'resolved': route, 'actionable_instructions': []}
+        with patch('adoption_sources.load_source', return_value=source), \
+             patch.object(d.wc, 'read_pinned_route', return_value=route), \
+             patch('provider_preflight.preflight_route', return_value=preflight) as check:
+            ctx = adoption.inspect(d, selector, {})
+        self.assertTrue(ctx['available'], ctx)
+        self.assertEqual(ctx['policy']['route'], route)
+        self.assertEqual(ctx['routing']['preflight'], preflight)
+        self.assertEqual(adoption._decode(ctx['token'])[0]['route'], route)
+        self.assertIn('adoption_evidence', check.call_args.args[1])
+
+    def test_second_switch_keeps_the_adopted_module_round_budget(self):
+        stored = {'resume_mode': 'switch_adoption_evidence', 'active_scope': 'U2',
+                  'current_budget': 10, 'used_rounds': 7}
+        self.assertEqual(_active_module_budget(d.HOME, 'switch', stored, {}, 'module', 'U2'), (10, 7))
+
+    def test_imported_fix_gets_one_iteration_even_with_no_fresh_rounds(self):
+        active = dict(scope='U2', base=self.base, used_rounds=10, fix_report={'findings': ['pending fix']})
+        stage = adoption.evidence_switch_stage({'marker': {'active': active}}, ['U2'], {}, 10)
+        self.assertEqual(stage['remaining_rounds'], 1)
+        switched = dict(_kind='switch', resume_mode=stage['resume_mode'], head=self.base,
+                        active_scope='U2', used_rounds=10)
+        marker = {'audit': self.base, 'active': active}
+        self.assertEqual(_used_review_rounds(switched, marker, 'U2', 'continued_module_review', 1), 10)
+        self.assertEqual(_used_review_rounds({**switched, 'head': d.head()}, marker, 'U2',
+                                            'continued_module_review', 1), 11)
+        with self.assertRaisesRegex(ValueError, 'budget is exhausted'):
+            adoption.evidence_switch_stage({'marker': {'active': {**active, 'fix_report': None}}}, ['U2'], {}, 10)
+
+    def test_switch_after_adopted_continuation_counts_only_new_findings_commits(self):
+        audit = d.head()
+        Path('module.py').write_text('prior fix\n')
+        self.commit('code review (U2): apply findings')
+        checkpoint = d.head()
+        context = dict(head=checkpoint, adoption={'audit': audit, 'active': {'scope': 'U2', 'used_rounds': 1}},
+                       stored_parent={'_kind': 'continuation', 'scope': 'U2', 'head': checkpoint})
+        self.assertEqual(_code_round_usage(d, context, 'U2', self.base, 2), (2, False))
+        Path('module.py').write_text('new fix\n')
+        self.commit('code review (U2): apply findings')
+        self.assertEqual(_code_round_usage(d, {**context, 'head': d.head()}, 'U2', self.base, 2), (3, False))
 
     def test_intake_retries_after_audit_without_a_second_commit(self):
         dest = self._replay()
