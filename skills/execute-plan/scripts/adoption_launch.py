@@ -1,11 +1,13 @@
 """Private worktree, write-ahead launch intent, and one-run intake for adoption."""
 from contextlib import ExitStack
+from functools import partial
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 from acceptance_cli import GIT_OVERRIDES, REV_RE, archon, git_path, require, validate_run_uuid
@@ -210,7 +212,8 @@ def _stage(d, ctx, authorization, adoption_id, branch, workspace, root, parent, 
         with tempfile.TemporaryDirectory(dir=gitdir) as tmp:
             snapshot = wc.build_pinned_runtime(
                 d.HOME, d.TEMPLATES, d.WORKFLOWS, Path(tmp) / 'runtime', limits,
-                extra_nodes=extra_nodes, rewrite=bool(rendered_limits or extra_nodes or wc.has_loop_overrides(cfg)), env=env,
+                extra_nodes=extra_nodes, rewrite=bool(rendered_limits or extra_nodes or wc.has_loop_overrides(cfg)),
+                env=env, run_fn=partial(subprocess.run, stdout=sys.stderr),
             )
             snapshot.rename(runtime)
     require(runtime.is_dir(), 'private adoption runtime is missing')
