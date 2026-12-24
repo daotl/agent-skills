@@ -50,6 +50,11 @@ _PENDING_VERIFICATION_STATUSES = frozenset({
 })
 _DEFAULT_DETACHED_POLL_TIMEOUT_SECONDS = 5.0
 _DEFAULT_POLL_INTERVAL_SECONDS = 0.25
+_ARCHON_LAUNCH_TIMEOUT_SECONDS = 60
+# A driver killed between writing the retry dispatch intent and Archon creating the child leaves an
+# intent with no child. Before treating it as stale, wait twice the launch timeout for a delayed child.
+_RETRY_DISPATCH_GRACE_SECONDS = 2 * _ARCHON_LAUNCH_TIMEOUT_SECONDS
+_RETRY_DISPATCH_POLL_SECONDS = 5.0
 _DEFAULT_FG_WAIT_STEP_SECONDS = 2
 
 
@@ -564,17 +569,39 @@ def _launch_and_verify_switch(
         '--detach',
         '--json',
     ]
+    child_run_id = None
     if ctx.get('adoption_evidence_retry'):
         intent = _retry_dispatch_intent(switch_dir)
-        require(not intent.exists(),
-                'adoption evidence retry may already have started; no automatic redispatch. '
-                f'switch_id={switch_id} claim_path={claim_path} switch_dir={switch_dir} intent={intent}. '
-                'Verify manually that no Archon child run was created for this switch '
-                '(archon workflow run list / the project runs directory). Inspect and resume the linked '
-                'run if one exists; only when you have confirmed none exists, remove the claim and the '
-                'switch_dir above, then rerun resume-stage --from adoption_evidence')
-        _write_json_atomic(intent, {'switch_id': switch_id, 'parent_run_id': ctx['run_id']})
-    run_kwargs = {'check': False, 'env': env, 'capture_output': True, 'text': True, 'timeout': 60}
+        if intent.exists():
+            child_run_id = _resolve_retry_dispatch_intent(
+                intent, switch_dir, switch_id, ctx['run_id'], state['project_id'], runs_dir, call_archon,
+            )
+        if child_run_id is None:
+            _write_json_atomic(intent, {
+                'switch_id': switch_id, 'parent_run_id': ctx['run_id'],
+                'dispatched_at': datetime.now(timezone.utc).isoformat(),
+            })
+    if child_run_id is not None:
+        _persist_launch_marker(switch_dir, switch_id, ctx['run_id'], child_run_id, recovered=True)
+        launch = (child_run_id, 0, '', '')
+    else:
+        launch = _dispatch_child(
+            d, gitdir, claim_path, switch_dir, switch_id, ctx, state, run_cmd, before_runs,
+            recovering_pending=recovering_pending, env=env, call_archon=call_archon, call_run=call_run,
+        )
+    return _verify_and_wait_switch(
+        d, gitdir, claim_path, switch_dir, switch_id, ctx, state, launch,
+        detached=detached, recovering_pending=recovering_pending, env=env,
+        call_archon=call_archon, call_run=call_run, logs_fn=logs_fn,
+        poll_timeout=poll_timeout, poll_interval=poll_interval, fg_wait_step=fg_wait_step,
+    )
+
+
+def _dispatch_child(d, gitdir, claim_path, switch_dir, switch_id, ctx, state, run_cmd, before_runs,
+                    *, recovering_pending, env, call_archon, call_run):
+    """Run the detached Archon launch and return (child, exit code, stdout, stderr), rolling back provably clean failures."""
+    runs_dir = state['runs_dir']
+    run_kwargs = {'check': False, 'env': env, 'capture_output': True, 'text': True, 'timeout': _ARCHON_LAUNCH_TIMEOUT_SECONDS}
     try:
         proc = call_run(run_cmd, **run_kwargs)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -618,7 +645,16 @@ def _launch_and_verify_switch(
             f'provider switch launch failed to start or locate a child Archon run (exit {returncode})'
             + (f': {detail}' if detail else '')
         )
+    return child_run_id, returncode, stdout_text, stderr_text
 
+
+def _verify_and_wait_switch(
+    d, gitdir, claim_path, switch_dir, switch_id, ctx, state, launch,
+    *, detached, recovering_pending, env, call_archon, call_run, logs_fn,
+    poll_timeout, poll_interval, fg_wait_step,
+):
+    """Verify the child's early routing proof, then wait for it when running in the foreground."""
+    child_run_id, returncode, stdout_text, stderr_text = launch
     expected_route = ctx['route']['resolved']
     old_route = ctx['route']['old']
     expected_head = ctx['head']
@@ -1016,6 +1052,48 @@ def seed_switch(d, plan, rev, switch_id):
 
 def _retry_dispatch_intent(switch_dir):
     return lr.no_symlink_components(switch_dir, Path('adoption-retry-dispatch.json'))
+
+
+def _resolve_retry_dispatch_intent(intent, switch_dir, switch_id, parent_run_id, project_id, runs_dir,
+                                   call_archon, *, grace=None, poll=None, sleep_fn=time.sleep,
+                                   now_fn=time.time):
+    """Return the child an earlier retry dispatch created, or retire the intent once none can appear.
+
+    The caller holds the switch launch lock, so no other driver is launching. A delayed child from the
+    earlier dispatch gets the grace period to show up; after that the intent is retired and the same
+    switch is relaunched. Even a child that appears later cannot collect a second receipt: every child
+    of this switch must consume the single-use claimed-run.json authorization at intake.
+    """
+    grace = _RETRY_DISPATCH_GRACE_SECONDS if grace is None else grace
+    poll = _RETRY_DISPATCH_POLL_SECONDS if poll is None else poll
+    doc = lr.read_json_file(intent, required=True, label='adoption retry dispatch intent')
+    require(isinstance(doc, dict) and doc.get('switch_id') == switch_id
+            and doc.get('parent_run_id') == parent_run_id,
+            'adoption retry dispatch intent does not belong to this switch; inspect the linked run')
+    try:
+        started = datetime.fromisoformat(doc['dispatched_at']).timestamp()
+    except (KeyError, TypeError, ValueError):
+        started = intent.stat().st_mtime  # Intents written before dispatched_at existed.
+    deadline = min(started, now_fn()) + grace  # A future timestamp must not stretch the wait.
+    announced = False
+    while True:
+        # Lookup errors propagate: an unanswerable check must never retire the intent.
+        child = locate_child_run(switch_dir, switch_id, project_id, archon_fn=call_archon,
+                                 runs_dir=runs_dir, parent_run_id=parent_run_id)
+        if child is not None:
+            print(f'Recovered adoption evidence retry child run: {child}', flush=True)
+            return child
+        remaining = deadline - now_fn()
+        if remaining <= 0:
+            break
+        if not announced:
+            print(f'Earlier adoption evidence retry dispatch has no child run yet; '
+                  f'waiting up to {int(remaining + 0.999)}s before relaunching', flush=True)
+            announced = True
+        sleep_fn(min(poll, remaining))
+    os.replace(intent, lr.no_symlink_components(switch_dir, Path('adoption-retry-dispatch.stale.json')))
+    print('Earlier adoption evidence retry dispatch never started a child run; relaunching it', flush=True)
+    return None
 
 
 def _existing_same_route_retry(d, run_id):

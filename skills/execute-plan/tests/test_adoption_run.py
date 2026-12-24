@@ -1,7 +1,9 @@
 """Replay the driver gates from a synthetic adopted prefix without starting agents."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import unittest
 from unittest.mock import patch
@@ -265,21 +267,85 @@ class AdoptionReplayTest(unittest.TestCase):
                 call_run=spawn_unknown, logs_fn=None,
             )
         self.assertTrue(ps._retry_dispatch_intent(switch_dir).exists())
-        with self.assertRaises(ValueError) as refused:
+        # Rerun after the grace period: no child ever appeared, so the stale intent is retired
+        # automatically and the same switch is relaunched without any manual cleanup.
+        launches = []
+        def relaunch(*a, **k):
+            launches.append(a[0])
+            return failed_proc
+        with patch.object(ps, '_RETRY_DISPATCH_GRACE_SECONDS', 0), \
+             self.assertRaisesRegex(ValueError, 'failed to start or locate'):
             ps._launch_and_verify_switch(
                 d, gitdir, claim, switch_dir, sid, ctx, state, args,
                 detached=True, recovering_pending=True, env={}, call_archon=lambda *_: [],
-                call_run=lambda *a, **k: failed_proc, logs_fn=None,
+                call_run=relaunch, logs_fn=None,
             )
-        message = str(refused.exception)
-        self.assertIn('may already have started', message)
-        self.assertIn(f'switch_id={sid}', message)
-        self.assertIn(f'claim_path={claim}', message)
-        self.assertIn(f'switch_dir={switch_dir}', message)
-        self.assertIn(f'intent={ps._retry_dispatch_intent(switch_dir)}', message)
-        self.assertIn('Verify manually', message)
-        self.assertTrue(ps._retry_dispatch_intent(switch_dir).exists())
-        self.assertTrue(claim.exists())
+        self.assertEqual(len(launches), 1)
+        self.assertIn(f'switch={sid}', launches[0])
+        # The relaunch provably created no child, so it rolled back cleanly and the retry stays available.
+        self.assertFalse(claim.exists())
+        self.assertFalse(switch_dir.exists())
+
+    def test_retry_dispatch_intent_waits_for_a_delayed_child_before_relaunching(self):
+        self._replay()
+        d.init()
+        import provider_switch as ps
+        import linked_run as lr
+        run = d.load('run')
+        gitdir = Path(run['git_dir'])
+        sid = 'e' * 24
+        switch_dir = gitdir / lr.SWITCH_DIR_NAME / sid
+        switch_dir.mkdir(parents=True)
+        runs_dir = Path(run['artifacts_dir']).parent
+        intent = ps._retry_dispatch_intent(switch_dir)
+        clock = [1000.0]
+        def write_intent(**extra):
+            intent.write_text(json.dumps({'switch_id': sid, 'parent_run_id': run['run_id'],
+                                          'dispatched_at': datetime.fromtimestamp(clock[0], timezone.utc).isoformat(),
+                                          **extra}))
+        def resolve(sleep_fn, archon=lambda *_: []):
+            return ps._resolve_retry_dispatch_intent(
+                intent, switch_dir, sid, run['run_id'], 'p1', runs_dir, archon,
+                grace=120, poll=5, sleep_fn=sleep_fn, now_fn=lambda: clock[0])
+        child = '88888888-8888-4888-8888-888888888888'
+        def delayed_child(seconds):
+            clock[0] += seconds
+            if clock[0] >= 1030:
+                (runs_dir / child).mkdir(exist_ok=True)
+                (runs_dir / child / 'execute-plan-switch.json').write_text(json.dumps({'switch_id': sid}))
+        write_intent()
+        self.assertEqual(resolve(delayed_child), child)
+        self.assertTrue(intent.exists())
+        shutil.rmtree(runs_dir / child)
+        # No child within the grace period: the wait covers the whole window, then the intent retires.
+        clock[0] = 2000.0
+        write_intent()
+        slept = []
+        def tick(seconds):
+            slept.append(seconds)
+            clock[0] += seconds
+        self.assertIsNone(resolve(tick))
+        self.assertEqual(sum(slept), 120)
+        self.assertFalse(intent.exists())
+        self.assertTrue((switch_dir / 'adoption-retry-dispatch.stale.json').exists())
+        # An Archon lookup failure never retires the intent.
+        write_intent()
+        def broken(*_):
+            raise ValueError('archon unavailable')
+        with self.assertRaisesRegex(ValueError, 'archon unavailable'):
+            resolve(tick, archon=broken)
+        self.assertTrue(intent.exists())
+        # An intent for another switch or parent is refused rather than retired.
+        intent.write_text(json.dumps({'switch_id': 'f' * 24, 'parent_run_id': run['run_id']}))
+        with self.assertRaisesRegex(ValueError, 'does not belong to this switch'):
+            resolve(tick)
+        self.assertTrue(intent.exists())
+        # A late child from the retired dispatch cannot collect a second receipt: the switch
+        # authorization is single-use and bound to whichever child run claims it first.
+        claimed = switch_dir / 'claimed-run.json'
+        claimed.write_text(json.dumps({'run_id': child}))
+        with self.assertRaisesRegex(ValueError, 'different run'):
+            d.claim_run_authorization(claimed, 'provider switch authorization belongs to a different run')
 
     def test_validate_parent_chain_rejects_forged_retry_lineage(self):
         self._replay()
