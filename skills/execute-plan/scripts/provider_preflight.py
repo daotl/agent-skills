@@ -157,6 +157,10 @@ def diagnose_stop(run, record, artifacts):
             decisions=decisions,
         )
 
+    from adoption_run import receipt_rejection
+    if status == 'failed' and receipt_rejection(artifacts, first_node, node_error, record):
+        return _result('invalid_response', 'adoption evidence receipt rejected; collect a new receipt once')
+
     # 2. Quota exhaustion
     if lr.is_quota_failure(node_error, attention=attention, recovery=recovery, stage_blocker=stage_blocker):
         return _result(

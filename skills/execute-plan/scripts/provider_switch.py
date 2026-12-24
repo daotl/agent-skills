@@ -271,6 +271,8 @@ def _rollback_switch_claim(d, gitdir, claim_path, switch_dir, *, expected_head=N
                 else:
                     os.environ[k] = v
     with lr.child_run_lock(d, gitdir):
+        if _retry_dispatch_intent(switch_dir).exists():
+            return False  # A rejected-receipt retry may already have collected evidence.
         if not allow_claimed_rollback and (switch_dir / 'claimed-run.json').exists():
             return False
         claim_path.unlink(missing_ok=True)
@@ -557,6 +559,11 @@ def _launch_and_verify_switch(
         '--detach',
         '--json',
     ]
+    if ctx.get('adoption_evidence_retry'):
+        intent = _retry_dispatch_intent(switch_dir)
+        require(not intent.exists(),
+                'adoption evidence retry may already have started; inspect the linked run, no redispatch')
+        _write_json_atomic(intent, {'switch_id': switch_id, 'parent_run_id': ctx['run_id']})
     run_kwargs = {'check': False, 'env': env, 'capture_output': True, 'text': True, 'timeout': 60}
     try:
         proc = call_run(run_cmd, **run_kwargs)
@@ -995,6 +1002,46 @@ def seed_switch(d, plan, rev, switch_id):
             )
         })
     return str(plan)
+
+
+def _retry_dispatch_intent(switch_dir):
+    return lr.no_symlink_components(switch_dir, Path('adoption-retry-dispatch.json'))
+
+
+def _existing_same_route_retry(d, run_id):
+    require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
+    gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+    claim = lr.read_json_file(lr.parent_claim_path(gitdir, SWITCH_DIR_NAME, run_id), required=False)
+    if claim is None:
+        return None
+    sid = claim.get('switch_id', '')
+    require(lr.CHILD_ID_RE.fullmatch(sid), 'invalid provider switch claim')
+    switch_dir = lr.no_symlink_components(gitdir, Path(SWITCH_DIR_NAME) / sid)
+    rec = lr.read_json_file(switch_dir / 'record.json', label='provider switch record')
+    require(rec.get('parent_run_id') == run_id and rec.get('switch_id') == sid
+            and rec.get('branch') == d.git('branch', '--show-current')
+            and rec.get('token') == claim.get('token')
+            and (rec.get('adoption_resume') or {}).get('receipt_retry')
+            and all(rec['old_route'].get(k) == rec['requested_route'].get(k)
+                    for k in ('provider', 'model', 'effort')),
+            'run already has a different provider switch; inspect that linked run instead')
+    return rec['token']
+
+
+def retry_adoption_evidence(d, args):
+    """Use the linked-run claim instead of retrying Archon's cached model output."""
+    run_id = validate_run_uuid(args.run)
+    token = _existing_same_route_retry(d, run_id)
+    if token is None:
+        ctx, _ = inspect_switch(d, run_id, None, None, None, 'remaining', same_route_retry=True)
+        require(ctx['eligible'], 'adoption evidence retry preflight failed: ' + '; '.join(ctx['actionable_instructions']))
+        token = ctx['token']
+    switches = ['--run', run_id, '--context', token, '--detach',
+                '--reason', args.note or 'Collect one corrected adoption evidence receipt']
+    for flag, value in (('--authorized-by', args.authorized_by), ('--executed-by', args.executed_by)):
+        if value is not None:
+            switches.extend([flag, value])
+    return execute_switch(d, arguments('switch-provider', switches))
 
 
 def dispatch(d, command, *argv):

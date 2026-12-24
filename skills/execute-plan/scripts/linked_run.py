@@ -419,10 +419,14 @@ def validate_parent_chain(gitdir, parent_home, artifacts, parent_kind, parent_ch
     for key in immutable_keys:
         require(key in stored and artifact.get(key) == stored[key],
                 f'parent {parent_kind} {key} disagrees with stored {parent_kind} record')
-    if parent_kind == 'switch' and stored.get('adoption_resume') is not None:
-        require(read_artifact(artifacts, 'adoption') == stored['adoption_resume']['marker']
-                and read_artifact(artifacts, 'adoption-commit') == stored['adoption_resume']['intent'],
+    if parent_kind == 'switch' and (checkpoint := stored.get('adoption_resume')) is not None:
+        require(read_artifact(artifacts, 'adoption') == checkpoint['marker']
+                and read_artifact(artifacts, 'adoption-commit') == checkpoint['intent'],
                 'switched adoption checkpoint disagrees with lineage')
+        from adoption_run import _retry_diagnostics
+        expected = _retry_diagnostics(checkpoint) if checkpoint.get('receipt_retry') else None
+        require(read_artifact(artifacts, 'adoption-evidence-retry', required=False) == expected,
+                'switched adoption evidence retry differs from lineage')
     validate_limits_dict(stored['original_limits'], label=f'{parent_kind} metadata')
     if parent_kind == 'continuation':
         require(type(stored['used_rounds']) is int and stored['used_rounds'] >= 1

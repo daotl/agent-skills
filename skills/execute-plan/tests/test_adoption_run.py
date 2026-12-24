@@ -37,7 +37,7 @@ class AdoptionReplayTest(unittest.TestCase):
         run_id = '11111111-1111-4111-8111-111111111111'
         adoption_id = '1234567890abcdef12345678'
         gitdir = Path(d.git('rev-parse','--absolute-git-dir')).resolve()
-        artifacts = gitdir / 'fixture-artifacts'
+        artifacts = gitdir / run_id
         artifacts.mkdir()
         runtime = d.HOME
         self.enterContext(patch.dict(os.environ, {
@@ -86,6 +86,98 @@ class AdoptionReplayTest(unittest.TestCase):
         self.assertEqual(d.select()['scope'], 'U3')
         self.assertEqual(d.implementation_route(), 'implement')
 
+    def test_rejected_adoption_receipt_is_reported_as_a_blocker(self):
+        self._replay()
+        d.init()
+        audit = d.head()
+        receipt = make_impl_receipt(behavior_change=False, evidence=[make_entry(
+            'U2', behavior_changed=False, inspected=['test_module.py::test_module'])])
+        with self.assertRaisesRegex(ValueError, 'existing_tests_inspected'):
+            adoption.verify(d, json.dumps(receipt))
+        blocker = d.load('stage-blocker')
+        self.assertEqual(blocker['stage'], 'adoption_verified')
+        self.assertEqual(blocker['resume_from'], 'adoption_evidence')
+        self.assertEqual(blocker['raw_receipt'], receipt)
+        self.assertIn('behavior_change=false', blocker['reason'])
+        with self.assertRaisesRegex(ValueError, 'automatic retry not permitted'):
+            adoption.verify(d, json.dumps(receipt))
+        with self.assertRaisesRegex(ValueError, '--from adoption_evidence'):
+            d.sd.prepare_stage_resume(d, resume_from='implement')
+        self.assertEqual(d.load('stage-blocker'), blocker)
+        self.assertFalse(d.file_for('stage-resume').exists())
+        self.assertEqual(d.head(), audit)
+        self.assertFalse(d.file_for('adoption-verified').exists())
+
+    def test_dispatched_retry_claim_survives_terminal_routing_rollback(self):
+        self._replay()
+        d.init()
+        from provider_switch import _retry_dispatch_intent, _rollback_switch_claim
+        import linked_run as lr
+        run = d.load('run')
+        gitdir = Path(run['git_dir'])
+        sid = 'a' * 24
+        switch_dir = gitdir / lr.SWITCH_DIR_NAME / sid
+        switch_dir.mkdir(parents=True)
+        claim = lr.parent_claim_path(gitdir, lr.SWITCH_DIR_NAME, run['run_id'])
+        claim.parent.mkdir()
+        claim.touch()
+        _retry_dispatch_intent(switch_dir).write_text(json.dumps({'switch_id': sid, 'parent_run_id': run['run_id']}))
+        self.assertFalse(_rollback_switch_claim(d, gitdir, claim, switch_dir, allow_claimed_rollback=True))
+        self.assertTrue(claim.exists())
+        self.assertTrue(switch_dir.exists())
+
+    def test_same_route_retry_reuses_pending_claim_token(self):
+        self._replay()
+        d.init()
+        import linked_run as lr
+        from provider_inspect import encode_token
+        run = d.load('run')
+        gitdir = Path(run['git_dir'])
+        sid = 'a' * 24
+        route = dict(provider='pi', model='fixture/route-a', effort='medium', scope='remaining')
+        token = encode_token(route, 'c' * 64)
+        switch_dir = gitdir / lr.SWITCH_DIR_NAME / sid
+        switch_dir.mkdir(parents=True)
+        rec = dict(switch_id=sid, parent_run_id=run['run_id'], branch=run['branch'], token=token,
+                   old_route=route, requested_route=route, adoption_resume={'receipt_retry': 'bad paths'})
+        (switch_dir / 'record.json').write_text(json.dumps(rec))
+        claim = lr.parent_claim_path(gitdir, lr.SWITCH_DIR_NAME, run['run_id'])
+        claim.parent.mkdir()
+        claim.write_text(json.dumps(dict(switch_id=sid, token=token)))
+        with patch('provider_switch.inspect_switch', side_effect=AssertionError('already claimed')), \
+             patch('provider_switch.execute_switch') as launch:
+            d.sd.resume_stage_cli(d, ['--from', 'adoption_evidence', '--run', run['run_id']])
+        self.assertEqual(launch.call_args.args[1].context, token)
+        (switch_dir / 'record.json').write_text(json.dumps({**rec, 'requested_route': {**route, 'model': 'route-b'}}))
+        with self.assertRaisesRegex(ValueError, 'different provider switch'):
+            d.sd.resume_stage_cli(d, ['--from', 'adoption_evidence', '--run', run['run_id']])
+
+    def test_legacy_rejection_requires_the_exact_gate_shape(self):
+        self._replay()
+        d.init()
+        root = d.file_for('run').parent
+        node = 'adoption_verified'
+        failed = dict(node_id=node, state='failed', failure_kind='exec_failed')
+        collector = dict(node_id='adoption_evidence', state='completed')
+        error = "U2: existing_tests_inspected path 'test_module.py::test_case' does not exist"
+        self.assertEqual(adoption.receipt_rejection(root, node, error, {'nodes': [collector, failed]}),
+                         {'reason': error, 'blocker': None})
+        self.assertIsNone(adoption.receipt_rejection(root, node, error, {'nodes': [failed]}))
+        self.assertIsNone(adoption.receipt_rejection(root, node, 'Git is unavailable', {'nodes': [collector, failed]}))
+
+    def test_adoption_stage_status_only_needs_artifacts_dir(self):
+        dest = self._replay()
+        d.init()
+        gitdir = Path(d.load('run')['git_dir'])
+        (gitdir / 'execute-plan-adoption.json').touch()
+        record = {**self.record, 'branch': d.git('branch', '--show-current'),
+                  'plan': str(self.plan), 'rev': dest, 'gitdir': str(gitdir)}
+        with patch('adoption_launch.inspect_record', return_value=record), patch.dict(os.environ):
+            for key in ('INPUTS_REV', 'INPUTS_PLAN', 'INPUTS_ADOPTION', 'INPUTS_HOME'):
+                os.environ.pop(key, None)
+            self.assertEqual(d.sd.stage_status(d)['first_unverified_step'], 'U2:verify')
+            self.assertNotIn('INPUTS_REV', os.environ)
+
     def test_failed_adoption_model_node_is_a_resumable_checkpoint(self):
         dest = self._replay()
         d.init()
@@ -104,6 +196,15 @@ class AdoptionReplayTest(unittest.TestCase):
                                                             {**diagnosis, 'stuck_node': 'modules.implement'}))
 
     def test_switch_context_and_intake_resume_adoption_without_moving_git(self):
+        self._switch_and_seed()
+
+    def test_rejected_receipt_can_retry_same_route_or_switch_and_collect_once(self):
+        self._switch_and_seed(rejected=True)
+
+    def test_second_rejected_receipt_cannot_switch_again(self):
+        self._switch_and_seed(rejected=True, reject_retry=True)
+
+    def _switch_and_seed(self, *, rejected=False, reject_retry=False):
         dest = self._replay()
         d.init()
         audit = d.head()
@@ -120,9 +221,20 @@ class AdoptionReplayTest(unittest.TestCase):
         (gitdir / 'execute-plan-adoption.json').touch()
         self.enterContext(patch('adoption_launch.inspect_record', return_value=record))
         self.enterContext(patch('adoption_launch._proofs', return_value=run['run_id']))
-        failure = dict(first_failed_node='adoption_evidence', nodes=[dict(node_id='adoption_evidence',
-            state='failed', error='The ChatGPT user has reached their Subscription Sharing usage limit')])
-        run_doc = dict(status='failed', metadata={})
+        if rejected:
+            bad_receipt = make_impl_receipt(behavior_change=False, evidence=[make_entry(
+                'U2', behavior_changed=False, inspected=['test_module.py::test_module'])])
+            with self.assertRaisesRegex(ValueError, 'existing_tests_inspected') as rejection:
+                adoption.verify(d, json.dumps(bad_receipt))
+            self.assertEqual(d.sd.stage_status(d)['first_unverified_step'], 'adoption_evidence')
+            failure = dict(first_failed_node='adoption_verified', nodes=[
+                dict(node_id='adoption_evidence', state='completed'),
+                dict(node_id='adoption_verified', state='failed', failure_kind='exec_failed', error=str(rejection.exception))])
+        else:
+            failure = dict(first_failed_node='adoption_evidence', nodes=[dict(node_id='adoption_evidence',
+                state='failed', error='The ChatGPT user has reached their Subscription Sharing usage limit')])
+        run_doc = dict(status='failed', metadata={'ai_configuration':
+                       {'provider':'pi', 'model':'fixture/route-a', 'effort':'medium'}})
         run_info = (run_doc, failure, Path.cwd(), gitdir, gitdir, 'fixture-project', parent,
                     {'rev': dest, 'plan': str(self.plan)}, (d.HOME, 'adoption', record['id']))
         self.enterContext(patch('provider_inspect.resolve_run', return_value=run_info))
@@ -137,9 +249,21 @@ class AdoptionReplayTest(unittest.TestCase):
         with patch('provider_inspect.preflight_route', return_value=preflight):
             preview, state = inspect_switch(d, run['run_id'], 'pi', 'fixture/route-b', 'medium', 'remaining', **kwargs)
         self.assertEqual(preview['resume_plan']['first_unfinished_stage'], 'adoption_evidence')
-        self.assertEqual(preview['stop_diagnosis']['category'], 'quota_exhausted')
-        jumped, _ = inspect_jump(d, run['run_id'], 'U3:implement')
-        self.assertEqual(jumped['branch'], branch)
+        self.assertEqual(preview['stop_diagnosis']['category'], 'invalid_response' if rejected else 'quota_exhausted')
+        if rejected:
+            self.assertIn('existing_tests_inspected', preview['adoption_evidence_retry'])
+            same_route = {**route, 'model': 'fixture/route-a'}
+            same_preflight = {**preflight, 'requested': same_route,
+                              'resolved': {k:v for k,v in same_route.items() if k != 'scope'}}
+            with patch('provider_inspect.preflight_route', return_value=same_preflight), \
+                 patch('provider_switch.execute_switch') as launch:
+                d.sd.resume_stage_cli(d, ['--from', 'adoption_evidence', '--run', run['run_id']])
+            args = launch.call_args.args[1]
+            self.assertEqual((args.provider, args.model, args.effort), ('pi', 'fixture/route-a', 'medium'))
+            self.assertTrue(args.detach)
+        else:
+            jumped, _ = inspect_jump(d, run['run_id'], 'U3:implement')
+            self.assertEqual(jumped['branch'], branch)
         with self.assertRaisesRegex(ValueError, 'not.*exhaust|round budget'):
             inspect_run(d, run['run_id'], 2)
         d.git('switch', '-qc', 'different-branch')
@@ -176,9 +300,19 @@ class AdoptionReplayTest(unittest.TestCase):
             self.assertEqual(journal_bytes, {path: Path(path).read_bytes() for path in journal_bytes})
             receipt = make_impl_receipt(evidence=[make_entry('U2', added=['test_module.py'],
                                                             commands=[('python3 test_module.py', 'passed')])])
-            self.assertEqual(adoption.verify(d, json.dumps(receipt)), 'verified')
-            self.assertEqual(d.code_route(), 'review')
+            if rejected:
+                self.assertIn('existing_tests_inspected', d.load('adoption-evidence-retry')['reason'])
+            if reject_retry:
+                with self.assertRaisesRegex(ValueError, 'one evidence retry is exhausted'):
+                    adoption.verify(d, json.dumps(bad_receipt))
+                with self.assertRaisesRegex(ValueError, 'retry already used'):
+                    adoption.inspect_evidence_switch(d, child, dict(stuck_node='adoption_verified', category='invalid_response'))
+            else:
+                self.assertEqual(adoption.verify(d, json.dumps(receipt)), 'verified')
+                self.assertEqual(d.code_route(), 'review')
         self.assertEqual(d.git('rev-list', '--count', f'{dest}..HEAD'), '1')
+        if rejected:
+            return
 
         # Use a real findings commit to make the original adopted branch eligible for continuation.
         self.assertEqual(adoption.verify(d, json.dumps(receipt)), 'verified')

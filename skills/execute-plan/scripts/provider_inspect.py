@@ -746,6 +746,8 @@ def _build_switch_preview(
             'worktree_digest': wt_digest,
         },
         'stop_diagnosis': stop_diag,
+        **({'adoption_evidence_retry': stage_info['adoption_resume']['receipt_retry']}
+           if (stage_info.get('adoption_resume') or {}).get('receipt_retry') else {}),
         'route': {
             'old': old_route,
             'requested': preflight['requested'],
@@ -789,7 +791,7 @@ def _build_switch_preview(
 def inspect_switch(
     d, run_id, provider, model, effort, scope,
     *, probe=False, ignore_switch_id=None, archon_fn=None,
-    adapter_inspector=None, probe_fn=None, which_fn=None, run_fn=None,
+    adapter_inspector=None, probe_fn=None, which_fn=None, run_fn=None, same_route_retry=False,
 ):
     """Inspect a stopped execute-plan run, evaluate preflight/evidence/peer eligibility, and build a preview context."""
     call_archon = archon if archon_fn is None else archon_fn
@@ -888,8 +890,19 @@ def inspect_switch(
                 'plan-commit': plan_commit_art,
             },
         }
-        from adoption_run import evidence_switch_stage, inspect_evidence_switch
-        adoption_resume = inspect_evidence_switch(d, artifacts, stop_diag)
+        from adoption_run import evidence_switch_stage, inspect_evidence_switch, receipt_rejection
+        from run_watch import extract_failure
+        _, node_error, _ = extract_failure(record)
+        retry = (receipt_rejection(artifacts, stop_diag['stuck_node'], node_error, record)
+                 if stop_diag['category'] == 'invalid_response' else None)
+        adoption_resume = inspect_evidence_switch(d, artifacts, stop_diag, retry=retry)
+        if same_route_retry:
+            require(adoption_resume and adoption_resume.get('receipt_retry'),
+                    'expected a stopped adoption with a rejected evidence receipt')
+            require(old_route.get('provider') and old_route.get('model'),
+                    'old provider route is not known; use switch-context with an explicit provider and model')
+            provider, model, effort = (wc.yaml_safe_scalar(old_route[k], k) if old_route.get(k) else None
+                                       for k in ('provider', 'model', 'effort'))
         adopted = lr.read_artifact(artifacts, 'adoption', required=False) or lr.read_artifact(
             artifacts, 'adoption-baseline', required=False)
         pctx['adoption'] = adopted

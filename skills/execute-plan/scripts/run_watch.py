@@ -59,7 +59,7 @@ _AGENT_BLOCKER_LEAVES = frozenset({'simplify', 'implement', 'impl_reconcile', 'f
 _PLAN_RECOVERY_LEAVES = frozenset({'plan_receipt', 'plan_sha', 'plan_method', 'plan_commit'})
 _CODE_RECOVERY_LEAVES = frozenset({
     'code_receipt', 'code_sha', 'review_method', 'implementation_route',
-    'reuse_verified', 'verified', 'impl_verified', 'impl_reconcile_verified', 'code_action', 'code_commit', 'code_route',
+    'reuse_verified', 'verified', 'impl_verified', 'impl_reconcile_verified', 'adoption_verified', 'code_action', 'code_commit', 'code_route',
     'fix_sha', 'fix_context', 'resume_fix', 'start_fix', 'fix_method', 'final_scope',
 })
 
@@ -566,6 +566,14 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
             f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
         ]
 
+    if leaf == 'adoption_verified' and (stage_blocker_active or {}).get('resume_from') == 'adoption_evidence':
+        return [
+            f'Inspect the rejection with stage-status. Collect fresh evidence once with '
+            f'`resume-stage --from adoption_evidence --run {run_id}` or use switch-context to change models. '
+            'Do not replay the rejected receipt with archon workflow resume.',
+        ]
+    if leaf == 'adoption_verified' and 'one evidence retry is exhausted' in node_error:
+        return ['The evidence retry is exhausted. Inspect stage-status; do not rerun the rejected receipt.']
     if stage_blocker_active is not None:
         if has_decisions:
             return [

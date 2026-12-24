@@ -413,11 +413,25 @@ def branch(plan, rev):
     return 'execute-plan/' + hashlib.sha256(f'{rev}:{plan}'.encode()).hexdigest()[:16]
 
 
+def run_revision():
+    rev = os.environ.get('INPUTS_REV')
+    if rev is None:
+        marker = lr.read_artifact(file_for('run').parent, 'run')
+        rev = marker.get('rev')
+        require(isinstance(rev, str) and _REV_RE.fullmatch(rev) and marker.get('plan') == load('plan')
+                and marker.get('workspace') == str(Path.cwd().resolve())
+                and marker.get('git_dir') == git('rev-parse', '--absolute-git-dir')
+                and marker.get('artifacts_dir') == str(file_for('run').parent.resolve())
+                and marker.get('branch') == git('branch', '--show-current'), 'run marker does not match this checkout')
+    return rev
+
+
 def require_branch():
-    expected = lr.existing_run_branch(sys.modules[__name__], load('plan'), os.environ['INPUTS_REV'])
+    plan, rev = load('plan'), os.environ['INPUTS_REV']
+    expected = lr.existing_run_branch(sys.modules[__name__], plan, rev)
     if adoption := os.environ.get('INPUTS_ADOPTION'):
         from adoption_launch import branch_for
-        expected = branch_for(sys.modules[__name__], load('plan'), os.environ['INPUTS_REV'], adoption)
+        expected = branch_for(sys.modules[__name__], plan, rev, adoption)
     require(git('branch', '--show-current') == expected, 'left isolated implementation branch')
 
 
