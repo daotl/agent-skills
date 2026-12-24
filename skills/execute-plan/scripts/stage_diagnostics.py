@@ -226,10 +226,16 @@ def _stage_status(d):
     category_hint = active_blocker['category'] if isinstance(active_blocker, dict) else None
     first_unverified = determine_resume_from(d, stage_hint, observed, category=category_hint)
     adoption = optional_artifact(d, 'adoption') or optional_artifact(d, 'adoption-baseline')
+    retry_dispatch = None
     if adoption and not d.file_for('adoption-verified').exists() and observed['head'] == adoption['audit']:
+        from linked_run import pending_adoption_retry
+        run = optional_artifact(d, 'run') or {}
+        retry_dispatch = pending_adoption_retry(Path(d.git('rev-parse', '--absolute-git-dir')).resolve(), run.get('run_id'))
         rejected = active_blocker if (active_blocker or {}).get('stage') == 'adoption_verified' else None
         # A spent evidence retry records resume_from='unknown_state'; do not point agents at the used retry.
         first_unverified = (rejected.get('resume_from') or adoption['next_stage']) if rejected else adoption['next_stage']
+        if retry_dispatch is not None:
+            first_unverified = 'unknown_state'
     status = {
         'schema_version': SCHEMA_VERSION,
         'plan_review_completed': plan_review_done(d),
@@ -251,6 +257,7 @@ def _stage_status(d):
         'simplify_screen': optional_artifact(d, 'simplify-screen'),
         'adoption': adoption,
         'adoption_evidence_retry': optional_artifact(d, 'adoption-evidence-retry'),
+        **({'adoption_retry_dispatch': retry_dispatch} if retry_dispatch is not None else {}),
         'context': None,
     }
     fix = optional_artifact(d, 'fix-receipt')

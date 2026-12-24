@@ -729,6 +729,8 @@ def record_stage_blocker(
     evidence_only_recovery=False,
     candidate_digest=None,
     failed_fix_digest=None,
+    optional_evidence_file=False,
+    checked_adoption=None,
 ):
     """Persist full blocker diagnostics, raw evidence, observed Git state, and retry/resume guidance."""
     _require(category in BLOCKER_CATEGORIES, f'invalid blocker category: {category!r}')
@@ -843,6 +845,8 @@ def record_stage_blocker(
         record['instructions'] = {k: previous[k] for k in (
             'target', 'module', 'base', 'head', 'note', 'rework_by', 'supplemental_note',
         ) if k in previous}
+    if checked_adoption is not None:
+        record['checked_adoption'] = checked_adoption
     if failed_fix_digest:
         record['failed_fix_digest'] = failed_fix_digest
     if evidence_only_recovery:
@@ -854,7 +858,12 @@ def record_stage_blocker(
             and raw_receipt.get('verification_evidence') and (fix.get('scope'), fix.get('base'), fix.get('sha'))
             == (module, base, observed['head'])):
         save_fix_observations(d, fix, raw_receipt['verification_evidence'])
-    _write_evidence_file(Path(record['evidence_file']), evidence_payload)
+    try:
+        _write_evidence_file(Path(record['evidence_file']), evidence_payload)
+    except OSError:
+        if not optional_evidence_file:
+            raise
+        # Adoption retries retain the raw rejected receipt in the primary blocker.
     if history:
         d.store('stage-blocker-history', history)
     return record

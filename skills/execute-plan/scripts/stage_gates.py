@@ -172,7 +172,7 @@ def run_implemented(d, receipt, *, process=None):
     return 'verified'
 
 
-def _work_receipt(d, receipt, scope, base, rev, gate, process, *, reconcile=False):
+def _work_receipt(d, receipt, scope, base, rev, gate, process, *, reconcile=False, reject_content=None):
     """Share executor failure reporting, without imposing new fields on legacy callers."""
     simplify = gate == 'modules.simplify_verified'
     agent = 'modules.simplify' if simplify else ('modules.impl_reconcile' if reconcile else 'modules.implement')
@@ -208,7 +208,25 @@ def _work_receipt(d, receipt, scope, base, rev, gate, process, *, reconcile=Fals
             skills = sg.validate_receipt(d, parsed, simplify=simplify, blocker_fields=sb.BLOCKER_FIELDS)
             if not simplify:
                 handoff = sg.handoff(d, parsed, scope, base, rev, inspect_files=False, resolve=False)
-        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        except ve.EvidenceInspectionError as exc:
+            if reject_content is not None:
+                raise
+            stop(str(exc))
+        except ValueError as exc:
+            # Only a completed, unpublished receipt without explicit blockers is a correction candidate.
+            if (reject_content is not None and status == 'complete' and parsed.get('not_published') is True
+                    and blocker is None):
+                raw_handoff = parsed.get('handoff')
+                conflicts = raw_handoff.get('settled_decision_conflicts') if isinstance(raw_handoff, dict) else None
+                questions = [f"{c.get('decision')}: {c.get('evidence')}" for c in conflicts
+                             if isinstance(c, dict) and c.get('routing') == 'blocker'] if isinstance(conflicts, list) else []
+                if questions:
+                    stop('blocking settled decision conflicts', 'human_decision_required', questions=questions)
+                reject_content(str(exc), parsed)
+            stop(str(exc))
+        except (OSError, subprocess.CalledProcessError) as exc:
+            if reject_content is not None:
+                raise
             stop(str(exc))
         if handoff and status == 'complete':
             questions = [f"{c['decision']}: {c['evidence']}" for c in handoff['settled_decision_conflicts']

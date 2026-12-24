@@ -8,7 +8,7 @@ import re
 import stat
 import subprocess
 
-from acceptance_cli import GIT_OVERRIDES, absolute, require, validate_run_uuid
+from acceptance_cli import GIT_OVERRIDES, REV_RE, absolute, git_path, require, validate_run_uuid
 import linked_run as lr
 import review_fixes as rf
 
@@ -52,14 +52,14 @@ _DRIVER_BLOCKER_GATED_LEAVES = frozenset({
     'reuse_impl_verified', 'simplify_route', 'simplify_method', 'simplify_skipped', 'simplify_verified',
     'verified', 'fix_verified', 'implementation_route', 'reuse_verified',
     'code_route', 'fix_method', 'final_scope', 'sizing_base', 'partition',
-    'plan_receipt', 'code_receipt',
+    'plan_receipt', 'code_receipt', 'adoption_verified',
 })
 _AGENT_BLOCKER_LEAVES = frozenset({'simplify', 'implement', 'impl_reconcile', 'fix_code', 'size_modules'})
 
 _PLAN_RECOVERY_LEAVES = frozenset({'plan_receipt', 'plan_sha', 'plan_method', 'plan_commit'})
 _CODE_RECOVERY_LEAVES = frozenset({
     'code_receipt', 'code_sha', 'review_method', 'implementation_route',
-    'reuse_verified', 'verified', 'impl_verified', 'impl_reconcile_verified', 'adoption_verified', 'code_action', 'code_commit', 'code_route',
+    'reuse_verified', 'verified', 'impl_verified', 'impl_reconcile_verified', 'code_action', 'code_commit', 'code_route',
     'fix_sha', 'fix_context', 'resume_fix', 'start_fix', 'fix_method', 'final_scope',
 })
 
@@ -368,7 +368,7 @@ def recovery_applies(stuck_node, node_error, recovery):
     return _has_recovery_error_marker(node_error)
 
 
-def stage_blocker_applies(stuck_node, node_error, active, current_scope=None):
+def stage_blocker_applies(stuck_node, node_error, active, current_scope=None, *, artifacts_dir=None):
     if not isinstance(active, dict):
         return False
     stage = active.get('stage')
@@ -406,6 +406,9 @@ def stage_blocker_applies(stuck_node, node_error, active, current_scope=None):
     # when stopping due to a stage blocker; requiring that marker prevents an unrelated Git/branch
     # crash from resurfacing an older human_decision_required blocker.
     has_marker = 'execute-plan-stage-blocker.json' in node_error or 'diagnostics=' in node_error
+    if leaf == stage == 'adoption_verified' and active.get('category') == 'missing_input':
+        from adoption_run import receipt_blocker_matches
+        return artifacts_dir is not None and receipt_blocker_matches(active, node_error, artifacts_dir)
     if leaf in _DRIVER_BLOCKER_GATED_LEAVES:
         return has_marker
     if leaf in ('code_commit', 'code_action'):
@@ -485,7 +488,8 @@ def _is_quota_failure(node_error, *, recovery_active=None, stage_blocker_active=
 
 
 def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
-                              recovery_active, stage_blocker_active, has_decisions, replacement=None):
+                              recovery_active, stage_blocker_active, has_decisions, replacement=None,
+                              legacy_adoption_rejection=False):
     leaf = _leaf_node(stuck_node)
     is_quota = _is_quota_failure(
         node_error,
@@ -566,7 +570,8 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
             f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
         ]
 
-    if leaf == 'adoption_verified' and (stage_blocker_active or {}).get('resume_from') == 'adoption_evidence':
+    if leaf == 'adoption_verified' and (legacy_adoption_rejection
+            or (stage_blocker_active or {}).get('resume_from') == 'adoption_evidence'):
         return [
             f'Inspect the rejection with stage-status. Collect fresh evidence once with '
             f'`resume-stage --from adoption_evidence --run {run_id}` or use switch-context to change models. '
@@ -645,6 +650,62 @@ def _check_switched_run_routing(run_id, run, switch_doc, *, logs_fn=None, logs_r
     return evaluation['verified'], None
 
 
+def _switch_parent_recovery(run_id, switch_doc):
+    parent = switch_doc.get('parent_run_id') if isinstance(switch_doc, dict) else None
+    try:
+        validate_run_uuid(parent if isinstance(parent, str) else '')
+    except ValueError:
+        return None
+    if parent == run_id:
+        return None
+    return (f'Once the child has stopped, rerun the original switch or evidence-retry command for parent `{parent}`. '
+            'The driver releases the switch only if its authorization, checkout and receipt state permit it.')
+
+
+def _cancelled_switch_binding(working_path, inputs, source, *, include_non_retry=False):
+    """Return a bound retry record, None for ordinary cancellation, or {} for an unverifiable switch."""
+    sid = inputs.get('switch')
+    if not isinstance(sid, str) or not lr.CHILD_ID_RE.fullmatch(sid):
+        return None
+    if not working_path:
+        return {}
+    try:
+        cwd = absolute(working_path)
+        gitdir = git_path(cwd, '--absolute-git-dir')
+        directory = lr.no_symlink_components(gitdir, Path(lr.SWITCH_DIR_NAME) / sid)
+        runtime = directory / 'runtime'
+        if absolute(inputs.get('home')) != runtime or absolute(_as_dict(source).get('origin')) != runtime / 'assets':
+            return {}
+        record = lr.read_json_file(directory / 'record.json', required=False, label='cancelled retry record')
+        if record is None:
+            # A retired switch no longer has a runtime to resume; don't infer its parent from an old run artifact.
+            return {}
+        if (not isinstance(record, dict) or record.get('switch_id') != sid
+                or (record.get('plan'), record.get('rev')) != (inputs.get('plan'), inputs.get('rev'))):
+            return {}
+        adoption = record.get('adoption_resume')
+        if adoption is not None and not isinstance(adoption, dict):
+            return {}
+        if not include_non_retry and not (adoption or {}).get('receipt_retry'):
+            return None
+        if not (record.get('plan') and REV_RE.fullmatch(record.get('rev') or '')):
+            return {}
+        if not isinstance(record.get('token'), str) or not record['token']:
+            return {}
+        parent = record.get('parent_run_id')
+        if not isinstance(parent, str):
+            return {}
+        validate_run_uuid(parent)
+        claim = lr.read_json_file(lr.parent_claim_path(gitdir, lr.SWITCH_DIR_NAME, parent), required=False)
+        # A successful retirement removes its transient tombstone, but never recreates this runtime.
+        if (isinstance(claim, dict) and claim.get('switch_id') == sid and claim.get('token') == record['token']
+                and lr.retired_switch_claim(gitdir, claim) is None and (directory / 'record.json').is_file()):
+            return record
+        return {}
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        return {}
+
+
 def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_run_fn=None):
     """Inspect an execute-plan Archon run and triage it for initiating-session notification."""
     validate_run_uuid(run_id)
@@ -685,6 +746,8 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
                 artifact_errors.append(str(exc))
         switch_doc = _read_artifact_json(dir_fd, 'execute-plan-switch.json', artifact_errors)
         adoption_doc = _read_artifact_json(dir_fd, 'execute-plan-adoption.json', artifact_errors)
+        run_marker = (_read_artifact_json(dir_fd, 'execute-plan-run.json', artifact_errors)
+                      if status == 'failed' and adoption_doc else None)
     finally:
         if dir_fd is not None:
             try:
@@ -767,6 +830,11 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
                 f'Routing mismatch detected on switched child run `{run_id}` ({detail}); '
                 'inspect logs and do not trust results from the unintended provider route.',
             ]
+        parent_switch = (_cancelled_switch_binding(working_path, inputs, metadata.get('workflow_source'),
+                                                    include_non_retry=True)
+                         if status == 'cancelled' else switch_doc)
+        if status != 'completed' and (guidance := _switch_parent_recovery(run_id, parent_switch)):
+            base_result['recovery_options'].append(guidance)
         return base_result
 
     if status == 'completed':
@@ -827,6 +895,14 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
     if status == 'cancelled':
         base_result['notification_kind'] = 'cancelled'
         base_result['requires_reattach'] = False
+        parent_switch = _cancelled_switch_binding(working_path, inputs, metadata.get('workflow_source'))
+        if parent_switch is not None:
+            guidance = _switch_parent_recovery(run_id, parent_switch)
+            base_result['recovery_options'] = [guidance or (
+                'The cancelled child has no verifiable live switch claim. Check the original parent run and switch output; '
+                'do not resume this child or reuse its runtime.'
+            )]
+            return base_result
         location = f'`{working_path}`' if working_path else 'the isolated run checkout'
         base_result['recovery_options'] = [
             f'Run was cancelled; inspect `git status` in {location} before resuming `{run_id}` or starting a linked jump.',
@@ -849,7 +925,9 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         base_result['technical_details']['failure_kind'] = _trim_text(failure_kind, 120)
 
     active_recovery = recovery if recovery_applies(stuck_node, node_error, recovery) else None
-    active_blocker = stage_blocker_active if stage_blocker_applies(stuck_node, node_error, stage_blocker_active, current_scope=current_scope) else None
+    active_blocker = stage_blocker_active if stage_blocker_applies(
+        stuck_node, node_error, stage_blocker_active, current_scope=current_scope, artifacts_dir=artifacts_dir,
+    ) else None
 
     # An interrupted blocker write may leave the decision only in the active reconciliation checkpoint.
     attempt = _as_dict(reconcile.get('attempt_blocker'))
@@ -913,6 +991,12 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         base_result['notification_kind'] = 'technical_failure'
         base_result['decisions'] = []
 
+    legacy_adoption_rejection = False
+    if stuck_node == 'adoption_verified' and stage_blocker_doc is None and artifacts_dir is not None and not any(
+        error.startswith('execute-plan-stage-blocker.json:') for error in artifact_errors
+    ):
+        from adoption_run import legacy_receipt_rejected
+        legacy_adoption_rejection = legacy_receipt_rejected(stuck_node, node_error, record)
     base_result['recovery_options'] = _failure_recovery_options(
         run_id,
         stuck_node,
@@ -922,7 +1006,25 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         stage_blocker_active=active_blocker,
         has_decisions=bool(decisions),
         replacement=replacement,
+        legacy_adoption_rejection=legacy_adoption_rejection,
     )
+    if isinstance(run_marker, dict) and working_path and artifacts_dir is not None and (
+            run_marker.get('run_id') == run_id and run_marker.get('artifacts_dir') == str(artifacts_dir)
+            and run_marker.get('workspace') == working_path and stuck_node in ('adoption_verified', 'adoption_evidence')):
+        try:
+            gitdir = git_path(Path(working_path), '--absolute-git-dir')
+            pending_retry = (lr.pending_adoption_retry(gitdir, run_id)
+                             if str(gitdir) == run_marker.get('git_dir') else None)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pending_retry = None
+        if pending_retry is not None:
+            base_result['technical_details']['adoption_retry_dispatch'] = pending_retry
+            child_id = pending_retry['child_run_id']
+            base_result['recovery_options'] = [
+                (f'The evidence retry is already linked; inspect or watch child `{child_id}`. '
+                 'If it stopped before collecting evidence, rerun the original parent command to check whether the claim can be released.') if child_id else
+                'An evidence retry already has a pending switch claim; rerun the original parent command to recover that dispatch.',
+            ]
     if 'review_fixes' in base_result and fix_status['phase'] in ('started', 'delivered'):
         base_result['recovery_options'] = [
             'Do not dispatch another fixer. Inspect the original fixer output and preserve edits. '

@@ -91,6 +91,11 @@ def sanitize_prompt_text(value, *, max_len=MAX_FIELD_LEN):
     return text
 
 
+def adoption_retry_diagnostics(reason):
+    """Project the bound retry reason into the collector's diagnostic artifact."""
+    return {'reason': sanitize_prompt_text(reason, max_len=6000)} if reason else None
+
+
 def quote_untrusted(value, *, max_len=MAX_FIELD_LEN):
     """Render untrusted free-form text as a bounded, sanitized JSON string literal."""
     return json.dumps(sanitize_prompt_text(value, max_len=max_len), ensure_ascii=False)

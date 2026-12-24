@@ -565,26 +565,44 @@ def _needs_evidence(selected):
         not (selected.get('verification') or {}).get('evidence') or selected.get('needs_simplify')
     )
 
+def receipt_blocker_matches(blocker, error, artifacts):
+    """Bind a modern evidence rejection to the failing gate's own diagnostic."""
+    detail = f"; stage=adoption_verified; module={blocker.get('module')}; attempt={blocker.get('attempt')};"
+    diagnostic = f"; diagnostics={artifacts / 'execute-plan-stage-blocker.json'}"
+    return (blocker.get('status') == 'blocked' and blocker.get('category') == 'missing_input'
+            and type(blocker.get('attempt')) is int and isinstance(error, str)
+            and detail in error and diagnostic in error)
+
+
 def receipt_rejection(artifacts, node, error, terminal):
     """Recognize a driver rejection, not an environment failure or an unanswered decision."""
     if node != 'adoption_verified':
         return None
     blocker = lr.read_artifact(artifacts, 'stage-blocker', required=False)
     if blocker is not None:
-        if (blocker.get('stage'), blocker.get('status'), blocker.get('category'), blocker.get('resume_from')) == (
-                'adoption_verified', 'blocked', 'missing_input', 'adoption_evidence'):
+        if (isinstance(blocker, dict) and blocker.get('stage') == 'adoption_verified'
+                and blocker.get('resume_from') == 'adoption_evidence'
+                and receipt_blocker_matches(blocker, error, artifacts)):
             return {'reason': blocker['reason'], 'blocker': blocker}
         return None
-    # 0.11.1 did not write a blocker for semantic verification-evidence errors.
-    nodes = (terminal or {}).get('nodes', [])
-    if (any(n.get('node_id') == 'adoption_evidence' and n.get('state') == 'completed' for n in nodes)
-            and any(n.get('node_id') == node and n.get('state') == 'failed'
-                    and n.get('failure_kind') == 'exec_failed' for n in nodes)
-            and re.search(r'(?:existing_tests_inspected|tests_reused_unchanged|tests_added_or_changed) path |'
-                          r'code files changed while claiming behavior_change=false|behavior_change=true requires |'
-                          r'verification_evidence (?:missing active plan unit|must be a list)', error)):
+    if legacy_receipt_rejected(node, error, terminal):
         return {'reason': error, 'blocker': None}
     return None
+
+
+def legacy_receipt_rejected(node, error, terminal):
+    """Recognize the semantic errors from 0.11.1, which did not write a blocker."""
+    if node != 'adoption_verified' or not isinstance(terminal, dict) or not isinstance(error, str):
+        return False
+    nodes = terminal.get('nodes')
+    if not isinstance(nodes, list) or not all(isinstance(entry, dict) for entry in nodes):
+        return False
+    return (any(n.get('node_id') == 'adoption_evidence' and n.get('state') == 'completed' for n in nodes)
+            and any(n.get('node_id') == node and n.get('state') == 'failed'
+                    and n.get('failure_kind') == 'exec_failed' for n in nodes)
+            and bool(re.search(r'(?:existing_tests_inspected|tests_reused_unchanged|tests_added_or_changed) path |'
+                               r'code files changed while claiming behavior_change=false|behavior_change=true requires |'
+                               r'verification_evidence (?:missing active plan unit|must be a list)', error)))
 
 
 def inspect_evidence_switch(d, artifacts, diagnosis, *, retry=None):
@@ -599,12 +617,16 @@ def inspect_evidence_switch(d, artifacts, diagnosis, *, retry=None):
         require(diagnosis['stuck_node'] == 'adoption_evidence' and retry is None,
                 'adoption evidence receipt retry already used; inspect the last blocker')
         carried = spent.get('reason') if isinstance(spent, dict) else None
-        require(isinstance(carried, str) and _retry_diagnostics({'receipt_retry': carried}) == spent,
+        require(isinstance(carried, str) and ve.adoption_retry_diagnostics(carried) == spent,
                 'adoption evidence retry record cannot be carried to another route')
     if diagnosis['stuck_node'] == 'adoption_verified' and retry is None:
         return None
     require(retry is not None or diagnosis.get('category') in ('quota_exhausted', 'adapter_unavailable', 'transient_disconnect'),
             'adoption evidence failure needs inspection before switching providers')
+    gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+    if carried is not None and (sw := lr.read_artifact(artifacts, 'switch', required=False)) is not None:
+        received = _retry_receipt_file(gitdir, sw['switch_id'])
+        require(not received.exists(), 'adoption evidence retry already delivered a receipt')
     marker = lr.read_artifact(artifacts, 'adoption')
     intent = lr.read_artifact(artifacts, 'adoption-commit')
     require(marker.get('active') and not marker['final_clean'] and _needs_evidence(marker['active'])
@@ -615,11 +637,17 @@ def inspect_evidence_switch(d, artifacts, diagnosis, *, retry=None):
     require((retry is not None and blocker == retry['blocker']) or blocker is None,
             'resolve the active stage blocker before switching adoption evidence')
     if blocker is not None:
-        require(blocker.get('module') == marker['active']['scope']
-                and blocker.get('observed_git', {}).get('head') == marker['audit']
-                and blocker['observed_git'].get('base') == marker['active']['base']
-                and blocker['observed_git'].get('dirty') is False, 'evidence rejection no longer matches the adoption')
-    gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+        observed = blocker.get('observed_git', {})
+        checked = blocker.get('checked_adoption')
+        checkpoint = {'id': marker['id'], 'audit': marker['audit'], 'scope': marker['active']['scope'],
+                      'base': marker['active']['base']}
+        # A secondary Git observation can fail after the driver checked the exact audit and patch.
+        # Revalidate that same checkpoint below; never substitute it for a known different/dirty checkout.
+        observation_failed = (observed.get('head') == 'unknown' and observed.get('dirty') is None
+                              and observed.get('inspection_error') and checked == checkpoint)
+        require(blocker.get('module') == checkpoint['scope'] and observed.get('base') == checkpoint['base']
+                and (observation_failed or (observed.get('head') == checkpoint['audit'] and observed.get('dirty') is False)),
+                'evidence rejection no longer matches the adoption')
     from adoption_launch import inspect_record
     record = inspect_record(gitdir)
     require(record is not None and record['id'] == marker['id'], 'missing original adoption authorization')
@@ -653,10 +681,6 @@ def evidence_switch_stage(checkpoint, pending, scope, limit):
                 required_stages=required, remaining_modules=remaining, used_rounds=used,
                 current_budget=limit, remaining_rounds=iterations, scope_ctx=scope)
 
-def _retry_diagnostics(checkpoint):
-    return {'reason': ve.sanitize_prompt_text(checkpoint['receipt_retry'], max_len=6000)}
-
-
 def seed_evidence_switch(d, gitdir, checkpoint):
     from adoption_launch import inspect_record
     auth = inspect_record(gitdir)
@@ -666,7 +690,7 @@ def seed_evidence_switch(d, gitdir, checkpoint):
     d.store('adoption-commit', intent)
     d.store('adoption', marker)
     if checkpoint.get('receipt_retry'):
-        d.store('adoption-evidence-retry', _retry_diagnostics(checkpoint))
+        d.store('adoption-evidence-retry', ve.adoption_retry_diagnostics(checkpoint['receipt_retry']))
 
 
 def validate_resumed_evidence(d, marker):
@@ -674,15 +698,60 @@ def validate_resumed_evidence(d, marker):
     gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
     sw = d.load('switch')
     path = lr.no_symlink_components(gitdir, Path(lr.SWITCH_DIR_NAME) / sw['switch_id'] / 'record.json')
-    checkpoint = lr.read_json_file(path)['adoption_resume']
+    stored = lr.read_json_file(path)
+    checkpoint = stored['adoption_resume']
     auth = inspect_record(gitdir)
     require(auth is not None and auth['digest'] == checkpoint['record_digest']
             and marker == checkpoint['marker'] and d.load('adoption-commit') == checkpoint['intent'],
             'switched adoption checkpoint changed')
     retry = sb.optional_artifact(d, 'adoption-evidence-retry')
-    expected = _retry_diagnostics(checkpoint) if checkpoint.get('receipt_retry') else None
+    expected = ve.adoption_retry_diagnostics(checkpoint.get('receipt_retry'))
     require(retry == expected, 'switched adoption evidence retry differs from authorization')
     validate_seeded(d, marker, record=auth, intent=checkpoint['intent'])
+    return stored if expected is not None else None
+
+
+def _retry_receipt_file(gitdir, switch_id):
+    require(isinstance(switch_id, str) and lr.CHILD_ID_RE.fullmatch(switch_id), 'invalid adoption retry switch')
+    return lr.no_symlink_components(gitdir, Path(lr.SWITCH_DIR_NAME) / switch_id / 'retry-receipt.json')
+
+
+def _check_retry_owner(d, marker, *, raw_receipt=None):
+    """Use the linked-run claim as the handoff: only the leaf may deliver a receipt."""
+    switch_input = os.environ.get('INPUTS_SWITCH')
+    if not d.file_for('switch').exists():
+        require(not switch_input and not d.file_for('adoption-evidence-retry').exists(),
+                'missing adoption retry switch authorization')
+        return None
+    gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+    sw = d.load('switch')
+    require(not switch_input or switch_input == sw['switch_id'], 'adoption retry differs from workflow switch input')
+    run = run_identity(d)
+    require(d.load('run') == run, 'adoption retry run marker does not match this artifact directory')
+    run_id = run['run_id']
+    with lr.child_run_lock(d, gitdir):
+        stored = validate_resumed_evidence(d, marker)
+        if stored is None:
+            return
+        received = _retry_receipt_file(gitdir, sw['switch_id'])
+        parent_claim = lr.read_json_file(lr.parent_claim_path(gitdir, lr.SWITCH_DIR_NAME, stored['parent_run_id']),
+                                         label='adoption retry parent claim')
+        require(isinstance(parent_claim, dict) and parent_claim.get('switch_id') == sw['switch_id']
+                and parent_claim.get('token') == stored['token'], 'adoption retry parent claim changed')
+        incoming = lr.read_json_file(received.parent / 'claimed-run.json', label='adoption retry intake claim')
+        require(incoming == run, 'adoption evidence retry intake belongs to a different run or artifact directory')
+        lr.require_unclaimed(gitdir, run_id)
+        if raw_receipt is not None:
+            data = raw_receipt if isinstance(raw_receipt, str) else json.dumps(raw_receipt, sort_keys=True)
+            receipt = {'run_id': run_id, 'digest': hashlib.sha256(data.encode()).hexdigest()}
+            prior = lr.read_json_file(received, required=False, label='adoption retry receipt')
+            if prior is None:
+                from provider_routing import require_adoption_collector_route
+                require_adoption_collector_route(run_id, stored['resolved_route'])
+                lr.publish_claim(received, json.dumps(receipt).encode(),
+                                 already_claimed_message='adoption evidence retry already delivered a receipt')
+            else:
+                require(prior == receipt, 'adoption evidence retry already delivered a different receipt')
 
 
 def verification_route(d):
@@ -692,7 +761,10 @@ def verification_route(d):
     if not selected or marker['final_clean']:
         return 'checks'
     _verify_scope(d, marker, selected)
-    return 'evidence' if _needs_evidence(selected) else 'checks'
+    if _needs_evidence(selected):
+        _check_retry_owner(d, marker)
+        return 'evidence'
+    return 'checks'
 
 def verify(d, raw_receipt=None):
     """Run normal mandatory verification on imported code without asking an implementer to replay it."""
@@ -713,24 +785,30 @@ def verify(d, raw_receipt=None):
     require(expects_evidence == (raw_receipt is not None), 'adoption needs a current evidence receipt before verification')
     if expects_evidence:
         sb.check_blocking_before_stage(d, ctx, stage_prefix='adoption_verified')
-        receipt, skills, handoff = d.stg._work_receipt(d, raw_receipt, scope, base, audit,
-                                                       'modules.adoption_verified', None)
-        try:
-            structured = d.stg._validate_module_evidence(d, ctx, receipt, base, audit)
-        except ve.EvidenceInspectionError:
-            raise  # An unavailable Git inspection is not a rejected model receipt.
-        except ValueError as exc:
+        _check_retry_owner(d, marker, raw_receipt=raw_receipt)
+
+        def reject_content(reason, rejected):
             attempted = d.file_for('adoption-evidence-retry').exists()
             sb.fail_stage(d, prefix='adoption evidence receipt rejected', stage='adoption_verified',
-                          module=scope, base=base, category='missing_input', reason=str(exc),
-                          raw_receipt=receipt, retryable=False,
+                          module=scope, base=base, category='missing_input', reason=reason,
+                          raw_receipt=rejected, retryable=False, optional_evidence_file=True,
+                          checked_adoption={'id': marker['id'], 'audit': audit, 'scope': scope, 'base': base},
                           resume_from='unknown_state' if attempted else 'adoption_evidence',
                           unblock_condition=(
                               'The one evidence retry is exhausted; inspect the last receipt and audit.' if attempted else
                               'Collect fresh evidence once: resume-stage --from adoption_evidence --run RUN_ID '
                               'or use switch-context to choose a different model. Do not resume the rejected receipt.'))
-        if handoff:
-            handoff = sg.handoff(d, receipt, scope, base, audit)
+
+        receipt, skills, handoff = d.stg._work_receipt(d, raw_receipt, scope, base, audit,
+                                                       'modules.adoption_verified', None, reject_content=reject_content)
+        try:
+            structured = d.stg._validate_module_evidence(d, ctx, receipt, base, audit)
+            if handoff:
+                handoff = sg.handoff(d, receipt, scope, base, audit)
+        except ve.EvidenceInspectionError:
+            raise  # An unavailable Git inspection is not a rejected model receipt.
+        except ValueError as exc:
+            reject_content(str(exc), receipt)
     if not existing or expects_evidence:
         stage = 'final_review.adoption_verified' if scope == 'final-plan' else 'modules.adoption_verified'
         d.sd.check_blocking_before_stage(d, ctx, stage_prefix=stage)

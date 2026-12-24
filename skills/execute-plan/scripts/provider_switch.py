@@ -244,19 +244,15 @@ def _inspect_and_verify_switch_token(
 
 def _rollback_switch_claim(d, gitdir, claim_path, switch_dir, *, expected_head=None,
                            expected_wt_digest=None, base_sha=None, artifacts_dir=None,
-                           plan_str=None, rev=None, allow_claimed_rollback=False,
-                           no_child_observed=False, discard_child=False):
-    """Remove claim_path and switch_dir when no child run mutated the checkout.
+                           plan_str=None, rev=None, stopped_child_id=None, release_retry=False):
+    """Remove an unused switch or a specific stopped child's switch from an unchanged checkout.
 
-    no_child_observed means the launch path proved that no child run exists, so the retry
-    dispatch intent has not protected any collected evidence and must not wedge the one retry.
-    discard_child means the child is stopped and its work does not count: it routed to the wrong
-    model or never reached a provider. The checkout must still be unchanged, so it is rechecked here.
+    `release_retry` requires evidence that launch never started or that the stopped child
+    did not deliver a retry receipt. An absent claim is not enough after an uncertain launch.
     """
-    if discard_child:
+    if stopped_child_id is not None:
         require(expected_head is not None and expected_wt_digest is not None,
                 'discarding a switched child requires the expected checkout state')
-        allow_claimed_rollback = True
     if expected_head is not None and expected_wt_digest is not None:
         env_keys = ('ARTIFACTS_DIR', 'INPUTS_PLAN', 'INPUTS_REV')
         saved = {k: os.environ.get(k) for k in env_keys}
@@ -287,13 +283,45 @@ def _rollback_switch_claim(d, gitdir, claim_path, switch_dir, *, expected_head=N
                 else:
                     os.environ[k] = v
     with lr.child_run_lock(d, gitdir):
-        if not (no_child_observed or discard_child) and _retry_dispatch_intent(switch_dir).exists():
-            return False  # A rejected-receipt retry may already have collected evidence.
-        if not allow_claimed_rollback and (switch_dir / 'claimed-run.json').exists():
-            return False
-        claim_path.unlink(missing_ok=True)
-        shutil.rmtree(switch_dir, ignore_errors=True)
+        if not release_retry and _has_retry_dispatch(switch_dir):
+            return False  # Git state cannot tell us whether the read-only collector produced a receipt.
+        if stopped_child_id is not None and (
+                (switch_dir / 'retry-receipt.json').exists()
+                or any(p.exists() or p.is_symlink() for p in (
+                    lr.parent_claim_path(gitdir, kind, stopped_child_id)
+                    for kind in (lr.SWITCH_DIR_NAME, lr.JUMP_DIR_NAME, lr.CONT_DIR_NAME, lr.ADOPTION_DIR_NAME)
+                ))):
+            return False  # Receipt delivery or a linked successor already used this authorization.
+        claimed_path = switch_dir / 'claimed-run.json'
+        if claimed_path.exists() or claimed_path.is_symlink():
+            if stopped_child_id is None:
+                return False
+            claimed = lr.read_json_file(claimed_path, label='switched child authorization')
+            if not isinstance(claimed, dict) or claimed.get('run_id') != stopped_child_id:
+                return False  # A delayed sibling may have won intake instead.
+        claim = lr.read_json_file(claim_path, label='provider switch claim')
+        require(isinstance(claim, dict) and claim.get('switch_id') == switch_dir.name,
+                'provider switch claim no longer matches rollback')
+        retired = lr.retired_switch_dir(gitdir, switch_dir.name)
+        _write_json_atomic(switch_dir / 'rollback.json', claim)
+        # This rename revokes intake and makes a crash before unlink recoverable.
+        switch_dir.rename(retired)
+        _finish_switch_retirement(claim_path, retired)
     return True
+
+
+def _finish_switch_retirement(claim_path, retired):
+    claim_path.unlink(missing_ok=True)
+    shutil.rmtree(retired, ignore_errors=True)
+
+
+def _read_switch_claim(gitdir, claim_path):
+    """Read a live claim, completing a proved retirement under the child-run lock."""
+    claim = lr.read_json_file(claim_path, required=False, label='provider switch claim')
+    if (retired := lr.retired_switch_claim(gitdir, claim)) is not None:
+        _finish_switch_retirement(claim_path, retired)
+        return None
+    return claim
 
 
 def _persist_launch_marker(switch_dir, switch_id, parent_run_id, child_run_id, *, recovered=False):
@@ -318,25 +346,60 @@ def _trim_proc_output(stdout_text, stderr_text, limit=800):
 
 def _rollback_or_mark_launch(
     d, *, gitdir, claim_path, switch_dir, switch_id, parent_run_id, child_run_id,
-    child_terminal, allow_claimed_rollback, expected_head, expected_wt_digest,
-    base_sha, plan_str, rev, artifacts_dir=None, recovered=False, discard_child=False,
+    child_terminal, expected_head, expected_wt_digest, base_sha, plan_str, rev,
+    artifacts_dir=None, recovered=False, discard_reason=None, archon_fn=None,
 ):
     """Roll back switch claim when safe; otherwise persist launch.json so retry locates the same child."""
-    child_claimed = (switch_dir / 'claimed-run.json').exists()
-    if child_terminal and (allow_claimed_rollback or discard_child or not child_claimed):
+    if child_terminal:
+        release_retry = (
+            discard_reason is not None and _has_retry_dispatch(switch_dir)
+            and _retry_stopped_before_receipt(child_run_id, archon_fn, misrouted=discard_reason == 'misrouted')
+        )
         rolled_back = _rollback_switch_claim(
             d, gitdir, claim_path, switch_dir,
             expected_head=expected_head,
             expected_wt_digest=expected_wt_digest,
             base_sha=base_sha,
             artifacts_dir=artifacts_dir,
-            plan_str=plan_str, rev=rev, allow_claimed_rollback=allow_claimed_rollback,
-            discard_child=discard_child,
+            plan_str=plan_str, rev=rev, stopped_child_id=child_run_id if discard_reason else None,
+            release_retry=release_retry,
         )
         if rolled_back:
             return True
     _persist_launch_marker(switch_dir, switch_id, parent_run_id, child_run_id, recovered=recovered)
     return False
+
+
+def _retry_stopped_before_receipt(child_run_id, archon_fn, *, misrouted):
+    """Require the stopped child's own terminal record, not the absence of provider logs."""
+    call_archon = archon if archon_fn is None else archon_fn
+    try:
+        run = call_archon('workflow', 'get', child_run_id, '--verbose')
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
+    if not isinstance(run, dict) or run.get('id') != child_run_id or run.get('status') not in ('failed', 'cancelled'):
+        return False
+    terminal = run.get('terminal_record')
+    if (not isinstance(terminal, dict) or terminal.get('run_id') != child_run_id
+            or terminal.get('status') != run['status'] or not isinstance(terminal.get('nodes'), list)):
+        return False
+    nodes = terminal['nodes']
+    if any(not isinstance(node, dict) or (node.get('node_id') == 'adoption_verified'
+                                          and node.get('state') != 'skipped') for node in nodes):
+        return False
+    collectors = [node for node in nodes if node.get('node_id') == 'adoption_evidence']
+    if any(node.get('state') not in ('failed', 'skipped', 'cancelled') for node in collectors):
+        return False
+    first_failed = terminal.get('first_failed_node')
+    if run['status'] == 'cancelled' and not first_failed and collectors:
+        verifier_skipped = any(node.get('node_id') == 'adoption_verified' and node.get('state') == 'skipped'
+                               for node in nodes)
+        if verifier_skipped and all(node.get('state') == 'skipped' for node in collectors):
+            return True
+    if first_failed in ('intake', 'run_mode', 'adoption_verify_route'):
+        return all(node.get('state') == 'skipped' for node in collectors)
+    # A missing log is not proof that a collector that failed never reached the intended model.
+    return misrouted and first_failed in (None, 'adoption_evidence') and bool(collectors)
 
 
 def _parse_wait_event(wait_stdout):
@@ -380,23 +443,23 @@ def _verify_routing_or_rollback(
             switch_id=switch_id, parent_run_id=parent_run_id,
         )
     except RoutingMismatchError as exc:
-        # A stopped child on the wrong model is discarded even after it claimed the switch or a
-        # rejected-receipt retry: its output never counts, and the parent stays free to switch again.
+        # A wrong route is not proof that a retry never produced a receipt.
         rolled_back = _rollback_or_mark_launch(
             d, gitdir=gitdir, claim_path=claim_path, switch_dir=switch_dir,
             switch_id=switch_id, parent_run_id=parent_run_id, child_run_id=child_run_id,
-            child_terminal=exc.child_terminal, allow_claimed_rollback=True,
+            child_terminal=exc.child_terminal,
             expected_head=expected_head, expected_wt_digest=expected_wt_digest,
             base_sha=base_sha, plan_str=plan_str, rev=rev,
-            artifacts_dir=artifacts_dir, recovered=recovered, discard_child=True,
+            artifacts_dir=artifacts_dir, recovered=recovered, discard_reason='misrouted', archon_fn=archon_fn,
         )
-        if rolled_back:
-            raise RoutingMismatchError(
-                f'{exc}; the switch was rolled back automatically, so the parent run can be switched '
-                'again (fix the provider route or choose another model)',
-                child_terminal=exc.child_terminal,
-            ) from exc
-        raise
+        if not exc.child_terminal:
+            raise
+        detail = (
+            'the switch was rolled back automatically; fix the provider route or choose another model and switch again'
+            if rolled_back else
+            'kept the switch claim because the checkout, child authorization, or evidence state did not permit rollback'
+        )
+        raise RoutingMismatchError(f'{exc}; {detail}', child_terminal=True) from exc
     except ValueError:
         _persist_launch_marker(switch_dir, switch_id, parent_run_id, child_run_id, recovered=recovered)
         raise
@@ -439,18 +502,20 @@ def _finalize_child_verification(
             run_fn=call_run,
             env=env,
         )
-        # Terminal logs are mandatory, so no provider event means no model turn ever ran here.
-        never_reached_provider = (
-            child_terminal and proof.get('status') == 'unverified_no_provider_event'
-            and child_status != 'completed'
+        # An empty log read taken before cancellation can't describe the stopped run.
+        providerless_retry = (
+            child_status in ('failed', 'cancelled')
+            and proof.get('status') in ('unverified_no_provider_event', 'metadata_only_pending_provider_event')
+            and _has_retry_dispatch(switch_dir)
         )
         rolled_back = _rollback_or_mark_launch(
             d, gitdir=gitdir, claim_path=claim_path, switch_dir=switch_dir,
             switch_id=switch_id, parent_run_id=parent_run_id, child_run_id=child_run_id,
-            child_terminal=child_terminal, allow_claimed_rollback=False,
+            child_terminal=child_terminal,
             expected_head=expected_head, expected_wt_digest=expected_wt_digest,
             base_sha=base_sha, plan_str=plan_str, rev=rev,
-            artifacts_dir=artifacts_dir, recovered=recovered, discard_child=never_reached_provider,
+            artifacts_dir=artifacts_dir, recovered=recovered,
+            discard_reason='before_provider' if providerless_retry else None, archon_fn=call_archon,
         )
         detail = _trim_proc_output(stdout_text, stderr_text)
         if not child_terminal:
@@ -624,6 +689,7 @@ def _dispatch_child(d, gitdir, claim_path, switch_dir, switch_id, ctx, state, ru
     """Run the detached Archon launch and return (child, exit code, stdout, stderr), rolling back provably clean failures."""
     runs_dir = state['runs_dir']
     run_kwargs = {'check': False, 'env': env, 'capture_output': True, 'text': True, 'timeout': _ARCHON_LAUNCH_TIMEOUT_SECONDS}
+    retry_dispatch = _has_retry_dispatch(switch_dir)
     try:
         proc = call_run(run_cmd, **run_kwargs)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -640,11 +706,11 @@ def _dispatch_child(d, gitdir, claim_path, switch_dir, switch_id, ctx, state, ru
                 lookup_failed = True
         if located_id is not None:
             _persist_launch_marker(switch_dir, switch_id, ctx['run_id'], located_id, recovered=recovering_pending)
-        elif not lookup_failed:
+        elif not lookup_failed and (not retry_dispatch or isinstance(exc, (FileNotFoundError, PermissionError))):
             claimed = (switch_dir / 'claimed-run.json').exists()
             after_runs = {p.name for p in runs_dir.iterdir()} if runs_dir.is_dir() else set()
             if not claimed and after_runs <= before_runs:
-                _rollback_switch_claim(d, gitdir, claim_path, switch_dir, no_child_observed=True)
+                _rollback_switch_claim(d, gitdir, claim_path, switch_dir, release_retry=True)
         raise
 
     stdout_text = proc.stdout if isinstance(getattr(proc, 'stdout', None), str) else ''
@@ -658,16 +724,28 @@ def _dispatch_child(d, gitdir, claim_path, switch_dir, switch_id, ctx, state, ru
         parent_run_id=ctx['run_id'], verify_parsed=True,
     )
     if child_run_id is None:
-        claimed = (switch_dir / 'claimed-run.json').exists()
-        after_runs = {p.name for p in runs_dir.iterdir()} if runs_dir.is_dir() else set()
-        if not claimed and after_runs <= before_runs:
-            _rollback_switch_claim(d, gitdir, claim_path, switch_dir, no_child_observed=True)
+        # Even a nonzero exit can follow an accepted detached dispatch. Keep the same switch
+        # authorization on receipt retries so a late child and a relaunch must share it.
+        if not retry_dispatch:
+            after_runs = {p.name for p in runs_dir.iterdir()} if runs_dir.is_dir() else set()
+            if after_runs <= before_runs:
+                _rollback_switch_claim(d, gitdir, claim_path, switch_dir)
         detail = _trim_proc_output(stdout_text, stderr_text)
         raise ValueError(
             f'provider switch launch failed to start or locate a child Archon run (exit {returncode})'
             + (f': {detail}' if detail else '')
         )
     return child_run_id, returncode, stdout_text, stderr_text
+
+
+def _retry_intake_owner(switch_dir, parent_id):
+    claim = lr.read_json_file(switch_dir / 'claimed-run.json', required=False, label='retry intake claim')
+    if claim is None:
+        return None
+    require(isinstance(claim, dict) and isinstance(claim.get('run_id'), str), 'invalid retry intake claim')
+    owner = validate_run_uuid(claim['run_id'])
+    require(owner != parent_id, 'retry intake claim names its parent')
+    return owner
 
 
 def _verify_and_wait_switch(
@@ -686,16 +764,34 @@ def _verify_and_wait_switch(
     rev = ctx['rev']
     artifacts_dir = state['parent_artifacts']
 
+    def _follow_intake_claim():
+        nonlocal child_run_id, returncode, stdout_text, stderr_text
+        if not ctx.get('adoption_evidence_retry'):
+            return False
+        owner = _retry_intake_owner(switch_dir, ctx['run_id'])
+        if owner is None:
+            return False
+        changed = owner != child_run_id or returncode != 0
+        if changed:
+            child_run_id, returncode, stdout_text, stderr_text = owner, 0, '', ''
+        return changed
+
     def _check_early_proof():
-        return _verify_routing_or_rollback(
-            d, gitdir=gitdir, claim_path=claim_path, switch_dir=switch_dir,
-            switch_id=switch_id, parent_run_id=ctx['run_id'], child_run_id=child_run_id,
-            expected_route=expected_route, old_route=old_route,
-            expected_head=expected_head, expected_wt_digest=expected_wt_digest,
-            base_sha=base_sha, plan_str=plan_str, rev=rev,
-            artifacts_dir=artifacts_dir, recovered=recovering_pending,
-            archon_fn=call_archon, logs_fn=logs_fn, run_fn=call_run, env=env,
-        )
+        while True:
+            _follow_intake_claim()
+            try:
+                return _verify_routing_or_rollback(
+                    d, gitdir=gitdir, claim_path=claim_path, switch_dir=switch_dir,
+                    switch_id=switch_id, parent_run_id=ctx['run_id'], child_run_id=child_run_id,
+                    expected_route=expected_route, old_route=old_route,
+                    expected_head=expected_head, expected_wt_digest=expected_wt_digest,
+                    base_sha=base_sha, plan_str=plan_str, rev=rev,
+                    artifacts_dir=artifacts_dir, recovered=recovering_pending,
+                    archon_fn=call_archon, logs_fn=logs_fn, run_fn=call_run, env=env,
+                )
+            except ValueError:
+                if not _follow_intake_claim():
+                    raise
 
     wait_returncode = None
     wait_stdout = ''
@@ -717,17 +813,25 @@ def _verify_and_wait_switch(
             if remaining <= 0:
                 break
             time.sleep(min(max(0.0, float(poll_interval)), remaining))
-    else:
+
+    def _wait_foreground():
+        nonlocal wait_returncode, wait_stdout, wait_stderr, precomputed_proof
         step_sec = max(1, int(fg_wait_step))
         while True:
             early_proof = _check_early_proof()
-            if returncode != 0 or early_proof.get('child_status') not in _ACTIVE_CHILD_STATUSES:
+            if _follow_intake_claim():
+                continue
+            # A retry's detached command may have lost its acknowledgement after accepting the launch.
+            cli_failed = returncode != 0 and not ctx.get('adoption_evidence_retry')
+            if cli_failed or early_proof.get('child_status') not in _ACTIVE_CHILD_STATUSES:
                 precomputed_proof = early_proof
                 break
             _persist_launch_marker(switch_dir, switch_id, ctx['run_id'], child_run_id, recovered=recovering_pending)
             if early_proof.get('verified'):
                 wait_cmd = ['archon', 'workflow', 'wait', child_run_id, '--json']
                 wait_proc = call_run(wait_cmd, check=False, env=env, capture_output=True, text=True)
+                if _follow_intake_claim():
+                    continue
                 wait_returncode = getattr(wait_proc, 'returncode', 0)
                 wait_stdout = wait_proc.stdout if isinstance(getattr(wait_proc, 'stdout', None), str) else ''
                 wait_stderr = wait_proc.stderr if isinstance(getattr(wait_proc, 'stderr', None), str) else ''
@@ -735,6 +839,8 @@ def _verify_and_wait_switch(
                 break
             wait_cmd = ['archon', 'workflow', 'wait', child_run_id, '--json', '--timeout', str(step_sec)]
             wait_proc = call_run(wait_cmd, check=False, env=env, capture_output=True, text=True, timeout=step_sec + 30)
+            if _follow_intake_claim():
+                continue
             w_rc = getattr(wait_proc, 'returncode', 0)
             w_stdout = wait_proc.stdout if isinstance(getattr(wait_proc, 'stdout', None), str) else ''
             w_event = _parse_wait_event(w_stdout)
@@ -752,26 +858,48 @@ def _verify_and_wait_switch(
             precomputed_proof = None
             break
 
-    comb_stdout = wait_stdout or stdout_text
-    comb_stderr = wait_stderr or stderr_text
+    if not detached:
+        _wait_foreground()
+    while True:
+        if _follow_intake_claim():
+            precomputed_proof = wait_returncode = None
+            wait_stdout = wait_stderr = ''
+            if not detached:
+                _wait_foreground()
+        comb_stdout = wait_stdout or stdout_text
+        comb_stderr = wait_stderr or stderr_text
+        try:
+            proof = _finalize_child_verification(
+                d, gitdir=gitdir, claim_path=claim_path, switch_dir=switch_dir, switch_id=switch_id,
+                parent_run_id=ctx['run_id'], child_run_id=child_run_id,
+                expected_route=expected_route, old_route=old_route,
+                expected_head=expected_head, expected_wt_digest=expected_wt_digest,
+                base_sha=base_sha, plan_str=plan_str, rev=rev,
+                artifacts_dir=artifacts_dir, detached=detached, recovered=recovering_pending,
+                launch_ok=(returncode == 0 or bool(ctx.get('adoption_evidence_retry'))),
+                stdout_text=comb_stdout, stderr_text=comb_stderr,
+                archon_fn=call_archon, logs_fn=logs_fn, run_fn=call_run, env=env,
+                precomputed_proof=precomputed_proof,
+            )
+        except ValueError:
+            if not _follow_intake_claim():
+                raise
+        else:
+            if not _follow_intake_claim():
+                break
+        precomputed_proof = wait_returncode = None
+        wait_stdout = wait_stderr = ''
+        if not detached:
+            _wait_foreground()
     wait_event = _parse_wait_event(wait_stdout)
-    wait_ok = not detached and returncode == 0 and wait_returncode in (None, 0)
-    proof = _finalize_child_verification(
-        d, gitdir=gitdir, claim_path=claim_path, switch_dir=switch_dir, switch_id=switch_id,
-        parent_run_id=ctx['run_id'], child_run_id=child_run_id,
-        expected_route=expected_route, old_route=old_route,
-        expected_head=expected_head, expected_wt_digest=expected_wt_digest,
-        base_sha=base_sha, plan_str=plan_str, rev=rev,
-        artifacts_dir=artifacts_dir, detached=detached, recovered=recovering_pending,
-        launch_ok=(returncode == 0),
-        stdout_text=comb_stdout, stderr_text=comb_stderr,
-        archon_fn=call_archon, logs_fn=logs_fn, run_fn=call_run, env=env,
-        precomputed_proof=precomputed_proof,
-    )
+    child_status = proof.get('child_status')
+    # The exact child's Archon state outranks the launcher acknowledgement once that child is found.
+    acknowledged = returncode == 0 or (ctx.get('adoption_evidence_retry') and child_status in _NON_TERMINAL_CHILD_STATUSES)
+    wait_ok = not detached and acknowledged and wait_returncode in (None, 0)
     print(f'Child run: {child_run_id}', flush=True)
     print(f'Watcher re-attach: watch-run --run {child_run_id}', flush=True)
 
-    if returncode != 0:
+    if not acknowledged:
         detail = _trim_proc_output(comb_stdout, comb_stderr)
         raise ValueError(
             f'switched child run {child_run_id} exited with code {returncode} '
@@ -787,7 +915,6 @@ def _verify_and_wait_switch(
             f'`archon workflow abandon {child_run_id}` or `archon workflow resume {child_run_id}`'
             + (f' [{detail}]' if detail else '')
         )
-    child_status = proof.get('child_status')
     if not detached and child_status in ('failed', 'cancelled'):
         detail = _trim_proc_output(comb_stdout, comb_stderr)
         raise ValueError(
@@ -866,8 +993,8 @@ def execute_switch(
     with lr.child_run_lock(d, gitdir, SWITCH_DIR_NAME) as root:
         launch_lock_path = _parent_launch_lock_path(gitdir, args.run)
         existing_claim_path = lr.parent_claim_path(gitdir, SWITCH_DIR_NAME, args.run)
-        if existing_claim_path.exists() or existing_claim_path.is_symlink():
-            existing = lr.read_json_file(existing_claim_path, required=True, label='provider switch claim')
+        existing = _read_switch_claim(gitdir, existing_claim_path)
+        if existing is not None:
             existing_id = existing.get('switch_id') if isinstance(existing, dict) else None
             existing_token = existing.get('token') if isinstance(existing, dict) else None
             if existing_token != args.context or not isinstance(existing_id, str) or not lr.CHILD_ID_RE.fullmatch(existing_id):
@@ -931,6 +1058,26 @@ def execute_switch(
     detached = bool(getattr(args, 'detach', False))
     try:
         if existing_child_id is not None:
+            retry_reason = (stored_rec.get('adoption_resume') or {}).get('receipt_retry')
+            if retry_reason:
+                route = {name: stored_rec[f'{name}_route'] for name in ('old', 'requested', 'resolved')}
+                ctx = {
+                    'run_id': args.run, 'head': stored_rec['head'], 'base': stored_rec['base'],
+                    'plan': stored_rec['plan'], 'rev': stored_rec['rev'],
+                    'worktree_state': {'worktree_digest': stored_rec['worktree_digest']},
+                    'route': route, 'adoption_evidence_retry': retry_reason,
+                    'resume_plan': {key: stored_rec[key] for key in (
+                        'resume_mode', 'first_unfinished_stage', 'active_scope', 'remaining_rounds')},
+                    'evidence_reuse': stored_rec['evidence_reuse'], 'peer_eligibility': stored_rec['peer_eligibility'],
+                }
+                result = _verify_and_wait_switch(
+                    d, gitdir, claim_path, switch_dir, switch_id, ctx,
+                    {'parent_artifacts': stored_rec.get('parent_artifacts')}, (existing_child_id, 0, '', ''),
+                    detached=detached, recovering_pending=True, env=env,
+                    call_archon=call_archon, call_run=call_run, logs_fn=logs_fn,
+                    poll_timeout=poll_timeout, poll_interval=poll_interval, fg_wait_step=fg_wait_step,
+                )
+                return {**result, 'recovered_existing_child': True}
             proof = _finalize_child_verification(
                 d, gitdir=gitdir, claim_path=claim_path, switch_dir=switch_dir, switch_id=switch_id,
                 parent_run_id=args.run, child_run_id=existing_child_id,
@@ -1006,8 +1153,10 @@ def seed_switch(d, plan, rev, switch_id):
     identity = run_identity(d)
     d.store('run', identity)
 
-    d.claim_run_authorization(switch_dir / 'claimed-run.json',
-                              'provider switch authorization belongs to a different run')
+    with lr.child_run_lock(d, gitdir):
+        require((switch_dir / 'record.json').is_file(), 'provider switch authorization was retired')
+        d.claim_run_authorization(switch_dir / 'claimed-run.json',
+                                  'provider switch authorization belongs to a different run')
 
     if not d.file_for('switch').exists():
         if checkpoint := record.get('adoption_resume'):
@@ -1076,15 +1225,23 @@ def _retry_dispatch_intent(switch_dir):
     return lr.no_symlink_components(switch_dir, Path('adoption-retry-dispatch.json'))
 
 
+def _stale_retry_dispatch(switch_dir):
+    return lr.no_symlink_components(switch_dir, Path('adoption-retry-dispatch.stale.json'))
+
+
+def _has_retry_dispatch(switch_dir):
+    # Older drivers renamed the intent before recording the next attempt; that archive also guards rollback.
+    return _retry_dispatch_intent(switch_dir).exists() or _stale_retry_dispatch(switch_dir).exists()
+
+
 def _resolve_retry_dispatch_intent(intent, switch_dir, switch_id, parent_run_id, project_id, runs_dir,
                                    call_archon, *, grace=None, poll=None, sleep_fn=time.sleep,
                                    now_fn=time.time):
-    """Return the child an earlier retry dispatch created, or retire the intent once none can appear.
+    """Find an earlier child or archive the dispatch so the caller can relaunch the same switch.
 
-    The caller holds the switch launch lock, so no other driver is launching. A delayed child from the
-    earlier dispatch gets the grace period to show up; after that the intent is retired and the same
-    switch is relaunched. Even a child that appears later cannot collect a second receipt: every child
-    of this switch must consume the single-use claimed-run.json authorization at intake.
+    Keep the active intent until the new one is published: a crash in between must not leave a
+    late child without retry protection. Every child of this switch competes for the same atomic
+    claimed-run.json authorization at intake.
     """
     grace = _RETRY_DISPATCH_GRACE_SECONDS if grace is None else grace
     poll = _RETRY_DISPATCH_POLL_SECONDS if poll is None else poll
@@ -1113,15 +1270,16 @@ def _resolve_retry_dispatch_intent(intent, switch_dir, switch_id, parent_run_id,
                   f'waiting up to {int(remaining + 0.999)}s before relaunching', flush=True)
             announced = True
         sleep_fn(min(poll, remaining))
-    os.replace(intent, lr.no_symlink_components(switch_dir, Path('adoption-retry-dispatch.stale.json')))
-    print('Earlier adoption evidence retry dispatch never started a child run; relaunching it', flush=True)
+    _write_json_atomic(_stale_retry_dispatch(switch_dir), doc)
+    print('No child was found for the earlier adoption evidence retry dispatch; relaunching it', flush=True)
     return None
 
 
 def _existing_same_route_retry(d, run_id):
     require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
     gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
-    claim = lr.read_json_file(lr.parent_claim_path(gitdir, SWITCH_DIR_NAME, run_id), required=False)
+    with lr.child_run_lock(d, gitdir):
+        claim = _read_switch_claim(gitdir, lr.parent_claim_path(gitdir, SWITCH_DIR_NAME, run_id))
     if claim is None:
         return None
     sid = claim.get('switch_id', '')

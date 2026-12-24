@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 
-from acceptance_cli import REV_RE, absolute, archon, require
+from acceptance_cli import REV_RE, absolute, archon, require, validate_run_uuid
 import plan_modules as pm
 import workflow_config as wc
 
@@ -230,6 +230,48 @@ def parent_claim_path(gitdir, dir_name, parent_run_id):
     return by_parent / f'{parent_run_id}.json'
 
 
+def retired_switch_dir(gitdir, switch_id):
+    require(isinstance(switch_id, str) and CHILD_ID_RE.fullmatch(switch_id), 'invalid provider switch claim')
+    return no_symlink_components(gitdir, Path(SWITCH_DIR_NAME) / f'{switch_id}.retired')
+
+
+def retired_switch_claim(gitdir, claim):
+    """Only an exact, atomically retired switch can stop blocking its parent."""
+    sid = claim.get('switch_id') if isinstance(claim, dict) else None
+    if not isinstance(sid, str) or not CHILD_ID_RE.fullmatch(sid):
+        return None
+    retired = retired_switch_dir(gitdir, sid)
+    return retired if read_json_file(retired / 'rollback.json', required=False) == claim else None
+
+
+def pending_adoption_retry(gitdir, parent_run_id):
+    """Expose the existing dispatch without disclosing its token or changing it."""
+    try:
+        validate_run_uuid(parent_run_id if isinstance(parent_run_id, str) else '')
+    except ValueError:
+        return None
+    path = parent_claim_path(gitdir, SWITCH_DIR_NAME, parent_run_id)
+    claim = read_json_file(path, required=False, label='provider switch claim')
+    if not isinstance(claim, dict) or retired_switch_claim(gitdir, claim) is not None:
+        return None
+    sid = claim.get('switch_id')
+    if not isinstance(sid, str) or not CHILD_ID_RE.fullmatch(sid):
+        return None
+    switch_dir = no_symlink_components(gitdir, Path(SWITCH_DIR_NAME) / sid)
+    record = read_json_file(switch_dir / 'record.json', required=False, label='provider switch record')
+    if not (isinstance(record, dict) and record.get('parent_run_id') == parent_run_id
+            and record.get('switch_id') == sid and record.get('token') == claim.get('token')
+            and (record.get('adoption_resume') or {}).get('receipt_retry')):
+        return None
+    intake = read_json_file(switch_dir / 'claimed-run.json', required=False, label='retry intake claim')
+    child = intake.get('run_id') if isinstance(intake, dict) else None
+    try:
+        child = validate_run_uuid(child if isinstance(child, str) else '')
+    except ValueError:
+        child = None
+    return {'switch_id': sid, 'child_run_id': child if child != parent_run_id else None}
+
+
 def require_unclaimed(gitdir, parent_run_id, *, ignore_switch_id=None):
     for dir_name, kind_label, id_key, child_noun in (
         (JUMP_DIR_NAME, 'stage jump', 'jump_id', 'child run'),
@@ -241,7 +283,8 @@ def require_unclaimed(gitdir, parent_run_id, *, ignore_switch_id=None):
         if claim.exists() or claim.is_symlink():
             existing = read_json_file(claim, required=True, label=f'{kind_label} claim')
             cid = existing.get(id_key, 'unknown') if isinstance(existing, dict) else 'unknown'
-            if dir_name == SWITCH_DIR_NAME and ignore_switch_id is not None and cid == ignore_switch_id:
+            if dir_name == SWITCH_DIR_NAME and (cid == ignore_switch_id and ignore_switch_id is not None
+                                                 or retired_switch_claim(gitdir, existing) is not None):
                 continue
             raise ValueError(
                 f'run {parent_run_id} already has a {kind_label} ({cid}); inspect that {child_noun} instead'
@@ -423,8 +466,8 @@ def validate_parent_chain(gitdir, parent_home, artifacts, parent_kind, parent_ch
         require(read_artifact(artifacts, 'adoption') == checkpoint['marker']
                 and read_artifact(artifacts, 'adoption-commit') == checkpoint['intent'],
                 'switched adoption checkpoint disagrees with lineage')
-        from adoption_run import _retry_diagnostics
-        expected = _retry_diagnostics(checkpoint) if checkpoint.get('receipt_retry') else None
+        from verification_evidence import adoption_retry_diagnostics
+        expected = adoption_retry_diagnostics(checkpoint.get('receipt_retry'))
         require(read_artifact(artifacts, 'adoption-evidence-retry', required=False) == expected,
                 'switched adoption evidence retry differs from lineage')
     validate_limits_dict(stored['original_limits'], label=f'{parent_kind} metadata')
