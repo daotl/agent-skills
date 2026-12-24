@@ -245,12 +245,18 @@ def _inspect_and_verify_switch_token(
 def _rollback_switch_claim(d, gitdir, claim_path, switch_dir, *, expected_head=None,
                            expected_wt_digest=None, base_sha=None, artifacts_dir=None,
                            plan_str=None, rev=None, allow_claimed_rollback=False,
-                           no_child_observed=False):
+                           no_child_observed=False, discard_child=False):
     """Remove claim_path and switch_dir when no child run mutated the checkout.
 
     no_child_observed means the launch path proved that no child run exists, so the retry
     dispatch intent has not protected any collected evidence and must not wedge the one retry.
+    discard_child means the child is stopped and its work does not count: it routed to the wrong
+    model or never reached a provider. The checkout must still be unchanged, so it is rechecked here.
     """
+    if discard_child:
+        require(expected_head is not None and expected_wt_digest is not None,
+                'discarding a switched child requires the expected checkout state')
+        allow_claimed_rollback = True
     if expected_head is not None and expected_wt_digest is not None:
         env_keys = ('ARTIFACTS_DIR', 'INPUTS_PLAN', 'INPUTS_REV')
         saved = {k: os.environ.get(k) for k in env_keys}
@@ -281,7 +287,7 @@ def _rollback_switch_claim(d, gitdir, claim_path, switch_dir, *, expected_head=N
                 else:
                     os.environ[k] = v
     with lr.child_run_lock(d, gitdir):
-        if not no_child_observed and _retry_dispatch_intent(switch_dir).exists():
+        if not (no_child_observed or discard_child) and _retry_dispatch_intent(switch_dir).exists():
             return False  # A rejected-receipt retry may already have collected evidence.
         if not allow_claimed_rollback and (switch_dir / 'claimed-run.json').exists():
             return False
@@ -313,11 +319,11 @@ def _trim_proc_output(stdout_text, stderr_text, limit=800):
 def _rollback_or_mark_launch(
     d, *, gitdir, claim_path, switch_dir, switch_id, parent_run_id, child_run_id,
     child_terminal, allow_claimed_rollback, expected_head, expected_wt_digest,
-    base_sha, plan_str, rev, artifacts_dir=None, recovered=False,
+    base_sha, plan_str, rev, artifacts_dir=None, recovered=False, discard_child=False,
 ):
     """Roll back switch claim when safe; otherwise persist launch.json so retry locates the same child."""
     child_claimed = (switch_dir / 'claimed-run.json').exists()
-    if child_terminal and (allow_claimed_rollback or not child_claimed):
+    if child_terminal and (allow_claimed_rollback or discard_child or not child_claimed):
         rolled_back = _rollback_switch_claim(
             d, gitdir, claim_path, switch_dir,
             expected_head=expected_head,
@@ -325,6 +331,7 @@ def _rollback_or_mark_launch(
             base_sha=base_sha,
             artifacts_dir=artifacts_dir,
             plan_str=plan_str, rev=rev, allow_claimed_rollback=allow_claimed_rollback,
+            discard_child=discard_child,
         )
         if rolled_back:
             return True
@@ -373,14 +380,22 @@ def _verify_routing_or_rollback(
             switch_id=switch_id, parent_run_id=parent_run_id,
         )
     except RoutingMismatchError as exc:
-        _rollback_or_mark_launch(
+        # A stopped child on the wrong model is discarded even after it claimed the switch or a
+        # rejected-receipt retry: its output never counts, and the parent stays free to switch again.
+        rolled_back = _rollback_or_mark_launch(
             d, gitdir=gitdir, claim_path=claim_path, switch_dir=switch_dir,
             switch_id=switch_id, parent_run_id=parent_run_id, child_run_id=child_run_id,
             child_terminal=exc.child_terminal, allow_claimed_rollback=True,
             expected_head=expected_head, expected_wt_digest=expected_wt_digest,
             base_sha=base_sha, plan_str=plan_str, rev=rev,
-            artifacts_dir=artifacts_dir, recovered=recovered,
+            artifacts_dir=artifacts_dir, recovered=recovered, discard_child=True,
         )
+        if rolled_back:
+            raise RoutingMismatchError(
+                f'{exc}; the switch was rolled back automatically, so the parent run can be switched '
+                'again (fix the provider route or choose another model)',
+                child_terminal=exc.child_terminal,
+            ) from exc
         raise
     except ValueError:
         _persist_launch_marker(switch_dir, switch_id, parent_run_id, child_run_id, recovered=recovered)
@@ -424,19 +439,26 @@ def _finalize_child_verification(
             run_fn=call_run,
             env=env,
         )
+        # Terminal logs are mandatory, so no provider event means no model turn ever ran here.
+        never_reached_provider = (
+            child_terminal and proof.get('status') == 'unverified_no_provider_event'
+            and child_status != 'completed'
+        )
         rolled_back = _rollback_or_mark_launch(
             d, gitdir=gitdir, claim_path=claim_path, switch_dir=switch_dir,
             switch_id=switch_id, parent_run_id=parent_run_id, child_run_id=child_run_id,
             child_terminal=child_terminal, allow_claimed_rollback=False,
             expected_head=expected_head, expected_wt_digest=expected_wt_digest,
             base_sha=base_sha, plan_str=plan_str, rev=rev,
-            artifacts_dir=artifacts_dir, recovered=recovered,
+            artifacts_dir=artifacts_dir, recovered=recovered, discard_child=never_reached_provider,
         )
         detail = _trim_proc_output(stdout_text, stderr_text)
         if not child_terminal:
             term_note = '; child could not be confirmed stopped so single-writer claim was retained'
         elif not rolled_back and (switch_dir / 'claimed-run.json').exists():
             term_note = '; child already claimed switch runtime so claim and pinned runtime were preserved'
+        elif rolled_back:
+            term_note = '; the switch was rolled back automatically, so the parent run can be switched again'
         else:
             term_note = ''
         raise ValueError(

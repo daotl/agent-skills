@@ -133,6 +133,69 @@ class AdoptionReplayTest(unittest.TestCase):
         self.assertFalse(claim.exists())
         self.assertFalse(switch_dir.exists())
 
+    def test_misrouted_retry_child_is_discarded_only_when_the_checkout_is_unchanged(self):
+        self._replay()
+        d.init()
+        from provider_switch import _retry_dispatch_intent, _rollback_switch_claim
+        import linked_run as lr
+        run = d.load('run')
+        gitdir = Path(run['git_dir'])
+        sid = 'd' * 24
+        switch_dir = gitdir / lr.SWITCH_DIR_NAME / sid
+        claim = lr.parent_claim_path(gitdir, lr.SWITCH_DIR_NAME, run['run_id'])
+
+        def stage():
+            switch_dir.mkdir(parents=True, exist_ok=True)
+            claim.parent.mkdir(parents=True, exist_ok=True)
+            claim.write_text(json.dumps({'switch_id': sid}))
+            (switch_dir / 'claimed-run.json').write_text(json.dumps({'run_id': '7' * 8 + '-7777-4777-8777-' + '7' * 12}))
+            _retry_dispatch_intent(switch_dir).write_text(json.dumps({'switch_id': sid, 'parent_run_id': run['run_id']}))
+
+        digest = d.sd.worktree_digest(d, d.sd.observe_git_state(d, base=self.base))
+        state = dict(expected_head=d.head(), base_sha=self.base, artifacts_dir=run['artifacts_dir'],
+                     plan_str=str(self.plan), rev=run['rev'])
+        stage()
+        # A changed checkout keeps the claim even for a discarded child: its edits need inspection.
+        self.assertFalse(_rollback_switch_claim(d, gitdir, claim, switch_dir, expected_wt_digest='0' * 64,
+                                                discard_child=True, **state))
+        self.assertTrue(claim.exists() and _retry_dispatch_intent(switch_dir).exists())
+        with self.assertRaisesRegex(ValueError, 'expected checkout state'):
+            _rollback_switch_claim(d, gitdir, claim, switch_dir, discard_child=True)
+        # Stopped on the wrong model with the checkout untouched: claim, runtime and intent are cleared
+        # so the one retry can run again on the intended route without manual cleanup.
+        self.assertTrue(_rollback_switch_claim(d, gitdir, claim, switch_dir, expected_wt_digest=digest,
+                                               discard_child=True, **state))
+        self.assertFalse(claim.exists())
+        self.assertFalse(switch_dir.exists())
+        self.assertFalse(d.file_for('adoption-evidence-retry').exists())
+
+        # Finalization discards a stopped child that never reached a provider, but keeps one whose
+        # model turn started: that child is the retry, and a quota stop continues via switch-context.
+        import provider_switch as ps
+        child = '7' * 8 + '-7777-4777-8777-' + '7' * 12
+        common = dict(gitdir=gitdir, claim_path=claim, switch_dir=switch_dir, switch_id=sid,
+                      parent_run_id=run['run_id'], child_run_id=child,
+                      expected_route={'provider': 'pi', 'model': 'b'}, old_route={'provider': 'pi', 'model': 'a'},
+                      expected_head=state['expected_head'], expected_wt_digest=digest, base_sha=self.base,
+                      plan_str=state['plan_str'], rev=state['rev'], artifacts_dir=run['artifacts_dir'],
+                      detached=True, archon_fn=lambda *_: {}, run_fn=lambda *a, **k: None)
+        stage()
+        with self.assertRaisesRegex(ValueError, 'quota') as kept:
+            ps._finalize_child_verification(d, **common, stderr_text='quota', precomputed_proof={
+                'verified': False, 'status': 'provider_event_failed', 'child_status': 'failed'})
+        self.assertIn('claim and pinned runtime were preserved', str(kept.exception))
+        self.assertTrue(claim.exists() and _retry_dispatch_intent(switch_dir).exists())
+        with self.assertRaisesRegex(ValueError, 'rolled back automatically'):
+            ps._finalize_child_verification(d, **common, precomputed_proof={
+                'verified': False, 'status': 'unverified_no_provider_event', 'child_status': 'failed'})
+        self.assertFalse(claim.exists())
+        self.assertFalse(switch_dir.exists())
+        stage()
+        with self.assertRaisesRegex(ValueError, 'preserved'):
+            ps._finalize_child_verification(d, **common, precomputed_proof={
+                'verified': False, 'status': 'unverified_no_provider_event', 'child_status': 'completed'})
+        self.assertTrue(claim.exists())
+
     def test_same_route_retry_reuses_pending_claim_token(self):
         self._replay()
         d.init()
