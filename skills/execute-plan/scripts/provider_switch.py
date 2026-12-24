@@ -239,8 +239,13 @@ def _inspect_and_verify_switch_token(
 
 def _rollback_switch_claim(d, gitdir, claim_path, switch_dir, *, expected_head=None,
                            expected_wt_digest=None, base_sha=None, artifacts_dir=None,
-                           plan_str=None, rev=None, allow_claimed_rollback=False):
-    """Remove claim_path and switch_dir when no child run mutated the checkout."""
+                           plan_str=None, rev=None, allow_claimed_rollback=False,
+                           no_child_observed=False):
+    """Remove claim_path and switch_dir when no child run mutated the checkout.
+
+    no_child_observed means the launch path proved that no child run exists, so the retry
+    dispatch intent has not protected any collected evidence and must not wedge the one retry.
+    """
     if expected_head is not None and expected_wt_digest is not None:
         env_keys = ('ARTIFACTS_DIR', 'INPUTS_PLAN', 'INPUTS_REV')
         saved = {k: os.environ.get(k) for k in env_keys}
@@ -271,7 +276,7 @@ def _rollback_switch_claim(d, gitdir, claim_path, switch_dir, *, expected_head=N
                 else:
                     os.environ[k] = v
     with lr.child_run_lock(d, gitdir):
-        if _retry_dispatch_intent(switch_dir).exists():
+        if not no_child_observed and _retry_dispatch_intent(switch_dir).exists():
             return False  # A rejected-receipt retry may already have collected evidence.
         if not allow_claimed_rollback and (switch_dir / 'claimed-run.json').exists():
             return False
@@ -562,7 +567,12 @@ def _launch_and_verify_switch(
     if ctx.get('adoption_evidence_retry'):
         intent = _retry_dispatch_intent(switch_dir)
         require(not intent.exists(),
-                'adoption evidence retry may already have started; inspect the linked run, no redispatch')
+                'adoption evidence retry may already have started; no automatic redispatch. '
+                f'switch_id={switch_id} claim_path={claim_path} switch_dir={switch_dir} intent={intent}. '
+                'Verify manually that no Archon child run was created for this switch '
+                '(archon workflow run list / the project runs directory). Inspect and resume the linked '
+                'run if one exists; only when you have confirmed none exists, remove the claim and the '
+                'switch_dir above, then rerun resume-stage --from adoption_evidence')
         _write_json_atomic(intent, {'switch_id': switch_id, 'parent_run_id': ctx['run_id']})
     run_kwargs = {'check': False, 'env': env, 'capture_output': True, 'text': True, 'timeout': 60}
     try:
@@ -585,7 +595,7 @@ def _launch_and_verify_switch(
             claimed = (switch_dir / 'claimed-run.json').exists()
             after_runs = {p.name for p in runs_dir.iterdir()} if runs_dir.is_dir() else set()
             if not claimed and after_runs <= before_runs:
-                _rollback_switch_claim(d, gitdir, claim_path, switch_dir)
+                _rollback_switch_claim(d, gitdir, claim_path, switch_dir, no_child_observed=True)
         raise
 
     stdout_text = proc.stdout if isinstance(getattr(proc, 'stdout', None), str) else ''
@@ -602,7 +612,7 @@ def _launch_and_verify_switch(
         claimed = (switch_dir / 'claimed-run.json').exists()
         after_runs = {p.name for p in runs_dir.iterdir()} if runs_dir.is_dir() else set()
         if not claimed and after_runs <= before_runs:
-            _rollback_switch_claim(d, gitdir, claim_path, switch_dir)
+            _rollback_switch_claim(d, gitdir, claim_path, switch_dir, no_child_observed=True)
         detail = _trim_proc_output(stdout_text, stderr_text)
         raise ValueError(
             f'provider switch launch failed to start or locate a child Archon run (exit {returncode})'

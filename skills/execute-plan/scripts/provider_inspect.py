@@ -897,7 +897,7 @@ def inspect_switch(
                  if stop_diag['category'] == 'invalid_response' else None)
         adoption_resume = inspect_evidence_switch(d, artifacts, stop_diag, retry=retry)
         if same_route_retry:
-            require(adoption_resume and adoption_resume.get('receipt_retry'),
+            require(retry is not None and adoption_resume and adoption_resume.get('receipt_retry'),
                     'expected a stopped adoption with a rejected evidence receipt')
             require(old_route.get('provider') and old_route.get('model'),
                     'old provider route is not known; use switch-context with an explicit provider and model')

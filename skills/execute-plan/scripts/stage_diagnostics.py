@@ -227,8 +227,9 @@ def _stage_status(d):
     first_unverified = determine_resume_from(d, stage_hint, observed, category=category_hint)
     adoption = optional_artifact(d, 'adoption') or optional_artifact(d, 'adoption-baseline')
     if adoption and not d.file_for('adoption-verified').exists() and observed['head'] == adoption['audit']:
-        first_unverified = ('adoption_evidence' if (active_blocker or {}).get('stage') == 'adoption_verified'
-                            else adoption['next_stage'])
+        rejected = active_blocker if (active_blocker or {}).get('stage') == 'adoption_verified' else None
+        # A spent evidence retry records resume_from='unknown_state'; do not point agents at the used retry.
+        first_unverified = (rejected.get('resume_from') or adoption['next_stage']) if rejected else adoption['next_stage']
     status = {
         'schema_version': SCHEMA_VERSION,
         'plan_review_completed': plan_review_done(d),
@@ -522,7 +523,7 @@ def prepare_stage_resume(d, *, resume_from=None, note=None, rework_by=None):
     scope_ctx = active_scope(d)
     blocker = d.load('stage-blocker') if d.file_for('stage-blocker').exists() else None
     if (blocker or {}).get('stage') == 'adoption_verified' and (blocker or {}).get('category') == 'missing_input':
-        raise ValueError(blocker['unblock_condition'])
+        raise ValueError(blocker.get('unblock_condition') or blocker.get('reason') or 'adoption evidence receipt rejected')
     stage_hint = blocker['stage'] if isinstance(blocker, dict) else ('modules.implement' if scope_ctx else 'size_modules')
     cat_hint = blocker['category'] if isinstance(blocker, dict) else None
 

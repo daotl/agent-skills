@@ -125,6 +125,11 @@ class AdoptionReplayTest(unittest.TestCase):
         self.assertFalse(_rollback_switch_claim(d, gitdir, claim, switch_dir, allow_claimed_rollback=True))
         self.assertTrue(claim.exists())
         self.assertTrue(switch_dir.exists())
+        # A launch that provably created no child must not leave the one retry wedged behind the intent.
+        self.assertTrue(_rollback_switch_claim(d, gitdir, claim, switch_dir, allow_claimed_rollback=True,
+                                               no_child_observed=True))
+        self.assertFalse(claim.exists())
+        self.assertFalse(switch_dir.exists())
 
     def test_same_route_retry_reuses_pending_claim_token(self):
         self._replay()
@@ -164,6 +169,190 @@ class AdoptionReplayTest(unittest.TestCase):
                          {'reason': error, 'blocker': None})
         self.assertIsNone(adoption.receipt_rejection(root, node, error, {'nodes': [failed]}))
         self.assertIsNone(adoption.receipt_rejection(root, node, 'Git is unavailable', {'nodes': [collector, failed]}))
+
+    def test_retry_collector_quota_switch_carries_the_retry_but_second_rejection_does_not(self):
+        self._replay()
+        d.init()
+        record = {**self.record, 'digest': 'fixture-digest',
+                  'context': {**self.record['context'], 'require_independent_peer': False}}
+        self.enterContext(patch('adoption_launch.inspect_record', return_value=record))
+        root = d.file_for('run').parent
+        spent = adoption._retry_diagnostics({'receipt_retry': 'bad paths'})
+        d.store('adoption-evidence-retry', spent)
+        quota = {'category': 'quota_exhausted', 'stuck_node': 'adoption_evidence'}
+        state = adoption.inspect_evidence_switch(d, root, quota)
+        self.assertEqual(state['receipt_retry'], 'bad paths')
+        with self.assertRaisesRegex(ValueError, 'retry already used'):
+            adoption.inspect_evidence_switch(d, root, {'category': 'invalid_response', 'stuck_node': 'adoption_verified'})
+        with self.assertRaisesRegex(ValueError, 'retry already used'):
+            adoption.inspect_evidence_switch(d, root, quota, retry={'reason': 'again', 'blocker': None})
+        with self.assertRaisesRegex(ValueError, 'needs inspection'):
+            adoption.inspect_evidence_switch(d, root, {**quota, 'category': 'invalid_response'})
+        d.store('adoption-evidence-retry', {'reason': 'bad `paths`'})
+        with self.assertRaisesRegex(ValueError, 'cannot be carried'):
+            adoption.inspect_evidence_switch(d, root, quota)
+
+    def test_evidence_rejection_must_match_the_stored_blocker_and_adoption(self):
+        self._replay()
+        d.init()
+        record = {**self.record, 'digest': 'fixture-digest',
+                  'context': {**self.record['context'], 'require_independent_peer': False}}
+        self.enterContext(patch('adoption_launch.inspect_record', return_value=record))
+        root = d.file_for('run').parent
+        marker = d.load('adoption')
+        diagnosis = {'category': 'invalid_response', 'stuck_node': 'adoption_verified'}
+        blocker = {'module': marker['active']['scope'], 'reason': 'bad',
+                   'observed_git': {'head': marker['audit'], 'base': marker['active']['base'], 'dirty': False}}
+        d.store('stage-blocker', blocker)
+        with self.assertRaisesRegex(ValueError, 'resolve the active stage blocker'):
+            adoption.inspect_evidence_switch(d, root, diagnosis, retry={'reason': 'bad', 'blocker': {**blocker, 'reason': 'other'}})
+        for key, value in (('head', 'f' * 40), ('base', 'f' * 40), ('dirty', True)):
+            stale = {**blocker, 'observed_git': {**blocker['observed_git'], key: value}}
+            d.store('stage-blocker', stale)
+            with self.assertRaisesRegex(ValueError, 'no longer matches the adoption'):
+                adoption.inspect_evidence_switch(d, root, diagnosis, retry={'reason': 'bad', 'blocker': stale})
+        stale = {**blocker, 'module': 'U9'}
+        d.store('stage-blocker', stale)
+        with self.assertRaisesRegex(ValueError, 'no longer matches the adoption'):
+            adoption.inspect_evidence_switch(d, root, diagnosis, retry={'reason': 'bad', 'blocker': stale})
+        d.store('stage-blocker', blocker)
+        self.assertEqual(adoption.inspect_evidence_switch(
+            d, root, diagnosis, retry={'reason': 'bad', 'blocker': blocker})['receipt_retry'], 'bad')
+
+    def test_clean_retry_launch_failure_rolls_back_intent_and_allows_retry(self):
+        self._replay()
+        d.init()
+        import subprocess
+        import provider_switch as ps
+        import linked_run as lr
+        run = d.load('run')
+        gitdir = Path(run['git_dir'])
+        sid = 'b' * 24
+        switch_dir = gitdir / lr.SWITCH_DIR_NAME / sid
+        (switch_dir / 'runtime' / 'assets').mkdir(parents=True)
+        claim = lr.parent_claim_path(gitdir, lr.SWITCH_DIR_NAME, run['run_id'])
+        claim.parent.mkdir(parents=True, exist_ok=True)
+        claim.write_text(json.dumps({'switch_id': sid}))
+        runs_dir = Path(run['artifacts_dir']).parent
+        ctx = {
+            'run_id': run['run_id'], 'parent_status': 'failed', 'plan': str(self.plan), 'rev': run['rev'],
+            'head': d.head(), 'base': self.base, 'adoption_evidence_retry': 'bad paths',
+            'worktree_state': {'worktree_digest': '0' * 64},
+            'route': {'old': {'provider': 'pi', 'model': 'a'}, 'resolved': {'provider': 'pi', 'model': 'a', 'effort': None}},
+            'resume_plan': {'first_unfinished_stage': 'adoption_evidence', 'active_scope': 'U2', 'remaining_rounds': 1},
+        }
+        state = {'project_id': 'p1', 'cwd': Path.cwd(), 'runs_dir': runs_dir, 'parent_artifacts': run['artifacts_dir']}
+        args = type('A', (), {'authorized_by': 'human', 'execution': 'direct-human'})()
+        failed_proc = subprocess.CompletedProcess(['archon'], 1, '', 'archon failed before creating run')
+        with self.assertRaisesRegex(ValueError, 'failed to start or locate'):
+            ps._launch_and_verify_switch(
+                d, gitdir, claim, switch_dir, sid, ctx, state, args,
+                detached=True, recovering_pending=False, env={}, call_archon=lambda *_: [],
+                call_run=lambda *a, **k: failed_proc, logs_fn=None,
+            )
+        self.assertFalse(claim.exists())
+        self.assertFalse(switch_dir.exists())
+        # Ambiguous launch (new run directory appeared) must retain the intent and block redispatch.
+        (switch_dir / 'runtime' / 'assets').mkdir(parents=True)
+        claim.write_text(json.dumps({'switch_id': sid}))
+        def spawn_unknown(*a, **k):
+            (runs_dir / '99999999-9999-4999-8999-999999999999').mkdir(exist_ok=True)
+            return failed_proc
+        with self.assertRaisesRegex(ValueError, 'failed to start or locate'):
+            ps._launch_and_verify_switch(
+                d, gitdir, claim, switch_dir, sid, ctx, state, args,
+                detached=True, recovering_pending=False, env={}, call_archon=lambda *_: [],
+                call_run=spawn_unknown, logs_fn=None,
+            )
+        self.assertTrue(ps._retry_dispatch_intent(switch_dir).exists())
+        with self.assertRaises(ValueError) as refused:
+            ps._launch_and_verify_switch(
+                d, gitdir, claim, switch_dir, sid, ctx, state, args,
+                detached=True, recovering_pending=True, env={}, call_archon=lambda *_: [],
+                call_run=lambda *a, **k: failed_proc, logs_fn=None,
+            )
+        message = str(refused.exception)
+        self.assertIn('may already have started', message)
+        self.assertIn(f'switch_id={sid}', message)
+        self.assertIn(f'claim_path={claim}', message)
+        self.assertIn(f'switch_dir={switch_dir}', message)
+        self.assertIn(f'intent={ps._retry_dispatch_intent(switch_dir)}', message)
+        self.assertIn('Verify manually', message)
+        self.assertTrue(ps._retry_dispatch_intent(switch_dir).exists())
+        self.assertTrue(claim.exists())
+
+    def test_validate_parent_chain_rejects_forged_retry_lineage(self):
+        self._replay()
+        d.init()
+        import linked_run as lr
+        run = d.load('run')
+        gitdir = Path(run['git_dir'])
+        artifacts = Path(run['artifacts_dir'])
+        sid = 'c' * 24
+        switch_dir = gitdir / lr.SWITCH_DIR_NAME / sid
+        switch_dir.mkdir(parents=True)
+        limits = d.review_limits()
+        sw_art = {k: 'v' for k in lr.IMMUTABLE_SWITCH_KEYS}
+        sw_art.update(switch_id=sid, root_run_id=run['run_id'], parent_run_id=run['run_id'], plan=str(self.plan), rev=run['rev'], original_limits=limits)
+        d.store('switch', sw_art)
+        d.store('adoption-evidence-retry', adoption._retry_diagnostics({'receipt_retry': 'bad paths'}))
+        rec = {
+            **sw_art, 'original_limits': limits,
+            'adoption_resume': {
+                'marker': d.load('adoption'), 'intent': d.load('adoption-commit'), 'receipt_retry': 'bad paths',
+            },
+        }
+        (switch_dir / 'record.json').write_text(json.dumps(rec))
+        root_id, _, _ = lr.validate_parent_chain(gitdir, d.HOME, artifacts, 'switch', sid, run['run_id'])
+        self.assertEqual(root_id, run['run_id'])
+        d.store('adoption-evidence-retry', {'reason': 'tampered'})
+        with self.assertRaisesRegex(ValueError, 'differs from lineage'):
+            lr.validate_parent_chain(gitdir, d.HOME, artifacts, 'switch', sid, run['run_id'])
+
+    def test_same_route_retry_refuses_quota_failed_retry_child_and_run_watch_guidance(self):
+        import run_watch as rw
+        first_opts = rw._failure_recovery_options(
+            '11111111-1111-4111-8111-111111111111', 'adoption_verified', 'bad path', 'exec_failed',
+            recovery_active=None, has_decisions=False,
+            stage_blocker_active={'stage': 'adoption_verified', 'resume_from': 'adoption_evidence'},
+        )
+        self.assertTrue(any('resume-stage --from adoption_evidence --run' in o for o in first_opts))
+        exhausted_opts = rw._failure_recovery_options(
+            '11111111-1111-4111-8111-111111111111', 'adoption_verified', 'reworded message', 'exec_failed',
+            recovery_active=None, has_decisions=False,
+            stage_blocker_active={'stage': 'adoption_verified', 'resume_from': 'unknown_state'},
+        )
+        self.assertTrue(any('exhausted' in o for o in exhausted_opts))
+        dest = self._replay()
+        d.init()
+        run = d.load('run')
+        gitdir = Path(run['git_dir'])
+        parent = Path(run['artifacts_dir'])
+        branch = d.git('branch', '--show-current')
+        d.store('adoption-evidence-retry', adoption._retry_diagnostics({'receipt_retry': 'bad paths'}))
+        record = {**self.record, 'context': {**self.record['context'], 'require_independent_peer': False,
+                  'original_limits': d.review_limits()}, 'digest': 'fixture-digest', 'branch': branch,
+                  'plan': str(self.plan), 'rev': dest, 'gitdir': str(gitdir)}
+        (gitdir / 'execute-plan-adoption.json').touch()
+        self.enterContext(patch('adoption_launch.inspect_record', return_value=record))
+        self.enterContext(patch('adoption_launch._proofs', return_value=run['run_id']))
+        failure = dict(first_failed_node='adoption_evidence', nodes=[dict(
+            node_id='adoption_evidence', state='failed', error='usage limit reached')])
+        run_doc = dict(status='failed', metadata={'ai_configuration': {'provider': 'pi', 'model': 'fixture/route-a', 'effort': 'medium'}})
+        run_info = (run_doc, failure, Path.cwd(), gitdir, gitdir, 'fixture-project', parent,
+                    {'rev': dest, 'plan': str(self.plan)}, (d.HOME, 'adoption', record['id']))
+        self.enterContext(patch('provider_inspect.resolve_run', return_value=run_info))
+        with self.assertRaisesRegex(ValueError, 'rejected evidence receipt'):
+            inspect_switch(d, run['run_id'], None, None, None, 'remaining', same_route_retry=True, archon_fn=lambda *_: None)
+        route = dict(provider='pi', model='fixture/route-b', effort='medium', scope='remaining')
+        preflight = dict(passed=True, requested=route, resolved={k: v for k, v in route.items() if k != 'scope'},
+                         observed={}, cli_reachable=True, cli_path='/fixture', workflow_adapter_available=True,
+                         installed_providers=['pi'], execution_path='fixture', unsupported_capabilities=[],
+                         actionable_instructions=[], checks=[])
+        with patch('provider_inspect.preflight_route', return_value=preflight):
+            preview, _ = inspect_switch(d, run['run_id'], 'pi', 'fixture/route-b', 'medium', 'remaining', archon_fn=lambda *_: None)
+        self.assertEqual(preview['stop_diagnosis']['category'], 'quota_exhausted')
+        self.assertEqual(preview['adoption_evidence_retry'], 'bad paths')
 
     def test_adoption_stage_status_only_needs_artifacts_dir(self):
         dest = self._replay()
@@ -302,9 +491,16 @@ class AdoptionReplayTest(unittest.TestCase):
                                                             commands=[('python3 test_module.py', 'passed')])])
             if rejected:
                 self.assertIn('existing_tests_inspected', d.load('adoption-evidence-retry')['reason'])
+                adoption.validate_resumed_evidence(d, marker)
+                seeded_retry = d.load('adoption-evidence-retry')
+                d.store('adoption-evidence-retry', {'reason': 'forged'})
+                with self.assertRaisesRegex(ValueError, 'differs from authorization'):
+                    adoption.validate_resumed_evidence(d, marker)
+                d.store('adoption-evidence-retry', seeded_retry)
             if reject_retry:
                 with self.assertRaisesRegex(ValueError, 'one evidence retry is exhausted'):
                     adoption.verify(d, json.dumps(bad_receipt))
+                self.assertEqual(d.sd.stage_status(d)['first_unverified_step'], 'unknown_state')
                 with self.assertRaisesRegex(ValueError, 'retry already used'):
                     adoption.inspect_evidence_switch(d, child, dict(stuck_node='adoption_verified', category='invalid_response'))
             else:

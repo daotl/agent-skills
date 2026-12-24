@@ -572,7 +572,11 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
             f'`resume-stage --from adoption_evidence --run {run_id}` or use switch-context to change models. '
             'Do not replay the rejected receipt with archon workflow resume.',
         ]
-    if leaf == 'adoption_verified' and 'one evidence retry is exhausted' in node_error:
+    if leaf == 'adoption_verified' and (
+        ((stage_blocker_active or {}).get('stage') == 'adoption_verified'
+         and (stage_blocker_active or {}).get('resume_from') == 'unknown_state')
+        or 'one evidence retry is exhausted' in node_error
+    ):
         return ['The evidence retry is exhausted. Inspect stage-status; do not rerun the rejected receipt.']
     if stage_blocker_active is not None:
         if has_decisions:

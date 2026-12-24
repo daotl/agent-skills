@@ -591,8 +591,16 @@ def inspect_evidence_switch(d, artifacts, diagnosis, *, retry=None):
     """Replay only the committed adoption, allowing one fresh receipt after rejection."""
     if diagnosis.get('stuck_node') not in ('adoption_evidence', 'adoption_verified'):
         return None
-    require(lr.read_artifact(artifacts, 'adoption-evidence-retry', required=False) is None,
-            'adoption evidence receipt retry already used; inspect the last blocker')
+    spent = lr.read_artifact(artifacts, 'adoption-evidence-retry', required=False)
+    carried = None
+    if spent is not None:
+        # A second rejection spends the retry. A retry collector that failed before producing a
+        # receipt (quota, adapter, disconnect) may switch routes, carrying the same retry forward.
+        require(diagnosis['stuck_node'] == 'adoption_evidence' and retry is None,
+                'adoption evidence receipt retry already used; inspect the last blocker')
+        carried = spent.get('reason') if isinstance(spent, dict) else None
+        require(isinstance(carried, str) and _retry_diagnostics({'receipt_retry': carried}) == spent,
+                'adoption evidence retry record cannot be carried to another route')
     if diagnosis['stuck_node'] == 'adoption_verified' and retry is None:
         return None
     require(retry is not None or diagnosis.get('category') in ('quota_exhausted', 'adapter_unavailable', 'transient_disconnect'),
@@ -623,8 +631,9 @@ def inspect_evidence_switch(d, artifacts, diagnosis, *, retry=None):
     require(boundary['completed'] == ctx['completed'] and (boundary['skipped'] or {}) == ctx['skipped']
             and boundary['partition']['modules'] == ctx['partition']['modules']
             and boundary['partition']['partition_sha'] == marker['audit'], 'adoption prefix changed before evidence recovery')
+    receipt_retry = retry['reason'] if retry else carried
     return {'marker': marker, 'intent': intent, 'record_digest': record['digest'],
-            'boundary': boundary, **({'receipt_retry': retry['reason']} if retry else {})}
+            'boundary': boundary, **({'receipt_retry': receipt_retry} if receipt_retry else {})}
 
 
 def evidence_switch_stage(checkpoint, pending, scope, limit):
