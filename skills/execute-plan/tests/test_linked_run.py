@@ -8,6 +8,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from fixture_env import finish_code
+
 import test_stage_jump as fixture
 import linked_run as lr
 
@@ -267,7 +269,7 @@ class LinkedRunTest(fixture.StageJumpTestBase):
                 rep = d.review_receipt('code', c_sha, self._report(findings=[f'issue {i}']))
                 self.assertEqual(d.review_action(c_sha, rep), 'fix')
                 Path('u1.txt').write_text(f'v{i}\n')
-                self.assertEqual(d.finish('code', c_sha, rep, f'fix {i}'), 'again')
+                self.assertEqual(finish_code(d, c_sha, rep, f'fix {i}'), 'again')
         exhausted_head = d.head()
         failed_doc = self._archon_run(
             ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,
@@ -317,7 +319,7 @@ class LinkedRunTest(fixture.StageJumpTestBase):
                 rep = d.review_receipt('code', c_sha, self._report(findings=[f'issue {i}']))
                 self.assertEqual(d.review_action(c_sha, rep), 'fix')
                 Path('u1.txt').write_text(f'v{i}\n')
-                self.assertEqual(d.finish('code', c_sha, rep, f'fix {i}'), 'again')
+                self.assertEqual(finish_code(d, c_sha, rep, f'fix {i}'), 'again')
 
         failed_doc = self._archon_run(
             ROOT_RUN, artifacts=self.parent_artifacts, home=self.parent_home,

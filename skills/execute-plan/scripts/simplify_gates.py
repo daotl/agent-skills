@@ -1,6 +1,5 @@
 """Strict receipt and handoff validation for the two-phase module gates."""
-from pathlib import Path
-import re
+import verification_evidence as ve
 
 
 def _keys(obj, names, label):
@@ -16,7 +15,11 @@ def _text(value, label):
 
 def validate_receipt(d, receipt, *, simplify, blocker_fields):
     fields = {'status', 'not_published', 'skills', 'blocker'}
-    fields.update(('changed', 'mode_used', 'summary') if simplify else ('verification', 'handoff'))
+    fields.update(
+        ('changed', 'mode_used', 'summary')
+        if simplify
+        else ('behavior_change', 'verification', 'verification_evidence', 'handoff')
+    )
     _keys(receipt, fields, 'simplify receipt' if simplify else 'implementation receipt')
     status = receipt['status']
     if status not in ('complete', 'blocked', 'failed') or type(receipt['not_published']) is not bool:
@@ -30,6 +33,12 @@ def validate_receipt(d, receipt, *, simplify, blocker_fields):
     skills = d.used(receipt)
     if not simplify:
         _text(receipt['verification'], 'verification')
+        if type(receipt['behavior_change']) is not bool:
+            raise ValueError('behavior_change must be a boolean')
+        if not isinstance(receipt['verification_evidence'], list):
+            raise ValueError('verification_evidence must be a list')
+        if status == 'complete':
+            ve.validate_shape(receipt)
         return skills
     _text(receipt['summary'], 'summary')
     if type(receipt['changed']) is not bool:
@@ -51,17 +60,34 @@ def validate_receipt(d, receipt, *, simplify, blocker_fields):
 
 def _proof_path(path):
     # These names become individual proof-test: tokens in another agent's prompt.
-    if (not isinstance(path, str) or not re.fullmatch(r'[A-Za-z0-9_./+-]+', path)
-            or path.startswith('-') or any(p in ('', '.', '..') for p in path.split('/'))):
+    if not ve.is_proof_token_path(path):
         raise ValueError(f'unsafe proof_tests path: {path!r}')
-    candidate = Path(path)
-    if any(p.is_symlink() for p in (candidate, *candidate.parents)) or not candidate.is_file():
+    if not ve.is_existing_regular_file(path):
         raise ValueError(f'proof_tests must name existing non-symlink files: {path!r}')
     return path
 
 
-def handoff(d, receipt, scope, base, head):
+def inspect_proof_files(paths):
+    for path in paths:
+        if not ve.is_existing_regular_file(path):
+            raise ValueError(f'proof_tests must name existing non-symlink files: {path!r}')
+
+
+def validate_proof_paths(paths):
+    return list(dict.fromkeys(_proof_path(p) for p in paths))
+
+
+def resolve_coverage(handoff):
     from simplify_screen import coverage_base
+
+    try:
+        base, note = coverage_base(handoff['base'], handoff['impl_head'], handoff['simplified_through'])
+    except (OSError, ValueError) as exc:
+        raise ve.EvidenceInspectionError(f'cannot inspect handoff coverage: {exc}') from exc
+    return {**handoff, 'effective_base': base, 'fallback_note': note}
+
+
+def handoff(d, receipt, scope, base, head, *, inspect_files=True, resolve=True):
 
     data = receipt['handoff']
     if data is None:
@@ -84,7 +110,19 @@ def handoff(d, receipt, scope, base, head):
             raise ValueError('invalid settled decision conflict routing')
         conflicts.append(dict(decision=_text(item['decision'], 'decision'),
                               evidence=_text(item['evidence'], 'evidence'), routing=routing))
-    effective_base, note = coverage_base(base, head, through)
-    return dict(scope=scope, base=base, impl_head=head, simplified_through=through,
-                effective_base=effective_base, fallback_note=note,
-                proof_tests=[_proof_path(p) for p in data['proof_tests']], settled_decision_conflicts=conflicts)
+    handoff_tokens = data['proof_tests']
+    for path in handoff_tokens:
+        if not ve.is_safe_repo_path(path):
+            raise ValueError(f'unsafe proof_tests path: {path!r}')
+    has_unrepresentable = not all(map(ve.is_proof_token_path, handoff_tokens))
+    if inspect_files:
+        inspect_proof_files(handoff_tokens)
+    result = dict(
+        scope=scope, base=base, impl_head=head, simplified_through=through,
+        proof_tests=[] if has_unrepresentable else list(dict.fromkeys(handoff_tokens)),
+        settled_decision_conflicts=conflicts,
+    )
+    if has_unrepresentable:
+        result['has_unrepresentable_proof_tests'] = True
+        result['exact_proof_tests'] = list(dict.fromkeys(handoff_tokens))
+    return resolve_coverage(result) if resolve else result

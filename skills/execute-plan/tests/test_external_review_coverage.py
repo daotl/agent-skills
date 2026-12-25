@@ -233,6 +233,33 @@ class ExternalReviewCoverageTest(unittest.TestCase):
         )
         self.assertIn('No findings.', journal)
 
+    def test_strict_original_review_and_replacement_require_identified_peer(self):
+        Path(d.CE_CONFIG).write_text('docs_root: docs/dev\nrequire_independent_peer: true\n')
+        d.git('commit', '-qam', 'require independent review')
+        for peer in (None, dict(status='not_run', usable_receipt=False),
+                     dict(status='local_fallback', usable_receipt=False, failure_reason='offline'),
+                     dict(status='completed', usable_receipt=True)):
+            with self.subTest(peer=peer), self.assertRaisesRegex(ValueError, 'mandatory|identify peer'):
+                d.validate_report(self.report(external_review=peer))
+        complete = self.report(external_review=dict(status='completed', usable_receipt=True, provider='claude'))
+        with patch.object(d.pr.wc, 'read_pinned_route', return_value={'provider': 'anthropic'}):
+            with self.assertRaisesRegex(ValueError, 'coincides'):
+                d.validate_report(complete)
+        d.validate_report(complete)
+
+    def test_strict_policy_rechecked_on_supply_and_replay(self):
+        _, sha = self.start_code_review()
+        with self.assertRaisesRegex(ValueError, 'recovery'):
+            d.review_receipt('code', sha, self.report(coverage_complete=False))
+        token = d.recovery_context()
+        with patch.object(d.pr, '_read_ce_peer_config', return_value={'require_independent_peer': True}):
+            with self.assertRaisesRegex(ValueError, 'mandatory'):
+                d.supply_review(token, self.report())
+        d.supply_review(token, self.report())
+        with patch.object(d.pr, '_read_ce_peer_config', return_value={'require_independent_peer': True}):
+            with self.assertRaisesRegex(ValueError, 'mandatory'):
+                d.recovered_report()
+
     def test_supply_review_validates_optional_external_review(self):
         _, sha = self.start_code_review()
         failed_ext = {
@@ -537,10 +564,11 @@ class ExternalReviewCoverageTest(unittest.TestCase):
             d.review_receipt('plan', sha, self.report(coverage_complete=False, external_review=failed_ext))
         ctx = d.acceptance_context()
         self.assertEqual(ctx['review']['origin'], 'stopped plan review receipt')
-        d.accept_plan(ctx['token'], 'accepting risk with failed external review', 'maintainer', 'agent')
-        self.assertEqual(d.plan_route(), 'accepted_by_human')
-        plan_journal = self.plan.with_name(self.plan.stem + '-review.md').read_text()
-        self.assertIn('External review: failed (provider=antigravity; usable_receipt=false; failure_class=permission_denied', plan_journal)
+        self.assertEqual(ctx['review']['report']['external_review'], failed_ext)
+        self.assertNotIn('token', ctx)
+        with self.assertRaisesRegex(ValueError, 'permission or safety refusal'):
+            d.accept_plan('stale', 'attempted acceptance', 'maintainer', 'agent')
+        self.assertFalse(d.file_for('acceptance').exists())
 
     def test_plan_review_local_fallback_records_external_review_in_journal(self):
         sha = d.begin('plan')
@@ -568,21 +596,18 @@ class ExternalReviewCoverageTest(unittest.TestCase):
             'status': 'failed',
             'usable_receipt': False,
             'provider': 'antigravity',
-            'failure_class': 'permission_denied',
-            'failure_reason': 'permission denied without usable receipt',
-            'acp_outcome': 'end_turn',
-            'acpx_exit': 5,
-            'message_chunks': 0,
-            'permission_category': 'unknown',
+            'failure_class': 'preflight_unavailable',
+            'failure_reason': 'no different-provider peer reachable',
+            'message_chunks': None,
         }
         with self.assertRaisesRegex(ValueError, 'external review failed without usable receipt'):
-            d.review_receipt('plan', sha, self.report(external_review=failed_ext))
+            d.review_receipt('plan', sha, self.report(coverage_complete=False, external_review=failed_ext))
         ctx = d.acceptance_context()
         d.accept_plan(ctx['token'], 'accepting risk despite failed external review', 'maintainer', 'agent')
         self.assertEqual(d.plan_route(), 'accepted_by_human')
         plan_journal = self.plan.with_name(self.plan.stem + '-review.md').read_text()
-        self.assertIn('External review: failed (provider=antigravity; usable_receipt=false; failure_class=permission_denied', plan_journal)
-        self.assertIn('reason=permission denied without usable receipt', plan_journal)
+        self.assertIn('External review: failed (provider=antigravity; usable_receipt=false; failure_class=preflight_unavailable', plan_journal)
+        self.assertIn('reason=no different-provider peer reachable', plan_journal)
 
     def test_plan_recovery_replay_with_strict_mode_nulls_commits_cleanly(self):
         sha = d.begin('plan')

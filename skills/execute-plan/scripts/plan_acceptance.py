@@ -11,7 +11,7 @@ from provider_route import PEER_POLICY_REJECTION_REASONS
 
 
 PENDING = ('run', 'plan', 'startup', 'plan-round', 'plan-attempt', 'plan-start', 'recovery', 'replacement', 'plan-commit')
-DOWNSTREAM = ('partition-commit', 'partition', 'modules-state', 'scope', 'completed', 'skipped', 'jump', 'jump-commit', 'switch', 'impl-verified', 'impl-handoff', 'simplify-screen', 'simplify', 'implemented', 'verified', 'verification', 'clean', 'code-commit')
+DOWNSTREAM = ('partition-commit', 'partition', 'modules-state', 'scope', 'completed', 'skipped', 'jump', 'jump-commit', 'switch', 'impl-reconcile', 'impl-verified', 'impl-handoff', 'simplify-screen', 'simplify', 'implemented', 'verified', 'verification', 'fix-evidence', 'clean', 'code-commit')
 
 
 def has_downstream_artifacts(d, *, include_acceptance_commit=False):
@@ -83,14 +83,98 @@ def completed_snapshot(d, plan, start):
     return snapshot
 
 
-def semantic_report(d, report):
+PREFLIGHT_CONFLICT = 'external_preflight_conflict'
+NOT_RUN_CLASS_ERROR = 'not_run external review cannot carry a failure_class'
+
+
+def preflight_conflict(report, reason):
+    """Classify only the known no-execution contradiction. Never return a replacement receipt."""
+    peer = report.get('external_review') if isinstance(report, dict) else None
+    return (reason == NOT_RUN_CLASS_ERROR and isinstance(peer, dict)
+            and report.get('coverage_complete') is False and peer.get('status') == 'not_run'
+            and peer.get('usable_receipt') is False and peer.get('failure_class') == 'preflight_unavailable'
+            and isinstance(peer.get('failure_reason'), str) and bool(peer['failure_reason'].strip())
+            and all(peer.get(k) is None for k in ('acp_outcome', 'acpx_exit', 'message_chunks', 'permission_category')))
+
+
+def plan_peer_policy(d, partial):
+    if partial is None:
+        return {}
+    d.require(isinstance(partial, dict), 'invalid partial review evidence')
+    if partial.get('kind') not in (None, 'plan'):
+        return {}
+    policy = partial.get('review_policy', {})
+    d.require(isinstance(policy, dict), 'invalid plan review policy')
+    return policy
+
+
+def preflight_gaps(d, report, decisions, recovery):
+    reasons = []
+    _, inherited, _ = d.pr.active_route_context(d)
+    peer = report['external_review']
+    if (peer.get('permission_category') or peer.get('acp_outcome') or peer.get('acpx_exit') is not None
+            or peer.get('message_chunks')):
+        reasons.append('permission or execution evidence contradicts preflight unavailability')
+    policies = [inherited, plan_peer_policy(d, (recovery or {}).get('partial_review'))]
+    try:
+        policies.append(d.pr._read_ce_peer_config(strict=True) or {})
+    except ValueError as exc:
+        reasons.append(str(exc))
+    for key in ('partial-review', 'switch-evidence'):
+        if d.file_for(key).exists():
+            doc = d._load_json_nofollow(d.file_for(key), 'invalid peer policy evidence')
+            d.require(isinstance(doc, dict), 'invalid peer policy evidence')
+            policies.append(plan_peer_policy(d, doc.get('partial_review') if key == 'switch-evidence' else doc))
+    if any(p.get('require_independent_peer') for p in policies):
+        reasons.append('independent peer required by policy')
+    if report['prerequisites']:
+        reasons.append('resolve prerequisites: ' + '; '.join(report['prerequisites']))
+    unresolved = [q for q, answer in decisions.items() if not answer]
+    if unresolved:
+        reasons.append('unresolved decisions: ' + '; '.join(unresolved))
+    other = [b for b in report['blockers'] if b not in ('external_peer', 'external_peer.preflight', 'preflight_unavailable')]
+    if other:
+        reasons.append('non-waivable or unclassified blockers: ' + '; '.join(other))
+    return reasons
+
+
+def semantic_report(d, report, *, recovery=None, failure=None):
     arrays = ('findings', 'blockers', 'missing_tasks', 'prerequisites', 'decisions', 'skills')
     d.require(isinstance(report, dict) and type(report.get('coverage_complete')) is bool and
               isinstance(report.get('summary'), str) and report['summary'].strip() and
               all(isinstance(report.get(key), list) and all(isinstance(s, str) and s.strip()
                   for s in report[key]) for key in arrays), 'malformed plan review; inspect the stopped node')
-    if 'external_review' in report:
+    if 'external_review' not in report:
+        return None
+    try:
         d.validate_external_review_shape(report['external_review'])
+    except ValueError as exc:
+        if recovery is None or not preflight_conflict(report, str(exc)):
+            raise
+        peer = report['external_review']
+        # The strict validator checked the envelope and field types before rejecting the contradiction.
+        d.require(recovery.get('reason') == str(exc) and recovery.get('external_review') == peer
+                  and recovery.get('failure_category', PREFLIGHT_CONFLICT) == PREFLIGHT_CONFLICT,
+                  'preflight conflict does not match the stopped receipt')
+        typed = recovery.get('failure_category') == PREFLIGHT_CONFLICT
+        missing_retry = (typed and failure and failure.get('node_id') == 'review_plan.plan_sha'
+                         and failure.get('reason') == 'missing replacement review')
+        if not missing_retry and (failure is not None or not typed):
+            d.require(failure and failure.get('node_id') == 'review_plan.plan_receipt'
+                      and failure.get('failure_category') == PREFLIGHT_CONFLICT,
+                      'missing matching Archon preflight receipt failure')
+        fields = {*arrays, 'coverage_complete', 'summary', 'external_review', 'role_routes', 'artifact_failure'}
+        d.require(report.keys() <= fields and report.get('artifact_failure') is None,
+                  'unrelated failure or unknown fields in local plan review')
+        snapshot = recovery.get('snapshot')
+        d.require(isinstance(snapshot, dict) and isinstance(snapshot.get('text'), str)
+                  and type(snapshot.get('mode')) is int and isinstance(snapshot.get('raw_sha256'), str)
+                  and snapshot.get('decision_lines') == decision_lines(d, snapshot['text']),
+                  'invalid preflight receipt snapshot')
+        d.validate_role_routes(report.get('role_routes'))
+        return dict(category=PREFLIGHT_CONFLICT, status='failed', field='external_review.failure_class',
+                    declared_status='not_run',
+                    error=str(exc), peer_coverage='unverified', independently_rechecked=False, usable_receipt=False)
 
 
 def validate_git(d):
@@ -153,7 +237,7 @@ def context(d, failure=None):
         d.require(recovery is not None, 'missing interrupted review checkpoint')
         if failure.get('reason') == 'stale replacement review':
             d.require('replacement' in artifacts, 'supply a fresh replacement review')
-    report = snapshot = journal = None
+    report = snapshot = journal = diagnostic = None
     origin = 'no review receipt (coverage and findings unknown)'
     if startup:
         origin = 'not performed (explicit human acceptance before plan review)'
@@ -213,9 +297,9 @@ def context(d, failure=None):
                               recovery == {**start, 'kind': 'plan', 'scope': 'plan', 'reason': d.INTERRUPTED_PLAN},
                               'not an interrupted plan review checkpoint')
             else:
-                semantic_report(d, report)
+                diagnostic = semantic_report(d, report, recovery=recovery, failure=failure)
                 reason = recovery.get('reason')
-                d.require((reason in ('review incomplete or blocked',
+                d.require((diagnostic is not None or reason in ('review incomplete or blocked',
                           'review incomplete or blocked; inspect Archon output', 'outstanding plan findings; no changes applied',
                           *PEER_POLICY_REJECTION_REASONS)
                           or (isinstance(reason, str) and reason.startswith('external review failed without usable receipt:')))
@@ -290,6 +374,22 @@ def context(d, failure=None):
                     git_diff=subprocess.check_output(['git', '--no-optional-locks', '--literal-pathspecs', '-c', 'diff.autoRefreshIndex=false',
                                                       'diff', '--no-ext-diff', '--no-textconv',
                                                       '--binary', '--no-color', 'HEAD', '--', path]).decode())
+    if diagnostic:
+        evidence['review']['external_diagnostic'] = diagnostic
+        evidence['draft'] = text
+    peer = (report or {}).get('external_review') or {}
+    if peer and peer.get('status') != 'completed' and (
+        peer.get('failure_class') == 'permission_denied'
+        or peer.get('permission_category')
+        or peer.get('acpx_exit') == 5
+    ):
+        return dict(evidence, eligible=False,
+                    ineligibility_reasons=['permission or safety refusal cannot be accepted'])
+    if diagnostic or peer.get('failure_class') == 'preflight_unavailable':
+        gaps = preflight_gaps(d, report, decisions, recovery)
+        if gaps:
+            return dict(evidence, eligible=False, ineligibility_reasons=gaps)
+        evidence['eligible'] = True
     return {**evidence, 'token': digest(json.dumps(evidence, sort_keys=True).encode())}
 
 
@@ -300,6 +400,7 @@ def decide(d, token, reason, authorized_by, executed_by, failure=None, revalidat
     d.require(direct or (authorized_by.strip() != executed_by.strip() and
               'direct-human' not in (authorized_by.strip(), executed_by.strip())), 'ambiguous execution identity')
     evidence = context(d, failure)
+    d.require('token' in evidence, '; '.join(evidence.get('ineligibility_reasons', [])))
     d.require(token == evidence['token'], 'acceptance context changed; inspect the current draft')
     d.require(not (evidence['review']['report'] or {}).get('prerequisites'),
               'resolve review prerequisites through normal recovery; execution faults cannot be accepted')

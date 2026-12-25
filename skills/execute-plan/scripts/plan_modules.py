@@ -6,6 +6,7 @@ import re
 import subprocess
 
 from journal_commit import require_safe_file
+import verification_evidence as ve
 
 
 PARTITION_SUBJECT = 'plan modules: record partition'
@@ -62,27 +63,40 @@ def normalize_checks(ran):
     return [collapse(x) for x in ran] if _valid_checks(ran) else ['git diff --check']
 
 
-def verification_record(driver, reported=None):
-    return {
+def verification_record(driver, reported=None, *, evidence=None):
+    record = {
         'driver': normalize_checks(driver),
         'reported': collapse(reported) if isinstance(reported, str) and reported.strip() else None,
     }
+    if isinstance(evidence, dict) and type(evidence.get('behavior_change')) is bool:
+        record['evidence'] = evidence
+    return record
+
+
+def matches_verification(saved, scope, base, reviewed):
+    return (isinstance(saved, dict)
+            and (saved.get('scope'), saved.get('base'), saved.get('sha')) == (scope, base, reviewed))
 
 
 def saved_verification(saved, scope, base, reviewed):
-    if (isinstance(saved, dict)
-            and (saved.get('scope'), saved.get('base'), saved.get('sha')) == (scope, base, reviewed)
-            and _valid_checks(saved.get('driver'))):
-        return verification_record(saved['driver'], saved.get('reported'))
+    if matches_verification(saved, scope, base, reviewed) and _valid_checks(saved.get('driver')):
+        return verification_record(saved['driver'], saved.get('reported'), evidence=saved.get('evidence'))
     return None
 
 
 def format_verification(verification):
-    record = verification_record((verification or {}).get('driver'), (verification or {}).get('reported'))
+    record = verification_record(
+        (verification or {}).get('driver'),
+        (verification or {}).get('reported'),
+        evidence=(verification or {}).get('evidence'),
+    )
     checks = ', '.join(inline_code(cmd) for cmd in record['driver'])
     summary = f'Driver checks passed ({checks})'
     if record['reported']:
         summary += f"; reported: {record['reported']}"
+    ev_summary = ve.format_summary(record.get('evidence'))
+    if ev_summary:
+        summary += f'; evidence: {ev_summary}'
     return summary
 
 
@@ -144,7 +158,11 @@ def initial_state(plan, run_id, approved_sha, reviewed_sha, code_journal_name, g
 
 def record_completion(state, scope, reviewed, verification):
     updated = copy.deepcopy(state)
-    record = verification_record((verification or {}).get('driver'), (verification or {}).get('reported'))
+    record = verification_record(
+        (verification or {}).get('driver'),
+        (verification or {}).get('reported'),
+        evidence=(verification or {}).get('evidence'),
+    )
     if scope == 'final-plan':
         updated['whole_plan'] = {
             'required': updated['whole_plan']['required'],

@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 
-from acceptance_cli import REV_RE, absolute, require
+from acceptance_cli import REV_RE, absolute, archon, require, validate_run_uuid
 import plan_modules as pm
 import workflow_config as wc
 
@@ -21,6 +21,7 @@ _UNSET = object()
 CONT_DIR_NAME = 'execute-plan-continuations'
 JUMP_DIR_NAME = 'execute-plan-jumps'
 SWITCH_DIR_NAME = 'execute-plan-switches'
+ADOPTION_DIR_NAME = 'execute-plan-adoptions'
 CHILD_RUN_LOCK_NAME = 'execute-plan-child-runs.lock'
 CHILD_ID_RE = re.compile(r'^[0-9a-f]{16,64}$')
 IMMUTABLE_CONT_KEYS = (
@@ -136,6 +137,46 @@ def read_inherited_route_context(parent_home, stored_parent=None):
     return route, peer_eligibility, route_lineage
 
 
+def verified_adoption_route(gitdir, home, stored_parent):
+    """Inherited switches need committed runtime routing and an actual matching event."""
+    route, _, lineage = read_inherited_route_context(home, stored_parent)
+    switch_id = (lineage or {}).get('switch_id')
+    if not switch_id:
+        require(not stored_parent or stored_parent.get('_kind') != 'switch', 'missing switch route lineage')
+        return route, None
+    require(CHILD_ID_RE.fullmatch(switch_id), 'invalid inherited switch ID')
+    root = no_symlink_components(gitdir, Path(SWITCH_DIR_NAME) / switch_id)
+    record = read_json_file(root / 'record.json', label='inherited switch record')
+    claim = read_json_file(root / 'claimed-run.json', label='inherited switch intake')
+    proof = read_json_file(root / 'proof.json', label='inherited switch routing proof')
+    expected = record.get('resolved_route') or {}
+    run_id = claim.get('run_id')
+    error = 'inherited switch route lacks matching routing proof; inspect it or pass an explicit adoption route'
+    require(record.get('switch_id') == switch_id and run_id == proof.get('child_run_id')
+            and bool(run_id) and route is not None and all(expected.get(k) == v for k, v in route.items()), error)
+    if proof.get('verified') is not True:
+        proof = _refresh_route_proof(root, switch_id, claim, route)
+    observed = proof.get('observed_route') or {}
+    require(proof.get('verified') is True and all(v is None or observed.get(k) == v for k, v in route.items()), error)
+    # Bind only stable routing evidence, not a mutable status or log count.
+    return route, {'child_run_id': run_id, 'switch_id': switch_id, 'observed_route': observed}
+
+
+def _refresh_route_proof(root, switch_id, claim, route):
+    """A detached switch may log its first matching event after returning."""
+    from provider_routing import evaluate_run_routing, fetch_workflow_logs
+    run_id = claim['run_id']
+    child = archon('workflow', 'get', run_id, '--verbose')
+    metadata = child.get('metadata') or {}
+    inputs = metadata.get('inputs') or {}
+    source = metadata.get('workflow_source') or {}
+    runtime = root / 'runtime'
+    require(child.get('id') == run_id and child.get('workflow_name') == 'execute-plan'
+            and child.get('working_path') == claim.get('workspace') and inputs.get('switch') == switch_id
+            and inputs.get('home') == str(runtime) and source.get('origin') == str(runtime / 'assets'),
+            'cannot prove the exact inherited switch child')
+    return evaluate_run_routing(child, fetch_workflow_logs(run_id), route)
+
 def inherited_route_fields(source):
     """Return optional inherited route/peer fields to persist in linked records and artifacts."""
     if not isinstance(source, dict) or source.get('inherited_route') is None:
@@ -189,17 +230,61 @@ def parent_claim_path(gitdir, dir_name, parent_run_id):
     return by_parent / f'{parent_run_id}.json'
 
 
+def retired_switch_dir(gitdir, switch_id):
+    require(isinstance(switch_id, str) and CHILD_ID_RE.fullmatch(switch_id), 'invalid provider switch claim')
+    return no_symlink_components(gitdir, Path(SWITCH_DIR_NAME) / f'{switch_id}.retired')
+
+
+def retired_switch_claim(gitdir, claim):
+    """Only an exact, atomically retired switch can stop blocking its parent."""
+    sid = claim.get('switch_id') if isinstance(claim, dict) else None
+    if not isinstance(sid, str) or not CHILD_ID_RE.fullmatch(sid):
+        return None
+    retired = retired_switch_dir(gitdir, sid)
+    return retired if read_json_file(retired / 'rollback.json', required=False) == claim else None
+
+
+def pending_adoption_retry(gitdir, parent_run_id):
+    """Expose the existing dispatch without disclosing its token or changing it."""
+    try:
+        validate_run_uuid(parent_run_id if isinstance(parent_run_id, str) else '')
+    except ValueError:
+        return None
+    path = parent_claim_path(gitdir, SWITCH_DIR_NAME, parent_run_id)
+    claim = read_json_file(path, required=False, label='provider switch claim')
+    if not isinstance(claim, dict) or retired_switch_claim(gitdir, claim) is not None:
+        return None
+    sid = claim.get('switch_id')
+    if not isinstance(sid, str) or not CHILD_ID_RE.fullmatch(sid):
+        return None
+    switch_dir = no_symlink_components(gitdir, Path(SWITCH_DIR_NAME) / sid)
+    record = read_json_file(switch_dir / 'record.json', required=False, label='provider switch record')
+    if not (isinstance(record, dict) and record.get('parent_run_id') == parent_run_id
+            and record.get('switch_id') == sid and record.get('token') == claim.get('token')
+            and (record.get('adoption_resume') or {}).get('receipt_retry')):
+        return None
+    intake = read_json_file(switch_dir / 'claimed-run.json', required=False, label='retry intake claim')
+    child = intake.get('run_id') if isinstance(intake, dict) else None
+    try:
+        child = validate_run_uuid(child if isinstance(child, str) else '')
+    except ValueError:
+        child = None
+    return {'switch_id': sid, 'child_run_id': child if child != parent_run_id else None}
+
+
 def require_unclaimed(gitdir, parent_run_id, *, ignore_switch_id=None):
     for dir_name, kind_label, id_key, child_noun in (
         (JUMP_DIR_NAME, 'stage jump', 'jump_id', 'child run'),
         (CONT_DIR_NAME, 'continuation', 'continuation_id', 'continuation run'),
         (SWITCH_DIR_NAME, 'provider switch', 'switch_id', 'switched run'),
+        (ADOPTION_DIR_NAME, 'progress adoption', 'adoption_id', 'adopted run'),
     ):
         claim = parent_claim_path(gitdir, dir_name, parent_run_id)
         if claim.exists() or claim.is_symlink():
             existing = read_json_file(claim, required=True, label=f'{kind_label} claim')
             cid = existing.get(id_key, 'unknown') if isinstance(existing, dict) else 'unknown'
-            if dir_name == SWITCH_DIR_NAME and ignore_switch_id is not None and cid == ignore_switch_id:
+            if dir_name == SWITCH_DIR_NAME and (cid == ignore_switch_id and ignore_switch_id is not None
+                                                 or retired_switch_claim(gitdir, existing) is not None):
                 continue
             raise ValueError(
                 f'run {parent_run_id} already has a {kind_label} ({cid}); inspect that {child_noun} instead'
@@ -252,11 +337,29 @@ def publish_claim(claim_path, claim_bytes, *, already_claimed_message):
             raise ValueError(already_claimed_message) from None
 
 
+def existing_run_branch(d, plan, rev):
+    """The adopted branch remains the same when that run starts a linked child."""
+    expected = d.branch(plan, rev)
+    gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+    path = gitdir / 'execute-plan-adoption.json'
+    if not (path.exists() or path.is_symlink()):
+        return expected
+    from adoption_launch import branch_for, inspect_record
+    record = inspect_record(gitdir)
+    require(isinstance(record, dict), 'missing adoption launch record')
+    require(record.get('plan') == str(plan) and record.get('rev') == rev and record.get('gitdir') == str(gitdir),
+            'adoption launch record differs from the approved branch')
+    require(record.get('branch') == branch_for(d, plan, rev, record.get('id')),
+            'adoption launch record contains the wrong branch')
+    return record['branch']
+
+
 def resolve_parent_runtime(gitdir, inputs, source):
     cont_id = inputs.get('continuation')
     jump_id = inputs.get('jump')
     switch_id = inputs.get('switch')
-    require(sum(x is not None for x in (cont_id, jump_id, switch_id)) <= 1,
+    adopt_id = inputs.get('adoption')
+    require(sum(x is not None for x in (cont_id, jump_id, switch_id, adopt_id)) <= 1,
             'parent run cannot combine continuation, jump, and switch inputs')
     if cont_id is not None:
         require(isinstance(cont_id, str) and bool(CHILD_ID_RE.fullmatch(cont_id)),
@@ -278,7 +381,11 @@ def resolve_parent_runtime(gitdir, inputs, source):
         parent_kind, parent_child_id = 'switch', switch_id
     else:
         expected_home = no_symlink_components(gitdir, Path('execute-plan-runtime'))
-        parent_kind, parent_child_id = 'original', None
+        if adopt_id is None:
+            parent_kind, parent_child_id = 'original', None
+        else:
+            require(isinstance(adopt_id, str) and bool(CHILD_ID_RE.fullmatch(adopt_id)), 'invalid parent adoption identifier')
+            parent_kind, parent_child_id = 'adoption', adopt_id
     home = absolute(inputs['home'])
     origin = absolute(source['origin'])
     require(home == expected_home and origin == expected_home / 'assets',
@@ -308,6 +415,26 @@ def validate_parent_chain(gitdir, parent_home, artifacts, parent_kind, parent_ch
         }
         return run_id, original_limits, None
 
+    if parent_kind == 'adoption':
+        marker = read_artifact(artifacts, 'adoption', required=True)
+        from adoption_launch import inspect_record, _proofs
+        record = inspect_record(gitdir)
+        require(not any((parent_cont, parent_jump, parent_switch)) and isinstance(marker, dict)
+                and isinstance(record, dict) and record.get('id') == marker.get('id') == parent_child_id
+                and _proofs(record) == run_id
+                and marker.get('active') == record['context'].get('active')
+                and marker.get('require_independent_peer') == record['context'].get('require_independent_peer'),
+                'parent adoption artifact mismatch')
+        active = record['context'].get('active') or {}
+        original_limits = record['context']['original_limits']
+        validate_limits_dict(original_limits, label='adoption metadata')
+        return run_id, original_limits, {
+            '_kind': 'adoption', 'target_kind': 'final' if active.get('scope') == 'final-plan' else 'module',
+            'scope': active.get('scope'), 'used_rounds': active.get('used_rounds', 0),
+            'prior_resolved_count': len(record['context']['completed']) + len(record['context']['skipped']),
+            'inherited_peer_eligibility': {'require_independent_peer': marker.get('require_independent_peer', False)},
+        }
+
     if parent_kind == 'continuation':
         artifact = parent_cont
         other_artifacts = [('jump', parent_jump), ('switch', parent_switch)]
@@ -335,6 +462,14 @@ def validate_parent_chain(gitdir, parent_home, artifacts, parent_kind, parent_ch
     for key in immutable_keys:
         require(key in stored and artifact.get(key) == stored[key],
                 f'parent {parent_kind} {key} disagrees with stored {parent_kind} record')
+    if parent_kind == 'switch' and (checkpoint := stored.get('adoption_resume')) is not None:
+        require(read_artifact(artifacts, 'adoption') == checkpoint['marker']
+                and read_artifact(artifacts, 'adoption-commit') == checkpoint['intent'],
+                'switched adoption checkpoint disagrees with lineage')
+        from verification_evidence import adoption_retry_diagnostics
+        expected = adoption_retry_diagnostics(checkpoint.get('receipt_retry'))
+        require(read_artifact(artifacts, 'adoption-evidence-retry', required=False) == expected,
+                'switched adoption evidence retry differs from lineage')
     validate_limits_dict(stored['original_limits'], label=f'{parent_kind} metadata')
     if parent_kind == 'continuation':
         require(type(stored['used_rounds']) is int and stored['used_rounds'] >= 1
@@ -411,9 +546,16 @@ def validate_partition_and_progress(d, rev, partition, completed, skipped, head)
         require(isinstance(p_sha, str) and bool(REV_RE.fullmatch(p_sha)),
                 'invalid partition_sha in parent partition')
         p_meta = d.git('show', '--no-show-signature', '-s', '--format=%P%n%s', p_sha).splitlines()
-        require(p_meta == [reviewed_sha, pm.PARTITION_SUBJECT],
-                'parent partition_sha does not match the recorded partition commit')
+        legacy = p_meta == [reviewed_sha, pm.PARTITION_SUBJECT]
+        adopted = ('historical_base' in partition and len(p_meta) == 2 and p_meta[0] == reviewed_sha
+                   and re.fullmatch(r'execute-plan: adopt prior run progress [0-9a-f]{24}', p_meta[1]))
+        require(legacy or adopted, 'parent partition_sha does not match the recorded partition commit')
     base_sha = d.partition_base(partition)
+    if 'historical_base' in partition:
+        require('partition_sha' in partition and isinstance(partition['historical_base'], str)
+                and REV_RE.fullmatch(partition['historical_base']), 'invalid historical partition base')
+        base_sha = partition['historical_base']
+        d.git('merge-base', '--is-ancestor', base_sha, p_sha)
     d.git('merge-base', '--is-ancestor', base_sha, head)
 
     resolved = resolve_ordered_modules(scopes, completed, skipped, validate_completed_shas=True)
@@ -512,11 +654,25 @@ def _find_committed_findings_tree(d, code_commit, active_scope, current_base, he
     return None
 
 
-def trusted_code_log_blob(d, artifacts, plan, active_scope, current_base, head, *, stored_parent=None, scope_base=None):
+def adoption_journal_base(d, partition, current_base, head):
+    """Adoption can append the journals after the retained module's historical base."""
+    if 'historical_base' not in partition:
+        return current_base
+    audit = partition['partition_sha']
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', audit, current_base],
+                      capture_output=True).returncode == 0:
+        return current_base
+    require_approved_ancestor(d, current_base, audit)
+    require_approved_ancestor(d, audit, head)
+    return audit
+
+
+def trusted_code_log_blob(d, artifacts, plan, active_scope, current_base, head, *, stored_parent=None,
+                          scope_base=None, journal_base=None):
     """Determine the trusted driver-authored blob OID (or None) for <name>-code-review.md in current_base..head."""
     code_log = str(wc.plan_journal_paths(plan)[0])
     expected_scope_base = current_base if scope_base is None else scope_base
-    baseline_treeish = current_base
+    baseline_treeish = journal_base or current_base
     if (active_scope
             and isinstance(stored_parent, dict)
             and (
@@ -530,7 +686,7 @@ def trusted_code_log_blob(d, artifacts, plan, active_scope, current_base, head, 
             )):
         cont_head = stored_parent.get('head')
         if (isinstance(cont_head, str) and REV_RE.fullmatch(cont_head)
-                and subprocess.run(['git', 'merge-base', '--is-ancestor', current_base, cont_head],
+                and subprocess.run(['git', 'merge-base', '--is-ancestor', baseline_treeish, cont_head],
                                    capture_output=True).returncode == 0
                 and subprocess.run(['git', 'merge-base', '--is-ancestor', cont_head, head],
                                    capture_output=True).returncode == 0):
@@ -565,7 +721,7 @@ def require_config_unchanged(d, rev, head):
 
 
 def validate_preserved_commits_and_config(d, plan, rev, part_base, current_base, head, *,
-                                          expected_code_log_blob=_UNSET):
+                                          expected_code_log_blob=_UNSET, journal_base=None, adoption=False):
     """Verify committed/working config integrity and reject protected-path edits in preserved commits."""
     trusted_cfg = require_config_unchanged(d, rev, head)
     extra_globs = wc.protected_globs(trusted_cfg, d.CONFIG)
@@ -575,8 +731,9 @@ def validate_preserved_commits_and_config(d, plan, rev, part_base, current_base,
     code_log, mod_log = str(code_log_path), str(mod_log_path)
     allowed_prior_journals = {code_log, mod_log}
 
-    committed_paths = d.git_paths('diff', '--no-renames', '--name-only', '-z', part_base, head)
-    if current_base and current_base != part_base:
+    protected_base = rev if adoption else part_base
+    committed_paths = d.git_paths('diff', '--no-renames', '--name-only', '-z', protected_base, head)
+    if not adoption and current_base and current_base != part_base:
         committed_paths |= d.git_paths('diff', '--no-renames', '--name-only', '-z', current_base, head)
     protected_hits = sorted(
         p for p in committed_paths
@@ -587,10 +744,11 @@ def validate_preserved_commits_and_config(d, plan, rev, part_base, current_base,
 
     # Journal paths may legitimately differ across part_base..current_base (prior driver commits),
     # but in current_base..head mod_log must remain untouched and code_log must match its trusted baseline.
-    require(_git_blob_oid(head, mod_log) == _git_blob_oid(current_base, mod_log),
+    journal_base = journal_base or current_base
+    require(_git_blob_oid(head, mod_log) == _git_blob_oid(journal_base, mod_log),
             f'preserved commits modify protected workflow/plan artifacts: {mod_log}')
     expected_code_blob = (
-        _git_blob_oid(current_base, code_log)
+        _git_blob_oid(journal_base, code_log)
         if expected_code_log_blob is _UNSET
         else expected_code_log_blob
     )

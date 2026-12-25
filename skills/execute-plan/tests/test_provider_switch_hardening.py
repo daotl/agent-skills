@@ -10,6 +10,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from fixture_env import finish_code
 from provider_switch_fixture import (
     JUMP_RUN,
     ROOT_RUN,
@@ -452,7 +453,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             d.init()
             self.assertEqual(d.final_scope(), 'required')
             self.assertEqual(d.code_route(), 'fix')
-            self.assertEqual(d.finish('code', f_sha, d.fix_receipt(), 'fixed final issue'), 'again')
+            self.assertEqual(finish_code(d, f_sha, d.fix_receipt(), 'fixed final issue'), 'again')
             # After committing fix, HEAD advanced -> .fix_code shortcut must NOT stay armed!
             self.assertEqual(d.code_route(), 'review')
 
@@ -594,7 +595,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             r1 = d.review_receipt('code', c1, self._report(findings=['fix 1']))
             d.review_action(c1, r1)
             Path('u1.txt').write_text('v1\n', encoding='utf-8')
-            d.finish('code', c1, r1, 'fixed 1')
+            finish_code(d, c1, r1, 'fixed 1')
             # Add CE peer policy coinciding with agy
             d.store('partial-review', {
                 'kind': 'code', 'scope': 'U1', 'base': d.load('scope')['base'], 'head': d.head(),
@@ -636,7 +637,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             ))
             d.review_action(c2, r2)
             Path('u1.txt').write_text('v2\n', encoding='utf-8')
-            d.finish('code', c2, r2, 'fixed 2')
+            finish_code(d, c2, r2, 'fixed 2')
 
         # Switched child exhausts remaining 1 round -> continue-review MUST preserve agy/gemini-4-neon-high@high!
         child_exhausted = self._archon_run(
@@ -869,7 +870,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             self.assertEqual(d.code_route(), 'fix')
             self.assertNotIn('_recovery_token', d.fix_receipt())
             Path('u1.txt').write_text('v1 fixed\n', encoding='utf-8')
-            self.assertEqual(d.finish('code', c_sha, d.fix_receipt(), 'fixed'), 'again')
+            self.assertEqual(finish_code(d, c_sha, d.fix_receipt(), 'fixed'), 'again')
             # In round 2 (new HEAD), even if fix-receipt exists without stage-resume, shortcut MUST NOT fire!
             c2 = d.begin('code')
             d.store('fix-receipt', {'scope': 'U1', 'base': d.load('scope')['base'], 'sha': c2, 'report': self._report(findings=['f2'])})

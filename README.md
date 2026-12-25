@@ -25,6 +25,7 @@ Checks for `execute-plan`, neither of which calls a model:
 mise install
 mise run execute-plan-check   # unit tests and Archon workflow validation
 mise run execute-plan-smoke   # real Archon and Git in a disposable repository, synthetic agents
+mise run execute-plan-adoption-smoke   # resume from stale prior-run evidence without repeating implementation
 ```
 
 ## License

@@ -4,6 +4,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from fixture_env import finish_code
+
 import test_execute_plan as fixture
 
 d = fixture.d
@@ -71,7 +73,7 @@ class PlanModulesTest(unittest.TestCase):
         first_sha = d.begin('code')
         Path('u1.txt').write_text('v2\n')
         self.assertEqual(
-            d.finish('code', first_sha, self.report(findings=['fix edge case']), 'fixed edge case; pytest test_u1.py: 6 passed'),
+            finish_code(d, first_sha, self.report(findings=['fix edge case']), 'fixed edge case; pytest test_u1.py: 6 passed'),
             'again',
         )
         self.assertEqual(self.modules_file.read_text(), doc)
@@ -122,7 +124,7 @@ class PlanModulesTest(unittest.TestCase):
         self.assertNotIn('feature-plan-modules.md', patch_text)
         Path('u4.txt').write_text('U4 integrated\n')
         self.assertEqual(
-            d.finish('code', final_first, self.report(findings=['align U4']), 'aligned U4; full integration suite green'),
+            finish_code(d, final_first, self.report(findings=['align U4']), 'aligned U4; full integration suite green'),
             'again',
         )
         self.assertIn('- Whole-plan acceptance: Pending', self.modules_file.read_text())

@@ -31,13 +31,17 @@ refactored = '''def names(rows):
 '''
 
 
+fixed_order = original.replace('result.sort()', 'result.sort(reverse=True)')
+
+
 def agent(node):
     def report(*findings):
         return dict(coverage_complete=True, findings=findings, blockers=[], summary='fixture review',
                     skills=['fixture-reviewer 1.2.3'], missing_tasks=[], decisions=[], prerequisites=[],
-                    external_review=None, role_routes=None)
+                    external_review=None, role_routes=None, artifact_failure=None)
 
     text = plan.read_text()
+    method = sys.stdin.read() if node in ('code_review', 'fix_code', 'impl_reconcile') else ''
     replacement = Path($ARTIFACTS_DIR) / 'execute-plan-replacement.json'
     if node in ('plan_review', 'code_review') and replacement.exists():
         recovery = json.loads((replacement.parent / 'execute-plan-recovery.json').read_text())
@@ -102,8 +106,58 @@ def agent(node):
         target.write_text('first')
         git add -- @(target)
         git commit -qm implement
-        return dict(status='complete', not_published=True, verification='fixture', skills=['fixture-worker 4.5.6'],
-                    handoff=handoff, blocker=None)
+        if 'reconcile fixture' in text:
+            # First pass intentionally omits verification_evidence to exercise 1-shot impl_reconcile.
+            return dict(status='complete', not_published=True, behavior_change=True,
+                        verification='tests passed', verification_evidence=[],
+                        skills=['fixture-worker 4.5.6'], handoff=handoff, blocker=None)
+        if 'simplify fixture' in text:
+            ev = [dict(
+                target=scope,
+                behavior_changed=True,
+                existing_tests_inspected=[],
+                tests_added_or_changed=[],
+                tests_reused_unchanged=[],
+                red_or_characterization=None,
+                commands_run=[dict(command='python3 -m py_compile names.py', outcome='ok')],
+                exception_reason='fixture smoke module',
+            )]
+            return dict(status='complete', not_published=True, behavior_change=True,
+                        verification='fixture', verification_evidence=ev,
+                        skills=['fixture-worker 4.5.6'], handoff=handoff, blocker=None)
+        return dict(status='complete', not_published=True, behavior_change=False,
+                    verification='fixture', verification_evidence=[],
+                    skills=['fixture-worker 4.5.6'], handoff=handoff, blocker=None)
+    if node == 'impl_reconcile':
+        assert 'reconcile fixture' in text, 'unexpected impl_reconcile dispatch'
+        artifacts = Path($ARTIFACTS_DIR)
+        prior = json.loads((artifacts / 'execute-plan-impl-reconcile.json').read_text())['prior_head']
+        assert $(git rev-parse HEAD).strip() == prior
+        assert 'Evidence-only reconciliation' in method and f'Keep prior_head ({prior})' in method, method
+        if 'resume reconcile fixture' in text:
+            with (artifacts / 'fixture-reconcile-calls').open('x') as calls:
+                print(prior, file=calls)
+        test_file = Path('test_names.py')
+        test_file.write_text('from names import names\nassert names([{"active": True, "name": "a"}]) == ["a"]\n')
+        git add -- @(test_file)
+        git commit -qm 'add missing test in reconcile'
+        assert !(python3 -B test_names.py).returncode == 0
+        handoff = None
+        if tomllib.loads(config.read_text()).get('template') == 'compound-engineering':
+            handoff = dict(simplified_through=None, proof_tests=['test_names.py'], settled_decision_conflicts=[])
+        ev = [dict(
+            target=scope,
+            behavior_changed=True,
+            existing_tests_inspected=[],
+            tests_added_or_changed=['test_names.py'],
+            tests_reused_unchanged=[],
+            red_or_characterization='added test_names.py against committed names.py',
+            commands_run=[dict(command='python3 -B test_names.py', outcome='passed')],
+            exception_reason=None,
+        )]
+        return dict(status='complete', not_published=True, behavior_change=True,
+                    verification='reconciled with test_names.py', verification_evidence=ev,
+                    skills=['fixture-worker 4.5.6'], handoff=handoff, blocker=None)
     if node == 'simplify':
         assert 'CE simplify fixture' in text, 'unexpected simplify dispatch'
         assert source.read_text() == original
@@ -119,6 +173,14 @@ def agent(node):
     fix_count = 0 if (not (six_fixes or final_three_fixes) or not target.exists() or done_target) else len(target.read_text().splitlines()) - (1 if six_fixes else 0)
     needs_fix = not done_target
     if node == 'code_review':
+        if 'resume reconcile fixture' in text:
+            artifacts = Path($ARTIFACTS_DIR)
+            assert (artifacts / 'fixture-implement-calls').read_text().splitlines() == ['U1']
+            prior = (artifacts / 'fixture-reconcile-calls').read_text().strip()
+            git merge-base --is-ancestor @(prior) HEAD
+            assert 'test_names.py' in method and 'python3 -B test_names.py' in method, method
+        if 'dirty fix fixture' in text and done_target:
+            assert 'test_order.py' in method and 'fix ordering' in method, method
         marker = Path($ARTIFACTS_DIR) / 'fixture-code-disconnected'
         if 'lost code receipt' in text and not marker.exists():
             marker.touch()
@@ -130,6 +192,22 @@ def agent(node):
             result.update(prerequisites=['renew authentication'])
         return result
     assert node == 'fix_code', node
+    if 'dirty fix fixture' in text:
+        marker = Path($ARTIFACTS_DIR) / 'fixture-dirty-fix'
+        if not marker.exists():
+            assert needs_fix
+            marker.write_text($(git rev-parse HEAD).strip())
+            source.write_text(fixed_order)
+            target.write_text(expected)
+            return dict(complete=True, behavior_change=True, evidence='fix ordering', verification_evidence=[], blocker=None)
+        assert $(git rev-parse HEAD).strip() == marker.read_text() and source.read_text() == fixed_order
+        assert 'Evidence-only recovery mode' in method
+        Path('test_order.py').write_text('from names import names\nassert names([dict(active=True, name=n) for n in "ab"]) == ["b", "a"]\n')
+        python3 -B test_order.py
+        entry = dict(target='fix ordering', behavior_changed=True, existing_tests_inspected=[],
+                     tests_added_or_changed=['test_order.py'], tests_reused_unchanged=[], red_or_characterization=None,
+                     commands_run=[dict(command='python3 -B test_order.py', outcome='passed')], exception_reason=None)
+        return dict(complete=True, behavior_change=True, evidence='fix ordering', verification_evidence=[entry], blocker=None)
     assert needs_fix, 'clean review should never invoke the fixer'
     if exhaust_final:
         previous = target.read_text() if target.exists() else ''
@@ -141,14 +219,26 @@ def agent(node):
         target.write_text(target.read_text() + f'\nfix {fix_count + 1}')
     else:
         target.write_text(expected)
-    return dict(complete=True, evidence='checked', blocker=None)
+    return dict(complete=True, behavior_change=False, evidence='checked', verification_evidence=[], blocker=None)
 
 
 def fake_turns(nodes):
     for node in nodes:
         if 'prompt' in node:
-            node.pop('prompt')
-            node['bash'] = shlex.join([sys.executable, '-m', 'xonsh', '--no-rc', str(script), node['id']])
+            prompt = node.pop('prompt')
+            command = shlex.join([sys.executable, '-m', 'xonsh', '--no-rc', str(script), node['id']])
+            method = {'code_review': '$review_method.output', 'fix_code': '$fix_method.output',
+                      'impl_reconcile': '$impl_reconcile_method.output'}.get(node['id'])
+            if method:
+                assert method in prompt, (node['id'], prompt)
+                command = f'method={method}\nprintf \'%s\' "$method" | ' + command
+            node['bash'] = command
+        elif node['id'] == 'implementation_route':
+            # Seed a real suspended gate before routing. Archon must skip implement and join via resume_reconcile.
+            seed = shlex.join([sys.executable, '-m', 'xonsh', '--no-rc', str(script), 'implement'])
+            node['bash'] = ('if grep -q "resume reconcile fixture" "$INPUTS_PLAN"; then\n'
+                            f'  {seed} | python3 "$INPUTS_HOME/scripts/execute_plan.py" impl-verified | grep -qx reconcile || exit 1\n'
+                            'fi\n' + node['bash'])
         elif node['id'] == 'plan_route':
             node['bash'] = ('if [ -e "$ARTIFACTS_DIR/fixture-interrupt-decision" ]; then '
                             'mv "$ARTIFACTS_DIR/fixture-interrupt-decision" "$ARTIFACTS_DIR/fixture-stopped-decision"; '
@@ -178,7 +268,27 @@ def run_plan(home, content, commits, modules, final_rounds):
     git commit -qm fixture
     sha = $(git rev-parse HEAD).strip()
     driver = str(home / 'scripts' / 'execute_plan.py')
-    if 'after clean commit' in content:
+    if 'dirty fix fixture' in content:
+        env = __xonsh__.env.detype()
+        failed = subprocess.run([sys.executable, driver, 'approve', str(plan), sha], env=env)
+        assert failed.returncode
+        marker, = Path($ARCHON_HOME).rglob('fixture-dirty-fix')
+        blocker = json.loads((marker.parent / 'execute-plan-stage-blocker.json').read_text())
+        assert blocker['category'] == 'missing_input' and blocker['evidence_only_recovery'], blocker
+        ref, = $(git for-each-ref --contains @(sha) '--format=%(refname)' 'refs/heads/execute-plan/*').splitlines()
+        cwd = Path($(git for-each-ref '--format=%(worktreepath)' @(ref)).strip())
+        assert $(git -C @(cwd) rev-parse HEAD).strip() == marker.read_text()
+        frozen = (cwd / source).read_bytes()
+        assert b'reverse=True' in frozen and not (cwd / 'test_order.py').exists()
+        pinned = Path($(git -C @(cwd) rev-parse --absolute-git-dir).strip()) / 'execute-plan-runtime'
+        env.update(ARTIFACTS_DIR=str(marker.parent), INPUTS_REV=sha, INPUTS_HOME=str(pinned), INPUTS_PLAN=str(plan))
+        subprocess.run([sys.executable, str(pinned / 'scripts/execute_plan.py'), 'resume-stage', '--from', 'fix'],
+                       cwd=cwd, env=env, check=True)
+        archon workflow resume @(marker.parent.name)
+        assert (cwd / source).read_bytes() == frozen
+        assert (marker.parent / 'fixture-implement-calls').read_text().splitlines() == ['U1']
+        assert 'test_order.py' in $(git -C @(cwd) show @(f'HEAD:{journal}'))
+    elif 'after clean commit' in content:
         failed = subprocess.run([sys.executable, driver, 'approve', str(plan), sha], env=__xonsh__.env.detype())
         assert failed.returncode
         marker, = Path($ARCHON_HOME).rglob('fixture-result-lost')
@@ -228,7 +338,7 @@ def run_plan(home, content, commits, modules, final_rounds):
             assert 'lost receipt' in content
             receipt = dict(coverage_complete=True, findings=['ambiguous'], blockers=[], skills=['fixture-reviewer 1.2.3'])
         receipt.update(missing_tasks=[], decisions=[], prerequisites=[], summary='fixture re-reviewed resolved decision',
-                       external_review=None, role_routes=None)
+                       external_review=None, role_routes=None, artifact_failure=None)
         subprocess.run([sys.executable, driver, 'supply-review', token], input=json.dumps(receipt),
                        text=True, env=env, cwd=cwd, check=True)
         if 'lost bookkeeping' in content:
@@ -261,7 +371,8 @@ def run_plan(home, content, commits, modules, final_rounds):
     else:
         assert 'Implementation skills: fixture-worker 4.5.6' in log
         if 'generic simplify fixture' in content:
-            assert show(source) == original.strip()
+            expected_source = fixed_order if 'dirty fix fixture' in content else original
+            assert show(source) == expected_source.strip()
             assert any(line.startswith('Simplify:') and 'skipped' in line for line in log), log
     assert show(plan.with_name('example-plan-review.md')).splitlines().count('No findings.') == 1
     modules_doc = show(plan.with_name('example-plan-modules.md'))
@@ -379,6 +490,11 @@ print(d.finish(*args[:2], report, *args[2:]) if cmd == 'finish' else d.review_ac
 
         config.write_text(generic_config)
         run_plan(home, '### U1. Filter active names (generic simplify fixture)\n', 6, ['U1'], 0)
+        run_plan(home, '### U1. Filter active names (generic simplify fixture; dirty fix fixture)\n', 6, ['U1'], 0)
+        reconciled_ws = run_plan(home, '### U1. Filter active names (generic simplify fixture; reconcile fixture)\n', 7, ['U1'], 0)
+        assert $(git -C @(reconciled_ws) ls-files --error-unmatch test_names.py).strip() == 'test_names.py'
+        assert 'Verification evidence:' in $(git -C @(reconciled_ws) show @(f'HEAD:{journal}'))
+        run_plan(home, '### U1. Filter active names (generic simplify fixture; resume reconcile fixture)\n', 7, ['U1'], 0)
         git restore --source=main --staged --worktree -- @(config)
         run_plan(home, '### U1. Filter active names (CE simplify fixture)\n', 7, ['U1'], 0)
 

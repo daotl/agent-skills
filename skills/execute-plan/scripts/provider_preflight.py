@@ -56,7 +56,7 @@ _PROVIDER_CLI_MAP = {
 }
 
 _WRITE_STAGES = frozenset({'plan_review', 'implement', 'simplify', 'fix_code'})
-_EXEC_STAGES = frozenset({'implement', 'simplify', 'fix_code'})
+_EXEC_STAGES = frozenset({'implement', 'simplify', 'fix_code', 'adoption_evidence'})
 
 _PROBE_SKIP_EXTENSIONS = frozenset({
     '.db', '.db-wal', '.db-shm', '.db-journal',
@@ -156,6 +156,10 @@ def diagnose_stop(run, record, artifacts):
             'human product decision required; switching providers will not answer product questions',
             decisions=decisions,
         )
+
+    from adoption_run import receipt_rejection
+    if status == 'failed' and receipt_rejection(artifacts, first_node, node_error, record):
+        return _result('invalid_response', 'adoption evidence receipt rejected; collect a new receipt once')
 
     # 2. Quota exhaustion
     if lr.is_quota_failure(node_error, attention=attention, recovery=recovery, stage_blocker=stage_blocker):

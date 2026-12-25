@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from fixture_env import finish_code
+
 from fixture_env import isolate_fixture_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -120,7 +122,7 @@ class StageJumpTestBase(unittest.TestCase):
                     rep = d.review_receipt('code', c_sha, self._report(findings=['minor nit']))
                     self.assertEqual(d.review_action(c_sha, rep), 'fix')
                     Path('u1.txt').write_text('imported U1 code refined\n')
-                    self.assertEqual(d.finish('code', c_sha, rep, 'refined U1'), 'again')
+                    self.assertEqual(finish_code(d, c_sha, rep, 'refined U1'), 'again')
         return d.head()
 
     def _archon_run(self, run_id, *, artifacts, home, status='paused', continuation=None, jump=None,
@@ -414,7 +416,7 @@ class StageJumpTest(StageJumpTestBase):
             rep1 = d.review_receipt('code', u5_sha1, self._report(findings=['fix u5 edge case']))
             self.assertEqual(d.review_action(u5_sha1, rep1), 'fix')
             Path('u5.txt').write_text('u5 v2\n')
-            self.assertEqual(d.finish('code', u5_sha1, rep1, 'fixed u5 edge case'), 'again')
+            self.assertEqual(finish_code(d, u5_sha1, rep1, 'fixed u5 edge case'), 'again')
             u5_sha2 = d.begin('code')
             rep2 = d.review_receipt('code', u5_sha2, self._report())
             self.assertEqual(d.review_action(u5_sha2, rep2), 'clean')
@@ -495,7 +497,7 @@ class StageJumpTest(StageJumpTestBase):
                 r = d.review_receipt('code', s, self._report(findings=[f'u3 issue {i}']))
                 self.assertEqual(d.review_action(s, r), 'fix')
                 Path('u3.txt').write_text(f'u3 v{i}\n')
-                self.assertEqual(d.finish('code', s, r, f'u3 fix {i}'), 'again')
+                self.assertEqual(finish_code(d, s, r, f'u3 fix {i}'), 'again')
 
         # 2) Continue U3 code review from the jumped run (jump -> continue-review!).
         run2 = self._archon_run(CHILD_RUN, artifacts=jump1_artifacts, home=jump1_runtime,
@@ -752,7 +754,7 @@ class StageJumpTest(StageJumpTestBase):
             f_rep = d.review_receipt('code', f_sha, self._report(findings=['final nit']))
             self.assertEqual(d.review_action(f_sha, f_rep), 'fix')
             Path('u2.txt').write_text('U2 refined\n')
-            self.assertEqual(d.finish('code', f_sha, f_rep, 'fix final nit'), 'again')
+            self.assertEqual(finish_code(d, f_sha, f_rep, 'fix final nit'), 'again')
         check_rejected(paused, 'final-plan:review', 'all modules are already resolved')
 
     def test_legacy_run_without_modules_file(self):
