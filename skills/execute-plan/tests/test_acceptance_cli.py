@@ -79,6 +79,42 @@ def accept_plan(*args, failure, revalidate):
         self.enterContext(patch.object(cli, 'archon', archon))
         self.snapshot.write_text(json.dumps([RUN, *cli.resolve(RUN)], default=str))
 
+    def test_pinned_010_preflight_conflict_has_recovery_instructions(self):
+        node = 'review_plan.plan_receipt'
+        self.record['first_failed_node'] = node
+        recovery = self.artifacts / 'execute-plan-recovery.json'
+        recovery.write_text('{"kind":"plan"}')
+        reason = 'not_run external review cannot carry a failure_class'
+        self.record['nodes'][1].update(node_id=node, error=f'{reason}; recovery: {recovery}; inspect the receipt')
+        self.driver.write_text('''def version():
+    return '0.10.0'
+def acceptance_status(failure):
+    raise ValueError('not_run external review cannot carry a failure_class')
+def accept_plan(*args, **kwargs):
+    raise AssertionError('never dispatch a decision to an unsupported runtime')
+''')
+        original = self.driver.read_bytes()
+        for cmd, extra in [('acceptance-context', []), ('accept-plan', ['--context', 'stale', '--reason', 'accept'])]:
+            with self.assertRaisesRegex(ValueError, r'unsupported.*0\.10\.0.*supply-review'):
+                cli.dispatch(cmd, '--run', RUN, *extra)
+        self.assertEqual(self.driver.read_bytes(), original)
+        self.assertEqual(recovery.read_text(), '{"kind":"plan"}')
+        node = 'review_plan.plan_sha'
+        self.record['first_failed_node'] = node
+        self.record['nodes'][1].update(node_id=node, error='blocked review: inspect recovery artifact and supply a fresh review')
+        peer = dict(status='not_run', usable_receipt=False, failure_class='preflight_unavailable', failure_reason='offline')
+        saved = json.dumps(dict(kind='plan', scope='plan', reason=reason, external_review=peer,
+                                report=dict(coverage_complete=False, external_review=peer)))
+        recovery.write_text(saved)
+        for cmd, extra in [('acceptance-context', []), ('accept-plan', ['--context', 'stale', '--reason', 'accept'])]:
+            with self.assertRaisesRegex(ValueError, r'unsupported.*0\.10\.0.*supply-review'):
+                cli.dispatch(cmd, '--run', RUN, *extra)
+        self.assertEqual(recovery.read_text(), saved)
+        recovery.write_text(saved.replace(reason, 'other failure'))
+        with self.assertRaisesRegex(ValueError, '^not_run external review'):
+            cli.dispatch('acceptance-context', '--run', RUN)
+        self.assertFalse((self.artifacts / 'execute-plan-acceptance.json').exists())
+
     def test_pinned_revalidation_rejects_changed_run_before_acceptance(self):
         original = json.loads(self.snapshot.read_text())
         for index, value in enumerate(['other.py', 'other-dir', dict(original[3], extra='new'),

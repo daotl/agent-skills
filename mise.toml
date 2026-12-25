@@ -22,6 +22,10 @@ run = [
   "DATABASE_URL='' archon validate workflows execute-plan --workflow-source skills/execute-plan/assets",
 ]
 
+[tasks.execute-plan-adoption-smoke]
+description = "Smoke-test prior-run adoption with real Archon, Git, and synthetic agents"
+run = "PYTHONDONTWRITEBYTECODE=1 uv run --no-project --with pyyaml skills/execute-plan/tests/adoption_smoke.py"
+
 [tasks.execute-plan-smoke]
 description = "Run execute-plan against a disposable repository with real Archon and Git and synthetic agents"
 run = "PYTHONDONTWRITEBYTECODE=1 uvx --from xonsh --with pyyaml xonsh --no-rc skills/execute-plan/tests/smoke.xsh"

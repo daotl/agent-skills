@@ -885,6 +885,8 @@ class ProviderSwitchProbesAndRoutingTests(ProviderSwitchTestBase):
         self.assertFalse(triaged_bad['technical_details']['provider_switch']['routing_verified'])
         self.assertIn('routing_mismatch', triaged_bad['technical_details']['provider_switch'])
         self.assertTrue(any('archon workflow cancel' in opt for opt in triaged_bad['recovery_options']))
+        self.assertTrue(any(f'parent `{ROOT_RUN}`' in opt and 'rerun the original' in opt
+                            for opt in triaged_bad['recovery_options']))
 
         triaged_ok = rw.inspect_run(
             SWITCH_CHILD_RUN,

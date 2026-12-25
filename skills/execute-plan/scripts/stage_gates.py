@@ -1,5 +1,7 @@
 """Implementation, reconciliation, simplification, and fix verification gates."""
 from contextlib import contextmanager
+import hashlib
+import json
 import os
 from pathlib import Path
 import shlex
@@ -39,7 +41,7 @@ def _write_verification(d, scope, base, rev, ran, reported, *, evidence=None):
                                  **d.pm.verification_record(ran, reported, evidence=evidence)))
 
 
-def record_verify_exception(d, exc, *, stage, module, base, fix_digest=None, raw_receipt=None, head=None):
+def record_verify_exception(d, exc, *, stage, module, base, fix_digest=None, raw_receipt=None, head=None, sealed_fix=False):
     """Only a completed failing command can establish eligibility for explicit rework."""
     if isinstance(exc, subprocess.CalledProcessError):
         command = shlex.join(exc.cmd) if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd)
@@ -53,7 +55,11 @@ def record_verify_exception(d, exc, *, stage, module, base, fix_digest=None, raw
     return sb.record_stage_blocker(
         d, stage=stage, module=module, base=base, raw_receipt=raw_receipt, reason=reason,
         category='verification_failed' if failed else 'environment_unavailable',
-        failed_fix_digest=fix_digest if failed else None,
+        failed_fix_digest=fix_digest if failed and not sealed_fix else None,
+        unblock_condition=('Keep HEAD and sealed edits unchanged. Do not commit. If repairing the environment alone '
+                           'suffices, run resume-stage and resume the workflow to retry verification. Otherwise preserve '
+                           'the failed edits separately, restore the clean reviewed checkout and supply a full replacement '
+                           'review via recovery-context and supply-review before running resume-stage.' if sealed_fix else None),
         process=dict(exit_code=code, command=command, stdout=stdout, stderr=stderr, log_path=None),
         head=head,
     )
@@ -231,7 +237,7 @@ def run_implemented(d, receipt, *, process=None):
     return 'verified'
 
 
-def _work_receipt(d, receipt, scope, base, rev, gate, process, *, reconcile=False, record_blocker=True):
+def _work_receipt(d, receipt, scope, base, rev, gate, process, *, reconcile=False, record_blocker=True, reject_content=None):
     """Share executor failure reporting, without imposing new fields on legacy callers."""
     simplify = gate == 'modules.simplify_verified'
     agent = 'modules.simplify' if simplify else ('modules.impl_reconcile' if reconcile else 'modules.implement')
@@ -270,10 +276,22 @@ def _work_receipt(d, receipt, scope, base, rev, gate, process, *, reconcile=Fals
             if not simplify:
                 handoff = sg.handoff(d, parsed, scope, base, rev, inspect_files=False, resolve=False)
         except (ve.EvidenceInspectionError, OSError, subprocess.CalledProcessError) as exc:
+            if reject_content is not None:
+                raise
             if not record_blocker:
                 raise ValueError(f'evidence inspection blocked: {exc}') from exc
             _inspection_blocked(d, {'scope': scope, 'base': base}, gate, parsed, process, exc, head=rev)
         except ValueError as exc:
+            # Only a completed, unpublished receipt without explicit blockers is a correction candidate.
+            if (reject_content is not None and status == 'complete' and parsed.get('not_published') is True
+                    and blocker is None):
+                raw_handoff = parsed.get('handoff')
+                conflicts = raw_handoff.get('settled_decision_conflicts') if isinstance(raw_handoff, dict) else None
+                questions = [f"{c.get('decision')}: {c.get('evidence')}" for c in conflicts
+                             if isinstance(c, dict) and c.get('routing') == 'blocker'] if isinstance(conflicts, list) else []
+                if questions:
+                    stop('blocking settled decision conflicts', 'human_decision_required', questions=questions)
+                reject_content(str(exc), parsed)
             stop(str(exc))
         if handoff:
             flagged_conflicts = [c for c in handoff['settled_decision_conflicts']
@@ -992,7 +1010,8 @@ def verify_candidate(d, changes, candidate, verify_stage, scope, base, before_di
             entries = (saved_fe or {}).get('evidence', {}).get('entries') if isinstance(saved_fe, dict) else None
             if isinstance(saved_fix, dict) and isinstance(entries, list) and entries:
                 sb.save_fix_observations(d, saved_fix, entries)
-        rec = record_verify_exception(d, exc, stage=verify_stage, fix_digest=before_digest, module=scope, base=base)
+        rec = record_verify_exception(d, exc, stage=verify_stage, fix_digest=before_digest, module=scope, base=base,
+                                      sealed_fix=bool(before_digest and d.rf.active(d)))
         if published is not None:
             published.append(rec)
         raise
@@ -1058,7 +1077,13 @@ def prepare_fix_candidate(d, changes, scope, base, *, fail_fix=None):
     return candidate
 
 
-def run_check_fix(d, reviewed, raw_fix, *, process=None, executor_failure=None):
+def fix_digest(result, reported):
+    # Workflow stdout transport may strip surrounding whitespace from the reported summary.
+    summary = reported.strip() if isinstance(reported, str) else reported
+    return hashlib.sha256(json.dumps([result, summary], sort_keys=True).encode()).hexdigest()
+
+
+def run_check_fix(d, reviewed, raw_fix, *, process=None, executor_failure=None, publish=True):
     """Validate fix_code output, recording rich blocker diagnostics on failure or unstructured output."""
     d.require_branch()
     scope_ctx = d.load('scope')
@@ -1202,6 +1227,8 @@ def run_check_fix(d, reviewed, raw_fix, *, process=None, executor_failure=None):
                 raise
 
         completed = parsed.get('complete') is True
+        if completed and not publish:
+            d.rf.check_delivery(d, parsed.get('evidence'))
         candidate_tree = None
         if completed and changes:
             if saved is None:
@@ -1320,8 +1347,11 @@ def run_check_fix(d, reviewed, raw_fix, *, process=None, executor_failure=None):
 
     if publish_fix_evidence is not None:
         d.store('fix-evidence', publish_fix_evidence)
-    d.file_for('stage-resume').unlink(missing_ok=True)
-    sb.clear_active_blocker(d, resolution='fix_verified')
+    accepted = publish_fix_evidence if publish_fix_evidence is not None else prior_fe
+    d.store('fix-receipt', {**d.load('fix-receipt'), 'accepted_fix': fix_digest(accepted, publish_evidence_text)})
+    if publish:
+        d.file_for('stage-resume').unlink(missing_ok=True)
+        sb.clear_active_blocker(d, resolution='fix_verified')
     return publish_evidence_text
 
 

@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import re
+import stat
 
 import plan_modules as pm
 import workflow_config as wc
@@ -249,14 +250,18 @@ def routes_coincide(primary_route, peer_route):
     return False
 
 
-def _read_ce_peer_config():
+def _read_ce_peer_config(*, strict=False):
     """Inspect .compound-engineering/config.yaml (if present) for configured external review peer settings."""
     path = Path('.compound-engineering/config.yaml')
-    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
-        return None
     try:
-        text = path.read_text(encoding='utf-8')
-    except OSError:
+        _require(stat.S_ISDIR(path.parent.lstat().st_mode) and stat.S_ISREG(path.lstat().st_mode),
+                 'unsafe peer policy path')
+        text = path.read_text(encoding='utf-8-sig')
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f'cannot inspect peer policy: {exc}') from exc
         return None
 
     peer_provider = None
@@ -264,16 +269,26 @@ def _read_ce_peer_config():
     require_independent = False
     for raw in text.splitlines():
         line = raw.split('#', 1)[0].strip()
+        # Authorization supports simple block mappings only. Never ignore an
+        # unparsed key (flow mappings, escapes, aliases or explicit YAML keys).
+        if strict and line:
+            _require(re.fullmatch(
+                r'''(?:[\w.-]+|'[\w.-]+'|"[\w.-]+")\s*:(?:\s*(?:[^\s'"\{\}\[\]\\][^'"\{\}\[\]\\]*|'[^'\{\}\[\]\\]*'|"[^"\{\}\[\]\\]*"))?''',
+                line), 'unsupported peer policy YAML; use simple block mappings')
         if not line or ':' not in line:
             continue
         key, val = (part.strip() for part in line.split(':', 1))
+        if strict and val and not (val[0] in ("'", '"') and val[-1] == val[0]):
+            _require(not re.search(r':(?:\s|$)', val),
+                     'unsupported peer policy YAML; use simple block mappings')
+        key = key.strip("'\"")
         val_clean = val.strip('\'"')
         if key in ('review_peer', 'peer_provider', 'external_review_provider', 'cross_model_peer', 'review_agent') and val_clean:
             peer_provider = val_clean
         elif key in ('peer_model', 'external_review_model') and val_clean:
             peer_model = val_clean
         elif key in ('require_independent_peer', 'strict_independent_peer', 'independent_peer_required'):
-            require_independent = val_clean.lower() in ('true', 'yes', '1')
+            require_independent = require_independent or val_clean.lower() not in ('false', 'no', '0', 'off')
     if peer_provider or peer_model or require_independent:
         return {
             'provider': peer_provider,
@@ -598,6 +613,20 @@ def format_role_routes(report):
     return f"Role routes: {'; '.join(parts)}" if parts else None
 
 
+def _adopted_execution_route(d):
+    from acceptance_cli import archon
+    route = wc.read_pinned_route(d.WORKFLOWS)
+    if route.get('provider') and not is_underspecified_generic_router(route):
+        return route
+    identity = d.load('run')
+    run = archon('workflow', 'get', identity['run_id'], '--verbose')
+    _require(run.get('id') == identity['run_id'] and run.get('workflow_name') == 'execute-plan'
+             and Path(run.get('working_path', '')).resolve() == Path(identity['workspace']),
+             'cannot verify the adopted review execution route')
+    provider, model, effort = extract_ai_configuration_route(run)
+    return {k: route.get(k) or value for k, value in (('provider', provider), ('model', model), ('effort', effort))}
+
+
 def active_route_context(d):
     """Return active switched/inherited (route, peer_eligibility, lineage) from run artifacts, or (None, {}, {})."""
     if not os.environ.get('ARTIFACTS_DIR'):
@@ -612,6 +641,10 @@ def active_route_context(d):
             'authorization': sw.get('authorization') if isinstance(sw.get('authorization'), dict) else {},
         }
         return res, peer_elig, lineage
+    for key in ('adoption', 'adoption-baseline'):
+        if d.file_for(key).exists() and (d.load(key).get('require_independent_peer') is True
+                                      or (_read_ce_peer_config() or {}).get('require_independent_peer')):
+            return _adopted_execution_route(d), {'require_independent_peer': True, 'adoption_bound': True}, {}
     for key in ('continuation', 'jump'):
         if d.file_for(key).exists():
             doc = d.load(key)
@@ -682,7 +715,7 @@ PEER_POLICY_STRICT_REQUIRED = (
     '(omitted, not_run, and local_fallback cannot satisfy strict peer policy)'
 )
 PEER_POLICY_MISSING_ID = (
-    'completed external_review during a switched run must identify peer provider or route to verify independence'
+    'completed external_review must identify peer provider or route to verify independence'
 )
 PEER_POLICY_GENERIC_ROUTER = (
     'completed external_review using generic router (pi/custom) must identify the underlying vendor '
@@ -701,20 +734,29 @@ PEER_POLICY_REJECTION_REASONS = (
 
 
 def validate_switched_external_review(d, ext, *, route_context=None):
-    """Enforce switched/inherited peer-independence and strict-peer rules on a review receipt's external_review."""
+    """Enforce repository and inherited peer policy on original and replayed receipts."""
     if route_context is None:
         active_route, peer_elig, _ = active_route_context(d)
         require_peer_id = True
     else:
         active_route, peer_elig, require_peer_id = route_context
-    if active_route is None and not peer_elig:
+    # A checkout can require a peer before any switch, and can strengthen inherited policy.
+    configured = _read_ce_peer_config() or {}
+    strict = configured.get('require_independent_peer') or peer_elig.get('require_independent_peer')
+    if active_route is None and not strict:
         return
-    if peer_elig.get('require_independent_peer'):
+    if strict:
         _require(
             ext is not None and ext['status'] == 'completed',
             PEER_POLICY_STRICT_REQUIRED,
         )
-    if ext is not None and ext['status'] == 'completed' and (isinstance(active_route, dict) or peer_elig.get('require_independent_peer')):
+        if active_route is None and route_context is None:
+            active_route = wc.read_pinned_route(d.WORKFLOWS)
+        if peer_elig.get('adoption_bound'):
+            _require(isinstance(active_route, dict) and _valid_route_id(active_route.get('provider'))
+                     and not is_underspecified_generic_router(active_route),
+                     'cannot prove peer independence without the adopted review primary execution route')
+    if ext is not None and ext['status'] == 'completed':
         has_peer_id = bool(_split_route_segments(ext.get('provider')) or _split_route_segments(ext.get('route')))
         if require_peer_id:
             _require(has_peer_id, PEER_POLICY_MISSING_ID)

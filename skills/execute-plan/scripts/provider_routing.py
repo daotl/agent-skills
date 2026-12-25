@@ -452,6 +452,15 @@ def evaluate_run_routing(run_doc, log_text, expected_route):
     }
 
 
+def require_adoption_collector_route(run_id, expected_route):
+    """Accept only successful execution on the bound route, never static route metadata."""
+    logs = fetch_workflow_logs(run_id)
+    events = [event for event in extract_provider_events_from_logs(logs)
+              if event.get('node_id') == 'adoption_evidence']
+    proof = summarize_route_events(events, expected_route)
+    require(proof['verified'], 'adoption evidence retry collector route is not verified; inspect the stopped run and provider logs')
+
+
 def verify_switch_routing(
     child_run_id,
     expected_route,

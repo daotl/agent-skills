@@ -1,52 +1,17 @@
 import os
-import sys
 from pathlib import Path
-import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 
-from fixture_env import check_fixture_fix, finish_code, isolate_fixture_env
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+from review_fixtures import ExecutePlanFixtureMixin, d  # noqa: E402
+from fixture_env import check_fixture_fix, finish_code  # noqa: E402
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-import execute_plan as d  # noqa: E402
 
-
-class ExecutePlanTest(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch.dict(os.environ))
-        isolate_fixture_env(os.environ)
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        old = Path.cwd()
-        os.chdir(tmp.name)
-        self.addCleanup(os.chdir, old)
-        d.git('init', '-qb', 'fixture')
-        d.git('config', 'user.name', 'Test')
-        d.git('config', 'user.email', 'test@example.invalid')
-        self.plan = Path('docs/dev/plans/feature-plan.md')
-        self.plan.parent.mkdir(parents=True)
-        Path(d.CE_CONFIG).parent.mkdir()
-        Path(d.CE_CONFIG).write_text('# CE artifact root\ndocs_root: docs/dev\n')
-        self.plan.write_text('### U1. One\n### U2. Two\n')
-        d.git('add', '.')
-        d.git('commit', '-qm', 'plan')
-        self.sha = d.git('rev-parse', 'HEAD')
-        d.git('switch', '-qc', d.branch(self.plan, self.sha))
-        out = tempfile.TemporaryDirectory(dir=Path(tmp.name).parent)
-        self.addCleanup(out.cleanup)
-        self.out = Path(out.name)
-        mod = patch.dict(os.environ, INPUTS_PLAN=str(self.plan), INPUTS_REV=self.sha,
-                         ARTIFACTS_DIR=str(self.out))
-        mod.start()
-        self.addCleanup(mod.stop)
-        d.init()
-
-    def finish_plan(self, sha, report):
-        return d.finish('plan', sha, d.review_receipt('plan', sha, report))
-
-    def report(self, **changes):
-        return dict({'coverage_complete': True, 'findings': [], 'blockers': [],
-                     'summary': 'checked scope', 'skills': []}, **changes)
+class ExecutePlanTest(ExecutePlanFixtureMixin, unittest.TestCase):
 
     def test_plan_directory_follows_docs_root(self):
         self.assertEqual(d.plan_dir(), Path('docs/dev/plans'))
@@ -479,10 +444,6 @@ class ExecutePlanTest(unittest.TestCase):
         self.assertEqual(self.finish_plan(sha, self.report(findings=['same'])), 'again')
         self.assertEqual(self.finish_plan(d.begin('plan'), self.report()), 'clean')
 
-    def proposal(self, *groups):
-        return {'modules': [{'refs': g.split(','), 'reason': 'One testable outcome',
-                             'acceptance': 'Targeted behavior tests pass'} for g in groups]}
-
     def test_simple_numbered_plan_runs_as_one_module(self):
         d.prepare(self.proposal('U1,U2'), self.sha)
         self.assertEqual(d.select()['scope'], 'U1,U2')
@@ -683,14 +644,6 @@ class ExecutePlanTest(unittest.TestCase):
         self.assertEqual(d.code_route(), 'clean')
         self.assertEqual(d.load('clean'), ['final-plan', base, clean])
         self.assertEqual(d.code_journal().read_text().count('\n## final-plan @'), 2)
-
-    def start_review(self):
-        d.prepare(self.proposal('U1,U2'), self.sha)
-        d.select()
-        path = Path('feature')
-        path.write_text('implementation\n')
-        d.git('add', 'feature'); d.git('commit', '-qm', 'implement')
-        return path, d.begin('code')
 
     def test_code_recovery_verifies_patch_and_requires_fresh_evidence_after_repair(self):
         _, sha = self.start_review()
