@@ -1,0 +1,951 @@
+"""Validate and normalize archived execute-plan evidence without loading its driver.
+
+A checkout can have advanced since a source stopped (including through a linked
+child). Its current HEAD is an ancestry bound, not the receipt's reviewed tree.
+"""
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from uuid import UUID
+
+from acceptance_cli import GIT_OVERRIDES, REV_RE, archon, git_path, require
+from journal_commit import require_safe_file
+import linked_run as lr
+import plan_modules as pm
+from plan_markdown import extract_unit_ids
+import workflow_config as wc
+
+
+# Only these layouts have been inspected. In particular the 0.6–0.8 gate
+# cannot supply a split implementation/simplification checkpoint.
+VERIFY_NODES = {
+    '0.6.0': ('verified', 'reuse_verified'),
+    '0.7.0': ('verified', 'reuse_verified'),
+    '0.8.0': ('verified', 'reuse_verified'),
+    '0.9.0': ('simplify_verified', 'simplify_skipped', 'reuse_verified'),
+    '0.10.0': ('simplify_verified', 'simplify_skipped', 'reuse_verified'),
+    '0.11.0': ('simplify_verified', 'simplify_skipped', 'reuse_verified'),
+    '0.11.1': ('simplify_verified', 'simplify_skipped', 'reuse_verified'),
+}
+STOPPED = ('failed', 'paused', 'cancelled', 'completed')
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json_digest(value):
+    return _digest(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode())
+
+
+def _absolute(value):
+    path = Path(value)
+    require(path.is_absolute() and path == path.resolve(), 'invalid or symlinked source path')
+    return path
+
+
+def _read(path):
+    require_safe_file(path, f'missing, symlinked, or unsafe source evidence: {path.name}', required=True)
+    return path.read_bytes()
+
+
+def _object(value, label):
+    require(isinstance(value, dict), f'invalid {label} object')
+    return value
+
+
+def _sha(value):
+    require(isinstance(value, str) and REV_RE.fullmatch(value), 'invalid source Git object ID')
+    return value
+
+
+def _uuid(value):
+    try:
+        return isinstance(value, str) and str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _evidence_runs(call, run_id):
+    if not _uuid(run_id):
+        require(isinstance(run_id, str) and re.fullmatch(r'[a-f0-9]{8,32}', run_id),
+                'source requires a full Archon run UUID or an unambiguous hexadecimal prefix')
+        listing = call('workflow', 'runs', '--all', '--limit', '100')
+        candidates = {r['id'] for r in listing['runs'] if _uuid(r.get('id')) and r['id'].startswith(run_id)}
+        # A truncated listing cannot establish uniqueness. It can only suggest a full ID.
+        require(len(candidates) == 1 and type(listing.get('total')) is int
+                and len(listing['runs']) >= listing['total'],
+                'source run prefix cannot be proven unique; specify the full Archon run UUID')
+        run_id = candidates.pop()
+    run = call('workflow', 'get', run_id, '--verbose')
+    require(run.get('id') == run_id and run.get('workflow_name') == 'execute-plan',
+            'not the exact execute-plan source run')
+    return run_id, run
+
+
+class _Git:
+    def __init__(self, cwd):
+        self.cwd = cwd
+
+    def raw(self, *args, optional=False):
+        p = subprocess.run(['git', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-C', str(self.cwd), *args],
+                           capture_output=True, env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0'}, timeout=30)
+        if optional and p.returncode != 0:
+            return None
+        require(p.returncode == 0, f'source Git {args[0]} failed: {p.stderr.decode(errors="replace").strip()}')
+        return p.stdout
+
+    def git(self, *args):
+        return self.raw(*args).decode().strip()
+
+    def ancestor(self, base, head):
+        self.git('merge-base', '--is-ancestor', _sha(base), _sha(head))
+
+    def partition_base(self, partition):
+        return partition.get('partition_sha', partition['reviewed_sha'])
+
+    def blob(self, commit, path, *, optional=False):
+        _sha(commit)
+        line = self.git('--literal-pathspecs', 'ls-tree', commit, '--', str(path))
+        if not line and optional:
+            return None
+        require(line.startswith(('100644 blob ', '100755 blob ')), f'missing or unsafe committed source file: {path}')
+        return self.raw('cat-file', 'blob', f'{commit}:{path}')
+
+    def paths(self, base, head):
+        out = self.raw('diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', base, head)
+        return {os.fsdecode(value) for value in out.split(b'\0') if value}
+
+
+def _runtime(home):
+    raw = _read(home / 'SKILL.md')
+    header = raw.decode().split('---', 2)
+    lines = re.findall(r'^  version:\s*["\']?([0-9.]+)["\']?\s*$', header[1] if len(header) == 3 else '', re.M)
+    version = lines[0] if len(lines) == 1 else '(missing or ambiguous)'
+    require(version in VERIFY_NODES, f'unsupported execute-plan source runtime {version}')
+    inventory = {}
+    for root, dirs, files in os.walk(home, followlinks=False):
+        for name in dirs + files:
+            require(not (Path(root) / name).is_symlink(), f'symlinked pinned runtime entry: {name}')
+        for name in files:
+            path = Path(root) / name
+            # Bytecode is not source evidence and can be written by normal driver processes.
+            if '__pycache__' not in path.relative_to(home).parts:
+                inventory[str(path.relative_to(home))] = _digest(_read(path))
+    return version, _json_digest(inventory)
+
+
+class _Nodes:
+    """Keep exact node paths and loop iterations. Last-status summaries can hide passed gates."""
+    def __init__(self, run, record):
+        self.rows = []
+        self.archived = []
+        for one in run.get('loop_rounds', []):
+            path = self.path(one['loop_group_path'])
+            self.rows.extend((path, node) for node in one['nodes'])
+        self.rows.extend(((), n) for n in (record or {}).get('nodes', []))
+        for path, node in self.rows:
+            require(isinstance(node.get('node_id'), str) and node.get('state') in
+                    ('completed', 'failed', 'skipped', 'running', 'pending', 'cancelled', 'paused', 'interrupted'),
+                    'unsupported Archon source node shape')
+
+    @staticmethod
+    def path(raw):
+        path = tuple((p['groupId'], p['iteration']) for p in raw)
+        require(all(isinstance(name, str) and type(i) is int and i > 0 for name, i in path),
+                'invalid Archon source loop path')
+        return path
+
+    def add_archived(self, run_id, run, call):
+        details = call('workflow', 'get', run_id, '--events', '--verbose')
+        require(details.get('id') == run_id and details.get('status') == run.get('status')
+                and details.get('completed_at') == run.get('completed_at'), 'source changed while reading Archon attempts')
+        for event in details['events']:
+            event_type = event['event_type']
+            if event_type not in ('node_completed', 'node_failed'):
+                continue
+            require(event['workflow_run_id'] == run_id, 'Archon attempt belongs to another run')
+            data = event['data']
+            path = self.path(data['invocation']['loopPath'])
+            attempt = data['attempt']
+            self.archived.append((path, {'node_id': event['step_name'],
+                                         'state': 'completed' if event_type == 'node_completed' else 'failed',
+                                         'output': data.get('node_output'), 'event': event['id'],
+                                         'order': event.get('event_order'), 'attempt': attempt['id'],
+                                         'checkout': attempt.get('checkoutStart')}))
+
+    def checked_tree(self, git, names, path, commit):
+        tree = git.git('rev-parse', f'{commit}^{{tree}}')
+        return any(p == path and n['node_id'] in names and n['state'] == 'completed' and isinstance(n['checkout'], dict)
+                   and (n['checkout'].get('kind'), n['checkout'].get('commit'), n['checkout'].get('tree'))
+                   == ('git', commit, tree) and n['checkout'].get('worktree', {}).get('status') == 'clean'
+                   for p, n in self.archived)
+
+    def done(self, *names, path=None, output=None):
+        return any(n['node_id'] in names and n['state'] == 'completed'
+                   and (path is None or p == path) and (output is None or n.get('output') == output)
+                   for p, n in self.rows + self.archived)
+
+    def output(self, path, name):
+        found = [n.get('output') for p, n in self.rows
+                 if p == path and n['node_id'] == name and n['state'] == 'completed']
+        require(len(found) <= 1, f'ambiguous Archon node output: {name}')
+        return found[0] if found else None
+
+
+def _decode(value):
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
+def _child_commit(git, head, parent, subject, *, tree=None):
+    git.ancestor(parent, head)
+    if tree is not None:
+        _sha(tree)
+    found = []
+    for row in git.git('log', '--first-parent', '--format=%H%x00%P%x00%s%x00%T', f'{parent}..{head}').splitlines():
+        sha, parents, title, actual_tree = row.split('\0')
+        if parents == parent and title == subject and (tree is None or tree == actual_tree):
+            found.append(sha)
+    require(len(found) <= 1, 'ambiguous source journal commit')
+    return found[0] if found else None
+
+
+def _append(git, parent, commit, path):
+    prior = git.blob(parent, path, optional=True) or b''
+    after = git.blob(commit, path)
+    require(after.startswith(prior) and len(after) > len(prior), 'source journal commit is not an append')
+    return after[len(prior):].decode()
+
+
+def _intent_tree(git, head, intent, parent, subject, path, *, allowed):
+    require(intent.get('parent') == parent and intent.get('subject') == subject, 'source commit intent is mismatched')
+    tree = intent.get('tree')
+    require(tree is not None or 'prepare' in intent, 'unsupported source commit intent shape')
+    commit = _child_commit(git, head, parent, subject, tree=tree)
+    if commit is None:
+        return None, None
+    paths = git.paths(parent, commit)
+    require(path in paths and paths <= allowed, 'source journal commit changed unexpected paths')
+    entry = _append(git, parent, commit, path)
+    if 'prepare' in intent:
+        prep = _object(intent['prepare'], 'source journal prepare')
+        require(prep.get('entry', '').replace('\r\n', '\n') == entry and
+                _digest(git.blob(commit, path)) == prep.get('after'), 'source journal disagrees with write-ahead evidence')
+    return commit, entry
+
+
+def _actors(value):
+    fields = ('authorized_by', 'executed_by', 'reason', 'execution')
+    require(all(isinstance(value.get(k), str) and value[k].strip() for k in fields)
+            and value['execution'] in ('direct-human', 'on-behalf'), 'invalid source human attribution')
+    return {k: value[k] for k in fields}
+
+
+def _plan_result(git, plan, head, nodes, artifacts, digests):
+    key = next((k for k in ('acceptance-commit', 'plan-commit') if k in artifacts), None)
+    outcomes = ('clean', 'accepted_by_human')
+    reported = {n.get('output') for _, n in nodes.rows + nodes.archived
+                if n['node_id'] == 'review_plan.plan_result' and n['state'] == 'completed'
+                and isinstance(n.get('output'), str) and n['output'] in outcomes}
+    if key is None:
+        require(not reported, 'missing completed plan review journal artifact')
+        return None, None
+    intent = _object(artifacts[key], key)
+    parent = _sha(intent['parent'])
+    result = intent['result']
+    expected = ('accepted_by_human',) if key == 'acceptance-commit' else ('clean', 'again')
+    require(result in expected and (not reported or reported == {result}), 'unsupported or mismatched plan result')
+    journal = plan.with_name(plan.name[:-len('-plan.md')] + '-plan-review.md')
+    subject = 'plan review (plan): ' + {'accepted_by_human': 'accepted_by_human',
+                                       'clean': 'no findings', 'again': 'apply findings'}[result]
+    commit, entry = _intent_tree(git, head, intent, parent, subject, str(journal), allowed={str(plan), str(journal)})
+    if commit is None:
+        require(not reported, 'completed plan gate has no matching committed review journal')
+        return None, 'unlanded source plan journal commit (Git publication blocker)'
+    if result not in outcomes or not nodes.done('review_plan.plan_result', output=result):
+        return None, None
+    require(git.blob(commit, plan) is not None, 'missing accepted plan blob')
+    attribution = None
+    if result == 'accepted_by_human':
+        decision = _object(artifacts.get('acceptance'), 'acceptance')
+        require(decision == intent['decision'], 'plan acceptance decision disagrees with commit intent')
+        attribution = _actors(decision)
+        ctx = _object(decision['context'], 'acceptance context')
+        marker = artifacts['run']
+        require(all(ctx.get(k) == v for k, v in marker.items()) and ctx.get('head') == parent,
+                'acceptance context belongs to another source')
+        require(set(ctx['artifacts']) == set(ctx['artifact_sha256'])
+                and all(digests.get(f'execute-plan-{k}.json') == v for k, v in ctx['artifact_sha256'].items())
+                and ctx['artifacts']['run'] == marker and ctx['artifacts']['plan'] == str(plan),
+                'acceptance artifact digest or identity mismatch')
+        line = git.git('--literal-pathspecs', 'ls-tree', commit, '--', str(plan)).split('\t', 1)[0]
+        require(line == f"{ctx['git_mode']} blob {_sha(ctx['blob'])}"
+                and _digest(git.blob(commit, plan)) == ctx['raw_sha256'], 'accepted plan blob or digest mismatch')
+        require(entry.startswith(f'\n## plan @ {parent} — accepted_by_human\n')
+                and f'    {json.dumps(decision, sort_keys=True, ensure_ascii=False)}\n' in entry,
+                'committed plan journal disagrees with human decision')
+    value = {'outcome': result, 'head': commit, 'attribution': attribution}
+    if result == 'clean':
+        require(entry.startswith(f'\n## plan @ {parent}\n') and entry.endswith('\nNo findings.\n'),
+                'committed plan journal does not record a clean review')
+        round_paths = {p for p, n in nodes.rows if p and n['node_id'] == 'review_plan.plan_result'
+                       and n['state'] == 'completed' and n.get('output') == 'clean'}
+        for p in sorted(round_paths, reverse=True):
+            if nodes.output(p, 'review_plan.plan_sha') == parent:
+                report = _decode(nodes.output(p, 'review_plan.plan_receipt'))
+                if isinstance(report, dict):
+                    require(_clean_report(report), 'clean plan result disagrees with the Archon receipt')
+                    value['report'] = report
+                    break
+    return value, None
+
+
+def _check_skip(git, code, scope, entry, state, *, audit_heading=None):
+    commit = lr.validate_skipped_entry(scope, entry)
+    old = entry['from_head']
+    target = entry['target']
+    heading = f'jump to {target} @ {old} — skipped_by_human'
+    auth = _object(entry['authorization'], 'skip authorization')
+    actors = _actors(auth)
+    require(git.git('show', '-s', '--format=%P%n%s', commit).splitlines() ==
+            [old, f'execute-plan: jump to {target} (skipped_by_human)'], 'wrong committed skip parent or subject')
+    body = _append(git, old, commit, code)
+    objects = [_decode(line[4:]) for line in body.splitlines() if line.startswith('    {')]
+    require(body.startswith(f'\n## {heading}\n') and any(isinstance(obj, dict)
+            and all(obj.get(k) == entry.get(k) for k in ('authorization', 'from_head', 'target', 'jump_id', 'parent_run_id'))
+            and obj.get('created_at') == entry.get('recorded_at')
+            and isinstance(obj.get('skipped_modules'), list) and scope in obj['skipped_modules'] for obj in objects),
+            'committed skip audit disagrees with skip attribution or scope')
+    require(state.get('skip') == {**{k: pm.collapse(v) for k, v in actors.items()}, 'head': old,
+            'status': 'skipped_by_human', 'target': target, 'log_heading': audit_heading or heading,
+            **{k: entry[k] for k in ('jump_id', 'parent_run_id', 'recorded_at')}}, 'skip journal state disagrees with artifact')
+
+
+def _partition(git, plan, rev, head, run_id, kind, nodes, artifacts, call, adopted=None):
+    partition = artifacts.get('partition')
+    completed = _object(artifacts.get('completed', {}), 'completed')
+    skipped = _object(artifacts.get('skipped', {}), 'skipped')
+    state = artifacts.get('modules-state')
+    if partition is None:
+        require(not nodes.done('partition', 'adoption_partition')
+                and not nodes.done('sizing.partition', path=(('sizing', 1),))
+                and not (state is not None or completed or skipped or 'scope' in artifacts),
+                'missing source partition artifact for recorded partition progress')
+        return None, completed, skipped, state, [], {}
+    groups, scopes, resolved, base = lr.validate_partition_and_progress(git, rev, partition, completed, skipped, head)
+    require('partition_sha' in partition, 'missing committed source partition audit')
+    code, journal = wc.plan_journal_paths(plan)
+    state = _object(state, 'modules-state (missing source journal artifact)')
+    parent_run = state['run_id']
+    require(_uuid(parent_run) and (kind != 'original' or parent_run == run_id), 'source partition identity mismatch')
+    historical = 'historical_base' in partition
+    if historical:
+        require(adopted is not None and adopted['context'].get('partition') is not None,
+                'adopted partition lacks its private authorization')
+    elif parent_run == run_id:
+        require(nodes.done('partition', 'adoption_partition') or nodes.done('sizing.partition', path=(('sizing', 1),)),
+                'source partition has no completed Archon gate')
+    else:
+        _, origin = _evidence_runs(call, parent_run)
+        require(origin.get('status') in STOPPED and _absolute(origin['working_path']) == git.cwd
+                and origin['metadata']['inputs']['plan'] == str(plan)
+                and origin['metadata']['inputs']['rev'] == rev
+                and _Nodes(origin, origin.get('terminal_record')).done('partition'),
+                'inherited partition has no completed Archon gate')
+    reviewed = partition['reviewed_sha']
+    prior = git.blob(reviewed, journal, optional=True) or b''
+    audit_heading = None
+    if historical:
+        context = adopted['context']
+        audit = partition['partition_sha']
+        audit_heading = 'Adopt prior run progress ' + adopted['id']
+        before = git.blob(reviewed, code, optional=True) or b''
+        after = git.blob(audit, code)
+        entry = after[len(before):]
+        require(adopted['rev'] == reviewed == rev and context['partition']['modules'] == groups
+                and context['partition'].get('historical_base', git.partition_base(context['partition'])) == base
+                and git.paths(reviewed, audit) == {str(journal), str(code)}
+                and after.startswith(before) and entry.startswith(('\n## ' + audit_heading + '\n').encode())
+                and git.blob(audit, journal).startswith(prior + entry)
+                and skipped == context['skipped'], 'adopted partition does not match its committed audit')
+        prior += entry
+    initial = pm.initial_state(plan, parent_run, rev, reviewed, code.name, groups, prior)
+    if not historical:
+        require(git.paths(reviewed, base) == {str(journal)}
+                and git.blob(base, journal) == prior + pm.render_run(initial).encode(),
+                'committed partition journal disagrees with source partition groups')
+    declarations = []
+    units = extract_unit_ids(git.blob(reviewed, plan).decode(), declarations)
+    refs = [ref for group in groups for ref in group['refs']]
+    if units:
+        require(sorted(refs) == sorted(units) and len(set(units)) == len(units),
+                'source partition does not cover reviewed plan units')
+    else:
+        require(all(scope.strip() and '\n' not in scope and scope not in ('plan', 'final-plan') for scope in scopes)
+                and ('whole-plan' not in refs or refs == ['whole-plan']), 'invalid source deliverable scopes')
+    require(not declarations or len(declarations) == 1 and declarations[0].split() == scopes,
+            'source partition differs from the declared module order')
+    require(all(state.get(k) == val for k, val in initial.items() if k not in ('modules', 'whole_plan')),
+            'invalid source modules journal identity')
+    require(isinstance(state['modules'], list) and len(state['modules']) == len(scopes), 'invalid modules journal state')
+    for spec, saved in zip(initial['modules'], state['modules']):
+        scope = spec['scope']
+        require(all(saved.get(k) == spec[k] for k in ('scope', 'refs', 'reason', 'acceptance')),
+                'module journal disagrees with committed partition')
+        if scope in skipped:
+            require(saved.get('status') == pm.SKIPPED_STATUS and saved.get('reviewed_sha') is None
+                    and saved.get('verification') is None, 'skipped module journal state disagrees with skip artifact')
+            _check_skip(git, code, scope, skipped[scope], saved, audit_heading=audit_heading)
+        elif scope in completed or saved.get('status') == 'completed':
+            clean = completed.get(scope, (artifacts.get('clean') or [None, None, None])[2])
+            require(saved.get('status') == 'completed' and isinstance(saved.get('verification'), dict),
+                    'module completion flag has no matching completed journal state')
+            reviewed_sha = _sha(saved['reviewed_sha'])
+            require(_child_commit(git, head, reviewed_sha, f'code review ({scope}): no findings') == clean and clean,
+                    'module completion flag has no matching committed clean review')
+            body = _append(git, reviewed_sha, clean, code)
+            require(body.startswith(f'\n## {scope} @ {reviewed_sha}\n') and body.endswith('\nNo findings.\n'),
+                    'module completion disagrees with committed review journal')
+        else:
+            require(saved == spec, 'invalid pending module state')
+    committed = git.blob(head, journal)
+    require(pm.render_with_prior(state, committed, 'modules-state prefix mismatch') == committed,
+            'committed source module journal differs from recorded state')
+    return partition, completed, skipped, state, scopes, resolved
+
+
+def _scope(git, plan, rev, head, partition, scopes, resolved, artifacts, nodes, version, adopted=None):
+    scope = artifacts.get('scope')
+    if scope is None:
+        require(not any(k in artifacts for k in ('verified', 'impl-verified', 'review-patch', 'code-commit')),
+                'missing active source scope artifact')
+        return None, None
+    scope = _object(scope, 'source scope')
+    name, base = scope['scope'], scope['base']
+    require(partition and scope.get('plan') == str(plan), 'scope does not name the approved plan')
+    module_path = None
+    active = ((adopted or {}).get('context') or {}).get('active') or {}
+    historical = partition.get('historical_base')
+    if name == 'final-plan':
+        require((len(scopes) > 1 or historical) and len(resolved) == len(scopes)
+                and base == (historical or git.partition_base(partition))
+                and scope.get('review_plan') == str(plan), 'invalid final review scope or base')
+    else:
+        require(name in scopes and scopes.index(name) in (len(resolved), len(resolved) - 1),
+                'source scope does not match partition progress')
+        i = scopes.index(name)
+        group = partition['modules'][i]
+        expected_base = resolved[scopes[i - 1]] if i else git.partition_base(partition)
+        if active.get('scope') == name:
+            expected_base = active['base']
+        require(base == expected_base
+                and scope.get('reason') == group['reason'] and scope.get('acceptance') == group['acceptance']
+                and scope.get('review_plan') == (str(plan) if len(scopes) == 1 else None),
+                'source scope.base or review controls disagree with committed partition')
+        if 'allowed_scope' in scope:
+            controls = _object(scope['allowed_scope'], 'allowed_scope')
+            protected = controls.get('protected_paths')
+            plan_dir = str(plan.parent)
+            mandatory = set(wc.protected_path_specs(plan_dir))
+            skipped = artifacts.get('skipped', {})
+            others = [{'module_index': j + 1, 'scope': other_name, **partition['modules'][j],
+                       'status': ('skipped' if other_name in skipped else 'completed') if j < i else 'pending'}
+                      for j, other_name in enumerate(scopes) if j != i]
+            require(scope.get('refs') == group['refs'] and scope.get('approved_sha') == rev
+                    and scope.get('reviewed_sha') == partition['reviewed_sha']
+                    and scope.get('module_index') == i + 1 and scope.get('module_count') == len(scopes)
+                    and scope.get('is_whole_plan') is (len(scopes) == 1) and scope.get('other_modules') == others
+                    and controls.get('editable') == 'Repository files needed to implement and test only the active module, excluding protected paths.'
+                    and isinstance(protected, list) and all(isinstance(p, str) and p for p in protected)
+                    and mandatory <= set(protected) and controls.get('must_commit_cleanly') is True
+                    and controls.get('no_publish') is True
+                    and controls.get('excluded_modules') == [s for s in scopes if s != name],
+                    'invalid source scope controls')
+        else:
+            require(version == '0.6.0' and not any(k in scope for k in ('refs', 'approved_sha', 'module_index', 'module_count')),
+                    'missing source scope controls')
+        found = {p for p, node in nodes.rows + nodes.archived if p and node['node_id'] == 'modules.module'
+                 and node['state'] == 'completed' and _decode(node.get('output')) == scope}
+        require(len(found) <= 1, 'ambiguous source module loop scope')
+        module_path = next(iter(found), None)
+    git.ancestor(base, head)
+    return scope, module_path
+
+
+def _patch(git, plan, base, reviewed, *, adopted=False):
+    git.ancestor(base, reviewed)
+    code, modules = wc.plan_journal_paths(plan)
+    if adopted:
+        from adoption_ledger import pathspec, review_exclusions
+        paths = pathspec(review_exclusions(plan))
+    else:
+        paths = ['--', '.', f':(exclude){code}', f':(exclude){modules}']
+    return git.raw('diff', '--no-ext-diff', '--no-textconv', '--binary', base, reviewed, *paths)
+
+
+def _patch_metadata(git, plan, head, scope, root, artifacts, digests, *, adopted=False):
+    meta = artifacts.get('review-patch')
+    if meta is None:
+        return None
+    meta = _object(meta, 'review patch')
+    reviewed = _sha(meta['reviewed_head'])
+    git.ancestor(reviewed, head)
+    scope_token = re.sub(r'-{2,}', '-', re.sub(r'[^A-Za-z0-9._,/-]+', '-', scope['scope'].strip()).strip('-')) if scope else ''
+    if len(scope_token) > 128:
+        scope_token = scope_token[:115].rstrip('-') + '-' + _digest(scope_token.encode())[:12]
+    require(scope is not None and all(meta.get(k) == scope.get(k) for k in ('scope', 'base', 'review_plan'))
+            and meta.get('scope_token') == scope_token, 'review patch scope or base mismatch')
+    file = root / 'execute-plan-review.diff'
+    require(meta.get('patch_file') == str(file), 'source review patch path mismatch')
+    raw = _read(file)
+    require(type(meta.get('patch_bytes')) is int and meta['patch_bytes'] == len(raw)
+            and meta.get('patch_sha256') == _digest(raw) and raw == _patch(git, plan, meta['base'], reviewed, adopted=adopted),
+            'source review patch digest or reviewed Git range mismatch')
+    digests[file.name] = _digest(raw)
+    return meta
+
+
+def _gate_artifacts(git, head, plan, scope, path, nodes, version, artifacts, reviews, inherited=None, adopted=None):
+    """Only expose implementation/fix artifacts when a deterministic gate corroborates them."""
+    for key in ('verified', 'impl-verified'):
+        receipt = artifacts.get(key)
+        if receipt is None:
+            if path is not None:
+                names = VERIFY_NODES[version] if key == 'verified' else ('impl_verified', 'reuse_impl_verified')
+                require(not nodes.done(*(f'modules.{n}' for n in names), path=path), f'missing source {key} gate artifact')
+            continue
+        require(scope and isinstance(receipt, list) and len(receipt) == 3
+                and receipt[:2] == [scope['scope'], scope['base']], f'invalid {key} scope/base')
+        _, base, checked = receipt
+        git.ancestor(base, checked)
+        git.ancestor(checked, head)
+        code, journal = wc.plan_journal_paths(plan)
+        controls = scope.get('allowed_scope') or {}
+        specs = controls.get('protected_paths', [])
+        exclusions = {str(code), str(journal)}
+        adoption_active = ((adopted or {}).get('context') or {}).get('active') or {}
+        if adoption_active.get('scope') == scope['scope'] or scope['scope'] == 'final-plan' and adopted:
+            allowed_metadata = {str(plan), str(plan.with_name(plan.stem + '-review.md'))}
+            exclusions |= allowed_metadata - git.paths(adopted['rev'], checked)
+        changes = git.paths(base, checked) - exclusions
+        require(changes or scope['scope'] == 'final-plan', 'source verification records empty implementation')
+        require(not any(wc.is_protected_path(pathname, str(plan.parent), specs) for pathname in changes),
+                'source verification changed a protected path')
+        names = VERIFY_NODES[version] if key == 'verified' else ('impl_verified', 'reuse_impl_verified',
+                                                                  'impl_reconcile_verified')
+        allowed = path is not None and nodes.checked_tree(git, {f'modules.{n}' for n in names}, path, checked)
+        if key == 'verified':
+            allowed = allowed or any(r['commit'] == checked and r['outcome'] in ('clean', 'fixed') for r in reviews)
+        if not allowed and adopted:
+            allowed = nodes.checked_tree(git, {'adoption_verified', 'adopted_simplify_verified',
+                                               'adopted_simplify_skipped'}, (), checked)
+        if not allowed and inherited is not None:
+            allowed = inherited(key, receipt)
+        require(allowed, f'source {key} artifact has no matching completed Archon gate')
+    verified = artifacts.get('verified')
+    impl = artifacts.get('impl-verified')
+    gate = verified or impl
+    if gate:
+        verification = _object(artifacts.get('verification'), 'verification (missing source gate evidence)')
+        require([verification.get(k) for k in ('scope', 'base', 'sha')] == gate
+                and isinstance(verification.get('driver'), list) and 'git diff --check' in verification['driver']
+                and all(isinstance(check, str) and check.strip() for check in verification['driver']),
+                'verification metadata disagrees with verified scope/base/commit or driver checks')
+    else:
+        artifacts.pop('verification', None)
+    if 'simplify' in artifacts:
+        simp = _object(artifacts['simplify'], 'simplify')
+        if not verified:
+            artifacts.pop('simplify')
+        else:
+            require(impl and [simp.get('scope'), simp.get('base'), simp.get('impl_head')] == impl
+                    and simp.get('status') in ('applied', 'skipped', 'no_op')
+                    and (simp.get('head') == verified[2] or any(r['commit'] == verified[2] for r in reviews)),
+                    'simplification disagrees with verified implementation and commit')
+    if 'impl-handoff' in artifacts:
+        handoff = _object(artifacts['impl-handoff'], 'implementation handoff')
+        if not impl:
+            artifacts.pop('impl-handoff')
+        else:
+            require([handoff.get(k) for k in ('scope', 'base', 'impl_head')] == impl,
+                    'implementation handoff disagrees with verification')
+    if not (impl or verified):
+        artifacts.pop('implemented', None)
+    elif 'implemented' in artifacts:
+        implemented = artifacts['implemented']
+        require(isinstance(implemented, list) and len(implemented) == 2 and implemented[0] == scope['scope']
+                and isinstance(implemented[1], list) and all(isinstance(v, str) for v in implemented[1]),
+                'implemented artifact does not match verified scope')
+
+
+def _clean_report(report):
+    return (isinstance(report, dict) and report.get('coverage_complete') is True
+            and report.get('findings') == []
+            and all(not report.get(k) for k in ('blockers', 'decisions', 'missing_tasks', 'prerequisites')))
+
+
+def _reviews(git, plan, head, scope, module_path, nodes, artifacts, meta, *, adopted=False):
+    if scope is None:
+        return [], None
+    recovery = artifacts.get('recovery')
+    recovery = _object(recovery, 'recovery') if recovery is not None else {}
+    intent = artifacts.get('code-commit')
+    intent_commit = None
+    if intent is not None:
+        intent = _object(intent, 'code-commit')
+        require((intent.get('scope'), intent.get('base')) == (scope['scope'], scope['base'])
+                and intent.get('result') in ('again', 'clean'), 'source code-commit scope or result mismatch')
+        parent = _sha(intent['parent'])
+        code, journal = wc.plan_journal_paths(plan)
+        suffix = 'no findings' if intent['result'] == 'clean' else 'apply findings'
+        subject = f'code review ({scope["scope"]}): {suffix}'
+        if suffix == 'no findings':
+            intent_commit, _ = _intent_tree(git, head, intent, parent, subject, str(code),
+                                            allowed={str(code), str(journal)})
+        else:
+            require(intent.get('subject') == subject, 'source findings commit intent subject mismatch')
+            intent_commit = _child_commit(git, head, parent, subject, tree=intent.get('tree'))
+    reviews = []
+    code, journal = wc.plan_journal_paths(plan)
+    paths = sorted({p for p, _ in nodes.rows if p and (
+        (module_path is not None and p[:-1] == module_path and p[-1][0] == 'review_code')
+        or (scope['scope'] == 'final-plan' and len(p) == 1 and p[0][0] == 'final_review')
+        or (module_path is None and scope['scope'] != 'final-plan' and len(p) == 1
+            and p[0][0] == 'continued_module_review'))})
+    for path in paths:
+        prefix = '.'.join(name for name, _ in path) + '.'
+        reviewed = nodes.output(path, prefix + 'code_sha')
+        resumed_fix = reviewed is None and nodes.output(path, prefix + 'code_route') == 'fix'
+        if resumed_fix:
+            reviewed = nodes.output(path, prefix + 'fix_sha')
+        if reviewed is None:
+            continue
+        reviewed = _sha(reviewed)
+        git.ancestor(scope['base'], reviewed)
+        git.ancestor(reviewed, head)
+        receipt = _decode(nodes.output(path, prefix + 'code_receipt'))
+        report = receipt if isinstance(receipt, dict) else _decode(nodes.output(
+            path, prefix + ('fix_context' if resumed_fix else 'code_review')))
+        if recovery.get('kind') == 'code' and recovery.get('sha') == reviewed and recovery.get('scope') == scope:
+            report = recovery.get('report', report)
+        result = nodes.output(path, prefix + 'code_result') or nodes.output(path, prefix + 'code_commit')
+        action = nodes.output(path, prefix + 'code_action')
+        patch_hash = meta['patch_sha256'] if meta is not None and meta['reviewed_head'] == reviewed else None
+        outcome = 'incomplete'
+        commit = verification = None
+        if result in ('clean', 'again') or action == 'clean':
+            clean = result == 'clean' or (action == 'clean' and result is None)
+            subject = f'code review ({scope["scope"]}): ' + ('no findings' if clean else 'apply findings')
+            commit = _child_commit(git, head, reviewed, subject)
+            require(commit is not None, 'completed source code review has no matching Git commit')
+            entry = _append(git, reviewed, commit, code)
+            require(entry.startswith(f'\n## {scope["scope"]} @ {reviewed}\n'), 'code review journal scope/head mismatch')
+            if clean:
+                require(entry.endswith('\nNo findings.\n') and git.paths(reviewed, commit) <= {str(code), str(journal)}
+                        and _clean_report(report),
+                        'clean node is not corroborated by a clean report and committed journal')
+            else:
+                require(isinstance(report, dict) and report.get('findings')
+                        and nodes.done(prefix + 'fix_verified', path=path), 'findings commit lacks a completed fix gate')
+            outcome = 'clean' if clean else 'fixed'
+            patch_hash = _digest(_patch(git, plan, scope['base'], reviewed, adopted=adopted))
+            if intent_commit == commit:
+                verification = intent.get('verification')
+        elif action == 'fix' and nodes.done(prefix + 'code_receipt', path=path) and isinstance(report, dict):
+            outcome = 'findings'
+        if report is not None or patch_hash is not None or commit is not None:
+            reviews.append(dict(scope=scope['scope'], round=path[-1][1], base=scope['base'], reviewed=reviewed,
+                                report=report, outcome=outcome, commit=commit, patch_sha256=patch_hash,
+                                verification=verification))
+    if meta is not None:
+        require(any(r['reviewed'] == meta['reviewed_head'] for r in reviews),
+                'source review patch has no matching Archon review round')
+    if recovery.get('kind') == 'code':
+        require(recovery.get('scope') == scope and any(r['reviewed'] == recovery.get('sha') for r in reviews),
+                'source recovery disagrees with active scope or Archon review round')
+    fix = artifacts.get('fix-receipt')
+    if fix is not None:
+        fix = _object(fix, 'fix receipt')
+        matching = [r for r in reviews if r['outcome'] == 'findings' and (r['scope'], r['base'], r['reviewed']) ==
+                    (fix.get('scope'), fix.get('base'), fix.get('sha')) and r['report'] == fix.get('report')]
+        require(matching, 'source fix receipt has no corroborated findings round')
+    if intent is not None and intent_commit is None:
+        return reviews, 'unlanded source code journal commit (Git publication blocker)'
+    return reviews, None
+
+
+def _implementation_delivery(git, plan, head, scope, path, nodes, artifacts):
+    if path is None or 'verified' in artifacts or 'impl-verified' in artifacts:
+        return None, None
+    agents = [n for p, n in nodes.archived if p == path and n['node_id'] == 'modules.implement'
+              and n['state'] == 'completed' and type(n['order']) is int]
+    if not agents:
+        return None, None
+    latest = max(agents, key=lambda n: n['order'])
+    receipt = _decode(latest.get('output'))
+    if not isinstance(receipt, dict):
+        return None, None
+    blocker = receipt.get('blocker')
+    if isinstance(blocker, dict) and blocker.get('category') in ('human_decision_required', 'safety_refusal'):
+        return None, blocker['category']
+    if (receipt.get('status') != 'complete' or receipt.get('not_published') is not True or blocker is not None
+            or not isinstance(receipt.get('verification'), str) or not receipt['verification'].strip()):
+        return None, None
+    handoff = receipt.get('handoff') or {}
+    if isinstance(handoff, dict) and any(isinstance(c, dict) and c.get('routing') == 'blocker'
+                                        for c in handoff.get('settled_decision_conflicts', [])):
+        return None, 'source implementation has unresolved human decisions'
+    gate = [n for p, n in nodes.archived if p == path and n['node_id'] in ('modules.verified', 'modules.impl_verified')
+            and type(n['order']) is int and n['order'] > latest['order']]
+    if not gate:
+        return None, None  # No independent observation of the delivered checkout.
+    checkout = min(gate, key=lambda n: n['order'])['checkout']
+    if (not isinstance(checkout, dict) or checkout.get('kind') != 'git'
+            or checkout.get('worktree', {}).get('status') != 'clean'):
+        return None, None
+    checked = _sha(checkout['commit'])
+    base = scope['base']
+    git.ancestor(base, checked)
+    git.ancestor(checked, head)
+    require(git.git('rev-parse', f'{checked}^{{tree}}') == checkout.get('tree'),
+            'implementation delivery checkout tree disagrees with Git')
+    changed = git.paths(base, checked)
+    if any(wc.is_protected_path(p, str(plan.parent), scope.get('allowed_scope', {}).get('protected_paths', []))
+           for p in changed):
+        return None, 'source implementation delivery changed a protected path'
+    if not changed:
+        return None, None
+    pending = artifacts.get('impl-handoff')
+    if pending is not None:
+        pending = _object(pending, 'pending implementation handoff')
+        require([pending.get(k) for k in ('scope', 'base', 'pending_head', 'pending_receipt')]
+                == [scope['scope'], base, checked, receipt], 'pending implementation handoff disagrees with delivery')
+    return {'scope': scope['scope'], 'base': base, 'head': checked, 'attempt': latest['attempt']}, None
+
+
+def _blocked(record, artifacts):
+    blocker = artifacts.get('stage-blocker')
+    if isinstance(blocker, dict) and blocker.get('status') == 'blocked' and blocker.get('category') in (
+            'human_decision_required', 'safety_refusal', 'git_failure', 'protected_path', 'git_hook_failure'):
+        return blocker['category']
+    for node in (record or {}).get('nodes', []):
+        if node.get('state') != 'failed':
+            continue
+        error = str(node.get('error') or '')
+        if re.search(r'git hook stopped|git hook failed|pre-commit hook failed|protected path\(s\) modified|modified protected workflow', error, re.I):
+            return 'source Git hook or protected path blocker'
+        if re.search(r'\bsafety[_ ]refusal\b|\bhuman_decision_required\b', error, re.I):
+            return 'source safety refusal or unresolved human decision'
+    recovery = artifacts.get('recovery')
+    if isinstance(recovery, dict):
+        report = recovery.get('report')
+        if isinstance(report, dict):
+            external = report.get('external_review')
+            if report.get('decisions'):
+                return 'source review has unresolved human decisions'
+            if isinstance(external, dict) and external.get('failure_class') == 'safety_refusal':
+                return 'source review recorded a safety refusal'
+    return None
+
+
+def _load_source(run_id, plan, common, call, ancestors=()):
+    require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
+    plan = Path(plan)
+    require(not plan.is_absolute() and '..' not in plan.parts and plan.name.endswith('-plan.md'), 'invalid source plan path')
+    run_id, run = _evidence_runs(call, run_id)
+    require(run_id not in ancestors and len(ancestors) < 32, 'cyclic or excessive source recovery chain')
+    status = run.get('status')
+    require(status in STOPPED, f'source run status {status!r} is not stopped')
+    if status != 'paused':
+        datetime.fromisoformat(run['completed_at'])
+    cwd = _absolute(run['working_path'])
+    require(cwd.is_dir() and git_path(cwd, '--show-toplevel') == cwd, 'source worktree is unavailable')
+    gitdir = git_path(cwd, '--absolute-git-dir')
+    common = Path(common).resolve()
+    require(git_path(cwd, '--git-common-dir') == common and gitdir != common,
+            'source worktree and destination repository differ or source is not isolated')
+    projects = [p for p in call('project', 'list')['projects'] if p.get('id') == run['codebase_id'] and p.get('kind') == 'repo']
+    require(len(projects) == 1, 'source run has no unique registered repository')
+    project = _absolute(projects[0]['default_cwd'])
+    require(git_path(project, '--show-toplevel') == project and git_path(project, '--git-common-dir') == common,
+            'source project and destination repository differ')
+    root = _absolute(run['output_root']) / 'artifacts' / 'runs' / run_id
+    require(root == root.resolve() and root.is_dir(), 'missing or symlinked source artifact root')
+    record = run.get('terminal_record')
+    if record is not None:
+        require(record.get('run_id') == run_id and record.get('status') == status
+                and _absolute(record['artifacts']['root']) == root, 'source Archon terminal record mismatch')
+    else:
+        require(status == 'paused', 'missing source Archon terminal record')
+    nodes = _Nodes(run, record)
+    require(nodes.done('intake'), 'source run has no completed intake')
+    git = _Git(cwd)
+    require(not git.git('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'),
+            'source worktree or index is dirty')
+    head = _sha(git.git('rev-parse', '--verify', 'HEAD^{commit}'))
+    branch = git.git('symbolic-ref', '--short', 'HEAD')
+    metadata = run['metadata']
+    inputs = metadata['inputs']
+    rev = _sha(inputs['rev'])
+    git.ancestor(rev, head)
+    git.blob(rev, plan)
+    require(inputs.get('plan') == str(plan), 'source run was approved for a different plan')
+    home, kind, child_id = lr.resolve_parent_runtime(gitdir, inputs, metadata['workflow_source'])
+    version, runtime_digest = _runtime(home)
+    captured = metadata['workflow_source']
+    if 'version' in captured:
+        capture_root = Path(captured['root'])
+        store_key = captured['store_key']
+        capture = capture_root.resolve()
+        require(captured['version'] == 1 and capture_root.is_absolute() and capture_root.name == run_id
+                and re.fullmatch('[a-f0-9]{64}', store_key)
+                and capture == capture_root.parent.parent / 'store' / store_key,
+                'unsupported or mismatched Archon captured workflow identity')
+        manifest = json.loads(_read(capture / 'manifest.json'))
+        # The content-addressed store may reuse an identical snapshot captured at another origin.
+        require(all(manifest[k] == captured[k] for k in ('version', 'digest', 'byte_count', 'file_count')),
+                'Archon captured workflow manifest mismatch')
+        rel = Path('.archon/workflows/execute-plan.yaml')
+        require(_read(capture / 'project' / rel) == _read(home / 'assets' / rel),
+                'pinned workflow differs from the Archon captured workflow')
+    artifacts = {}
+    digests = {}
+    for path in sorted(root.glob('execute-plan-*')):
+        data = _read(path)
+        digests[path.name] = _digest(data)
+        if path.suffix == '.json':
+            artifacts[path.stem.removeprefix('execute-plan-')] = json.loads(data)
+    for item in (record or {}).get('artifacts', {}).get('files', []):
+        name = item['path']
+        if name.startswith('execute-plan-') and '/' not in name:
+            require(name in digests, f'missing source artifact from Archon terminal record: {name}')
+    marker = _object(artifacts.get('run'), 'run (missing source intake artifact)')
+    expected = dict(run_id=run_id, workspace=str(cwd), git_dir=str(gitdir), artifacts_dir=str(root),
+                    branch=branch, rev=rev, plan=str(plan))
+    require(all(marker.get(k) == v for k, v in expected.items()) and artifacts.get('plan') == str(plan),
+            'source run intake, plan, or branch binding mismatch')
+    lineage = None
+    adopted = None
+    if kind == 'adoption' or 'adoption-baseline' in artifacts or 'adoption' in artifacts:
+        from adoption_launch import inspect_record
+        adopted = inspect_record(gitdir)
+        require(adopted and adopted['workspace'] == str(cwd), 'missing bound source adoption authorization')
+        digests['adoption_record'] = adopted['digest']
+    if kind != 'original':
+        _, _, lineage = lr.validate_parent_chain(gitdir, home, root, kind, child_id, run_id)
+    # A resumed run may have successful earlier deterministic gates even when the final
+    # attempt skipped them. Bind those specific attempt receipts, not a raw agent result.
+    if ('verified' in artifacts or 'impl-verified' in artifacts
+            or nodes.done('modules.implement') and 'scope' in artifacts):
+        nodes.add_archived(run_id, run, call)
+    partition, completed, skipped, state, scopes, resolved = _partition(
+        git, plan, rev, head, run_id, kind, nodes, artifacts, call, adopted)
+    scope, module_path = _scope(git, plan, rev, head, partition, scopes, resolved, artifacts, nodes, version, adopted)
+    plan_result, plan_blocked = _plan_result(git, plan, head, nodes, artifacts, digests)
+    sizing_base = nodes.output((), 'sizing_base')
+    proposal = _decode(nodes.output((('sizing', 1),), 'sizing.size_modules') or nodes.output((), 'size_modules'))
+    sizing = None
+    if sizing_base and isinstance(proposal, dict) and isinstance(proposal.get('modules'), list):
+        git.ancestor(sizing_base, head)
+        git.blob(sizing_base, plan)
+        sizing = {'base': sizing_base, 'proposal': proposal}
+    adopted_context = (adopted or {}).get('context') or {}
+    adopted_scope = adopted_context.get('active') or {}
+    uses_retained_patch = bool(adopted and scope and (scope['scope'] == 'final-plan' or
+                              (scope['scope'], scope['base']) == (adopted_scope.get('scope'), adopted_scope.get('base'))))
+    patch = _patch_metadata(git, plan, head, scope, root, artifacts, digests, adopted=uses_retained_patch)
+    reviews, code_blocked = _reviews(git, plan, head, scope, module_path, nodes, artifacts, patch,
+                                     adopted=uses_retained_patch)
+    historical = []
+    for name, proof in (adopted_context.get('completed_reviews') or {}).items():
+        git.ancestor(proof['commit'], head)
+        require(completed.get(name) == proof['commit'] and _clean_report(proof.get('report')),
+                'carried clean completion disagrees with the audited source')
+        historical.append(proof)
+    source_base = partition.get('historical_base', git.partition_base(partition)) if partition else None
+    contexts = [(p, _decode(n.get('output'))) for p, n in nodes.rows
+                if p and n['node_id'] == 'modules.module' and n['state'] == 'completed']
+    for name, commit in resolved.items():
+        if name in completed and (scope is None or name != scope['scope']):
+            if adopted_scope.get('scope') == name:
+                prior = {'scope': name, 'base': adopted_scope['base'], 'plan': str(plan),
+                         'review_plan': str(plan) if len(scopes) == 1 else None}
+                rounds, _ = _reviews(git, plan, commit, prior, None, nodes, {}, None, adopted=True)
+                historical.extend(rounds)
+            for path, old_scope in contexts:
+                if (isinstance(old_scope, dict) and old_scope.get('scope') == name
+                        and old_scope.get('base') == source_base and old_scope.get('plan') == str(plan)):
+                    retained_patch = bool(adopted and old_scope['scope'] == adopted_scope.get('scope'))
+                    rounds, _ = _reviews(git, plan, commit, old_scope, path, nodes, {}, None, adopted=retained_patch)
+                    historical.extend(rounds)
+        source_base = commit
+    reviews = historical + reviews
+    if state is not None:
+        by_scope = {m['scope']: (m, f'{i}. {m["scope"]}') for i, m in enumerate(state['modules'], start=1)}
+        by_scope['final-plan'] = (state['whole_plan'], 'Whole-plan acceptance')
+        rendered_state = pm.render_run(state)
+        _, module_journal = wc.plan_journal_paths(plan)
+        for review in reviews:
+            mod, title = by_scope.get(review['scope'], ({}, None))
+            if review['outcome'] != 'clean' or mod.get('reviewed_sha') != review['reviewed']:
+                continue
+            verification = mod.get('verification') or {}
+            if 'git diff --check' not in verification.get('driver', []):
+                continue
+            # The tip may contain a later edit to the journal. Match the section
+            # committed by this specific clean round, not just the rendered tip.
+            heading = f'\n### {title}\n'
+            section = heading + rendered_state.split(heading, 1)[1].split('\n### ', 1)[0].rstrip() + '\n'
+            historical = git.blob(review['commit'], module_journal).decode()
+            require(section in historical, 'verification journal section was not recorded in the clean review commit')
+            if review['verification'] is not None:
+                require(review['verification'] == verification, 'review verification disagrees with module journal')
+            review['verification'] = {**verification, 'scope': review['scope'],
+                                      'base': review['base'], 'sha': review['reviewed']}
+    implementation, delivery_blocked = _implementation_delivery(git, plan, head, scope, module_path, nodes, artifacts)
+    parent_proof = None
+    def inherited(key, receipt):
+        nonlocal parent_proof
+        if kind not in ('continuation', 'switch') or not lineage or lineage.get(key.replace('-', '_')) != receipt:
+            return False
+        if parent_proof is None:
+            parent_proof = _load_source(lineage['parent_run_id'], plan, common, call, (*ancestors, run_id))
+            digests['inherited_gate_source'] = _json_digest(parent_proof['binding'])
+        return not parent_proof.get('blocked') and parent_proof['artifacts'].get(key) == receipt
+    _gate_artifacts(git, head, plan, scope, module_path, nodes, version, artifacts, reviews, inherited, adopted)
+    if plan_result is None and adopted:
+        retained = adopted['context'].get('plan_result') or {}
+        if retained.get('boundary') == 'plan:accepted':
+            require(git.blob(retained['head'], plan) == git.blob(adopted['rev'], plan),
+                    'adopted acceptance plan disagrees with its source')
+            plan_result = {'outcome':'accepted_by_human', 'head':retained['head'],
+                           'attribution':retained.get('attribution')}
+    require(git.git('rev-parse', '--verify', 'HEAD^{commit}') == head
+            and not git.git('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'),
+            'source checkout changed while reading evidence')
+    return dict(id=run_id, version=version, head=head, rev=rev, project_id=run['codebase_id'],
+                cwd=str(cwd), gitdir=str(gitdir), runtime=str(home), binding={
+                    'runtime': runtime_digest, 'run': _json_digest(run), 'attempts': _json_digest(nodes.archived),
+                    'artifacts': digests, 'lineage': _json_digest(lineage), 'branch': branch, 'head': head},
+                partition=partition, modules_state=state, completed=completed, skipped=skipped, scope=scope,
+                artifacts=artifacts, lineage=lineage, plan_result=plan_result, sizing=sizing, reviews=reviews,
+                implementation=implementation, blocked=plan_blocked or code_blocked or delivery_blocked
+                or _blocked(record, artifacts))
+
+
+def load_source(d, run_id, plan, common, *, archon_fn=None):
+    """Import a stopped source. Invalid or missing evidence raises ValueError, with no writes."""
+    # Do not reuse d.git: it executes in the destination checkout.
+    try:
+        return _load_source(run_id, plan, common, archon_fn or archon)
+    except (KeyError, TypeError, OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise ValueError(f'invalid or missing source evidence for {run_id}: {exc}') from exc

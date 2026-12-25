@@ -580,6 +580,12 @@ class StageDiagnosticsTest(unittest.TestCase):
         verified_json = json.loads(verified_res.stdout)
         self.assertEqual(verified_json['status'], 'impl_verified')
         self.assertEqual(verified_json['next_step'], 'modules.simplify_route')
+        with patch.dict(os.environ):
+            os.environ.pop('INPUTS_REV')
+            os.environ.pop('INPUTS_PLAN')
+            status = self.run_cli('stage-status')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertEqual(json.loads(status.stdout)['impl_verified'][2], u2_commit)
         self.assertEqual(d.simplify_route(), 'skip')
         d.simplify_skip()
         self.assertEqual(d.head(), u2_commit)

@@ -204,7 +204,7 @@ def compute_retry_policy(category, observed, attempt, retryable_hint=None, reaso
 
 
 def plan_review_done(d):
-    if d.file_for('partition').exists():
+    if d.file_for('partition').exists() or d.file_for('adoption').exists():
         return True
     try:
         d.reviewed_sizing_base()
@@ -494,8 +494,14 @@ def determine_resume_from(d, stage, observed, *, category=None):
     if d.file_for('verified').exists():
         verified = d.load('verified')
         if isinstance(verified, list) and len(verified) == 3 and verified[:2] == [name, base]:
-            if head_sha == verified[2] and not observed['dirty'] and not stage.endswith('fix_code'):
-                return 'modules.review_code'
+            if head_sha == verified[2] and not observed['dirty']:
+                if not stage.endswith('fix_code'):
+                    return 'modules.review_code'
+                if not d.file_for('fix-receipt').exists() and d.pending_review('code'):
+                    replacement = optional_artifact(d, 'replacement')
+                    if isinstance(replacement, dict) and (replacement.get('supersedes')
+                                                          or d.load('recovery').get('retired_fix')):
+                        return 'modules.review_code'
             return 'modules.fix_code'
 
     try:
@@ -1248,6 +1254,8 @@ def record_stage_blocker(
     flagged_conflicts=None,
     reconcile_attempt=False,
     head=None,
+    optional_evidence_file=False,
+    checked_adoption=None,
 ):
     """Persist full blocker diagnostics, raw evidence, observed Git state, and retry/resume guidance."""
     _require(category in BLOCKER_CATEGORIES, f'invalid blocker category: {category!r}')
@@ -1474,6 +1482,8 @@ def record_stage_blocker(
         record['prior_observations'] = prior_observations
     if fix_capture is not None:
         record['fix_capture'] = fix_capture
+    if checked_adoption is not None:
+        record['checked_adoption'] = checked_adoption
     if failed_fix_digest:
         record['failed_fix_digest'] = failed_fix_digest
     if evidence_only_recovery:
@@ -1485,7 +1495,11 @@ def record_stage_blocker(
         d.file_for('stage-resume').unlink(missing_ok=True)
         if stage.endswith('.fix_code'):
             replay_blocked_fix(d, fix, record, prior_fe=optional_artifact(d, 'fix-evidence'))
-        _write_evidence_file(Path(record['evidence_file']), evidence_payload)
+        try:
+            _write_evidence_file(Path(record['evidence_file']), evidence_payload)
+        except OSError:
+            if not optional_evidence_file:
+                raise
         if history:
             d.store('stage-blocker-history', history)
     except OSError as exc:

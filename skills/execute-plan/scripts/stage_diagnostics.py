@@ -216,7 +216,17 @@ def _interrupted_rework(d, fix, target, blocker, evidence, digest):
 
 
 def stage_status(d):
-    """Read-only inspection of current workflow progress, observed Git state, and active blockers."""
+    """Read-only inspection using the validated intake revision when no workflow env was supplied."""
+    if 'INPUTS_REV' in os.environ:
+        return _stage_status(d)
+    os.environ['INPUTS_REV'] = d.run_revision()
+    try:
+        return _stage_status(d)
+    finally:
+        os.environ.pop('INPUTS_REV', None)
+
+
+def _stage_status(d):
     d.require_branch()
     observed = observe_git_state(d)
     digest = worktree_digest(d, observed)
@@ -235,6 +245,17 @@ def stage_status(d):
     stage_hint = active_blocker['stage'] if isinstance(active_blocker, dict) else 'modules.implement'
     category_hint = active_blocker['category'] if isinstance(active_blocker, dict) else None
     first_unverified = determine_resume_from(d, stage_hint, observed, category=category_hint)
+    adoption = optional_artifact(d, 'adoption') or optional_artifact(d, 'adoption-baseline')
+    retry_dispatch = None
+    if adoption and not d.file_for('adoption-verified').exists() and observed['head'] == adoption['audit']:
+        from linked_run import pending_adoption_retry
+        run = optional_artifact(d, 'run') or {}
+        retry_dispatch = pending_adoption_retry(Path(d.git('rev-parse', '--absolute-git-dir')).resolve(), run.get('run_id'))
+        rejected = active_blocker if (active_blocker or {}).get('stage') == 'adoption_verified' else None
+        # A spent evidence retry records resume_from='unknown_state'; do not point agents at the used retry.
+        first_unverified = (rejected.get('resume_from') or adoption['next_stage']) if rejected else adoption['next_stage']
+        if retry_dispatch is not None:
+            first_unverified = 'unknown_state'
     status = {
         'schema_version': SCHEMA_VERSION,
         'plan_review_completed': plan_review_done(d),
@@ -249,10 +270,14 @@ def stage_status(d):
         'active_blocker': active_blocker,
         'active_resume': active_resume,
         'pending_recovery': pending_recovery,
+        'review_fixes': d.rf.status(lambda k: d.file_for(k).exists(), d.rf.active(d)) if getattr(d, 'rf', None) else None,
         'impl_verified': optional_artifact(d, 'impl-verified'),
         'impl_reconcile': optional_artifact(d, 'impl-reconcile'),
         'simplify': optional_artifact(d, 'simplify'),
         'simplify_screen': optional_artifact(d, 'simplify-screen'),
+        'adoption': adoption,
+        'adoption_evidence_retry': optional_artifact(d, 'adoption-evidence-retry'),
+        **({'adoption_retry_dispatch': retry_dispatch} if retry_dispatch is not None else {}),
         'context': None,
     }
     fix = optional_artifact(d, 'fix-receipt')
@@ -736,6 +761,8 @@ def prepare_stage_resume(d, *, resume_from=None, note=None, rework_by=None):
     d.require_branch()
     scope_ctx = active_scope(d)
     blocker = d.load('stage-blocker') if d.file_for('stage-blocker').exists() else None
+    if (blocker or {}).get('stage') == 'adoption_verified' and (blocker or {}).get('category') == 'missing_input':
+        raise ValueError(blocker.get('unblock_condition') or blocker.get('reason') or 'adoption evidence receipt rejected')
     stage_hint = blocker['stage'] if isinstance(blocker, dict) else ('modules.implement' if scope_ctx else 'size_modules')
     cat_hint = blocker['category'] if isinstance(blocker, dict) else None
 
@@ -993,12 +1020,19 @@ def resume_stage_cli(d, argv):
     parser = argparse.ArgumentParser(prog='execute_plan.py resume-stage', allow_abbrev=False)
     parser.add_argument('--from', dest='resume_from', help='stage to resume from, e.g. impl_verified, simplify, simplify_verified')
     parser.add_argument('--note', help='operator note or recorded human decision')
+    parser.add_argument('--run', help='exact Archon run UUID for --from adoption_evidence')
     parser.add_argument('--skip-simplify', action='store_true', help='waive a required pass only on explicit human instruction')
     parser.add_argument('--context', help='current waiver digest from stage-status')
     parser.add_argument('--authorized-by', help='human who explicitly authorized the waiver or fix rework')
     parser.add_argument('--rework-fix', action='store_true', help='return to normal fix after driver verification failed')
     parser.add_argument('--executed-by', help='distinct agent executing on behalf of the named human')
     args = parser.parse_args(argv)
+    if args.resume_from == 'adoption_evidence':
+        _require(args.run and not (args.rework_fix or args.skip_simplify or args.context),
+                 'resume-stage --from adoption_evidence requires --run and no waiver or rework options')
+        from provider_switch import retry_adoption_evidence
+        return retry_adoption_evidence(d, args)
+    _require(args.run is None, '--run here is only for --from adoption_evidence')
     if args.rework_fix:
         _require(not args.skip_simplify and args.context is None and args.executed_by is None,
                  '--rework-fix cannot be combined with waiver options')

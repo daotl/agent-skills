@@ -20,7 +20,11 @@ outside the repository worktree ONLY under the driver-validated scratch director
 (from /tmp/compound-engineering-$(id -u)/ or $TMPDIR/compound-engineering-$(id -u)/, user-owned non-symlink; \
 never use a root rejected there, and report a prerequisite blocker if none was validated). If existing fallback \
 rules used a local reviewer instead, set external_review.status to "local_fallback", usable_receipt to false, and \
-state "本地替代，未获独立跨模型回执". Report it in skills as "compound-engineering <version> (ce-doc-review)", \
+state "本地替代，未获独立跨模型回执". If a required peer cannot start for availability reasons, report status failed, \
+failure_class preflight_unavailable, the actual reason, usable_receipt false and coverage_complete false; record \
+that gap in blockers only as the stable ID external_peer.preflight (never prose, not in prerequisites); leave \
+unobserved transport fields null. Use not_run only for an optional peer not requested, without failure details. \
+Report it in skills as "compound-engineering <version> (ce-doc-review)", \
 reading the version from the plugin manifest (plugin.json) of the installation the skill was loaded from."""
 
 implement = """
@@ -80,7 +84,18 @@ code_review = """
 Load the actual ce-code-review SKILL.md from the assistant's normally installed Compound Engineering skills. \
 Pass the driver's exact artifact_delivery, run_dir and scope_id arguments below. If unavailable, stop with a \
 prerequisite blocker; never invent a directory or widen permissions. CE owns artifact delivery and verification. \
-For unresolved delivery failures set coverage_complete=false, name missing tasks and blockers, and return \
+For unresolved delivery failures set coverage_complete=false. Put bare reviewer IDs in missing_tasks, the exact \
+delivery class in blockers, and reviewer/scope reasons in summary. Keep unrelated blockers and prerequisites \
+as distinct IDs. Preserve the merged review.json in run_dir for fix-only recovery (bind its exact bytes as \
+ce_sha256 in the separate normalized fix-only receipt, never in an ordinary receipt). For fix-only recovery, \
+match every completed reviewer ID and copy actionable_findings in order as "#N file:line: title" with matching \
+severities. Stop on failed local reviewers or unresolved validation. The only scope_invalid mapping is the exact \
+CE preflight_failed event "host serving family unattested (pi)" with prompt_sent=false, usable_receipt=false and \
+null message_chunks: use preflight_unavailable, preserving the reason and null count. For transport_preflight \
+with null message_chunks, map only "no different-provider peer reachable" to preflight_unavailable. Require \
+preflight_failed, prompt_sent=false, usable_receipt=false, matching reviewed_head and null acp_outcome, \
+acpx_exit and permission_category. Preserve the exact reason and null count. Disabled reviews and missing \
+setup inputs do not qualify. Return \
 artifact_failure with the exact CE status and reason, e.g. {"status":"failed","reason":"artifact_incomplete \
 missing_reviewers=correctness,security"} (or artifact_write_denied). Otherwise return artifact_failure=null. \
 Keep external_review independent. Only the initial run requires an empty directory. On recovery, repeat all \

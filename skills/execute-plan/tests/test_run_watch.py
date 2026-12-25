@@ -85,6 +85,148 @@ class RunWatchUnitTests(unittest.TestCase):
             return run
         return rw.inspect_run(RUN_ID, wait_event=wait_event, archon_fn=fake_archon)
 
+    def test_adoption_receipt_failure_guidance_uses_the_blocker_and_legacy_failure(self):
+        error = "U2: existing_tests_inspected path 'test_module.py::test_case' does not exist"
+        run, artifacts = _make_run_record(
+            self.tmp, first_failed_node='adoption_verified', failure_kind='exec_failed', node_error=error,
+            extra_nodes=[{'node_id': 'adoption_evidence', 'state': 'completed'}],
+        )
+        retry_command = f'resume-stage --from adoption_evidence --run {RUN_ID}'
+        self.assertIn(retry_command, ' '.join(self._inspect(run)['recovery_options']))
+
+        blocker_path = artifacts / 'execute-plan-stage-blocker.json'
+        node = run['terminal_record']['nodes'][0]
+        node['error'] = f'adoption evidence receipt rejected; stage=adoption_verified; module=U2; attempt=1; diagnostics={blocker_path}'
+        for resume_from, advice in [('adoption_evidence', retry_command), ('unknown_state', 'retry is exhausted')]:
+            with self.subTest(resume_from=resume_from):
+                blocker_path.write_text(json.dumps({
+                    'stage': 'adoption_verified', 'status': 'blocked', 'category': 'missing_input',
+                    'resume_from': resume_from, 'module': 'U2', 'reason': error, 'attempt': 1,
+                }))
+                out = self._inspect(run)
+                self.assertEqual(out['technical_details']['stage_blocker']['resume_from'], resume_from)
+                self.assertIn(advice, ' '.join(out['recovery_options']))
+        node['error'] = node['error'].replace('attempt=1;', 'attempt=2;')
+        self.assertNotIn('stage_blocker', self._inspect(run)['technical_details'])
+
+    def test_cancelled_adoption_switch_points_to_its_parent(self):
+        run, artifacts = _make_run_record(self.tmp, status='cancelled')
+        parent = '22222222-2222-4222-8222-222222222222'
+        worktree = Path(run['working_path'])
+        subprocess.run(['git', 'init', '-q', str(worktree)], check=True)
+        gitdir = worktree / '.git'
+        sid = 'c' * 24
+        directory = gitdir / rw.lr.SWITCH_DIR_NAME / sid
+        runtime = directory / 'runtime'
+        runtime.mkdir(parents=True)
+        inputs = run['metadata']['inputs']
+        inputs.update(switch=sid, home=str(runtime))
+        run['metadata']['workflow_source'] = {'origin': str(runtime / 'assets')}
+        claim = rw.lr.parent_claim_path(gitdir, rw.lr.SWITCH_DIR_NAME, parent)
+        claim.parent.mkdir()
+        claim.write_text(json.dumps({'switch_id': sid, 'token': 'bound'}))
+        (directory / 'record.json').write_text(json.dumps({
+            'switch_id': sid, 'parent_run_id': parent, 'token': 'bound', 'plan': inputs['plan'],
+            'rev': inputs['rev'], 'adoption_resume': {'receipt_retry': 'bad proof'},
+        }))
+        # No run switch artifact exists yet: intake never finished.
+        self.assertFalse((artifacts / 'execute-plan-switch.json').exists())
+        out = rw.inspect_run(RUN_ID, archon_fn=lambda *_: run, logs_fn=lambda _: '')
+        self.assertEqual(out['notification_kind'], 'cancelled')
+        self.assertIn(f'parent `{parent}`', out['recovery_options'][0])
+        self.assertNotIn('starting a linked jump', out['recovery_options'][0])
+        def assert_unverifiable():
+            guidance = ' '.join(self._inspect(run)['recovery_options'])
+            self.assertNotIn(parent, guidance)
+            self.assertIn('do not resume this child', guidance)
+        run['metadata']['workflow_source']['origin'] = str(runtime / 'unrelated')
+        assert_unverifiable()
+        run['metadata']['workflow_source']['origin'] = str(runtime / 'assets')
+        record = directory / 'record.json'
+        bound = json.loads(record.read_text())
+        record.write_text(json.dumps({**bound, 'rev': 'f' * 40}))
+        assert_unverifiable()
+        record.write_text('{incomplete')
+        assert_unverifiable()
+        record.write_text(json.dumps(bound))
+        with patch.object(rw.lr, 'read_json_file', side_effect=FileNotFoundError('retired during read')):
+            assert_unverifiable()
+        record.unlink()
+        assert_unverifiable()
+        # Ordinary switches still show parent recovery when a verified routing mismatch is reported.
+        record.write_text(json.dumps({**bound, 'adoption_resume': None}))
+        (artifacts / 'execute-plan-switch.json').write_text(json.dumps({
+            'switch_id': sid, 'parent_run_id': parent, 'resolved_route': {'provider': 'pi', 'model': 'right'},
+        }))
+        wrong = json.dumps({'provider': 'pi', 'model': 'wrong', 'ok': True})
+        def misrouted():
+            return ' '.join(rw.inspect_run(RUN_ID, archon_fn=lambda *_: run, logs_fn=lambda _: wrong)['recovery_options'])
+        self.assertIn(f'parent `{parent}`', misrouted())
+        record.write_text(json.dumps({**bound, 'adoption_resume': None, 'parent_run_id': 12}))
+        self.assertIn('Routing mismatch', misrouted())
+        self.assertNotIn(f'parent `{parent}`', misrouted())
+        record.write_text(json.dumps({**bound, 'adoption_resume': None}))
+        read = rw.lr.read_json_file
+        def retire_after_record_read(path, **kwargs):
+            value = read(path, **kwargs)
+            if path == record:
+                (directory / 'rollback.json').write_bytes(claim.read_bytes())
+                directory.rename(rw.lr.retired_switch_dir(gitdir, sid))
+            return value
+        with patch.object(rw.lr, 'read_json_file', side_effect=retire_after_record_read):
+            self.assertNotIn(f'parent `{parent}`', misrouted())
+        retired = rw.lr.retired_switch_dir(gitdir, sid)
+        retired.rename(directory)
+        def finish_retirement_after_claim_read(path, **kwargs):
+            value = read(path, **kwargs)
+            if path == claim:
+                directory.rename(retired)
+                claim.unlink()
+                shutil.rmtree(retired)
+            return value
+        with patch.object(rw.lr, 'read_json_file', side_effect=finish_retirement_after_claim_read):
+            self.assertNotIn(f'parent `{parent}`', misrouted())
+
+    def test_watcher_reattaches_to_an_existing_adoption_retry(self):
+        run, artifacts = _make_run_record(self.tmp, first_failed_node='adoption_evidence', node_error='quota exhausted')
+        worktree = Path(run['working_path'])
+        subprocess.run(['git', 'init', '-q', str(worktree)], check=True)
+        gitdir = worktree / '.git'
+        (artifacts / 'execute-plan-adoption.json').write_text('{"id":"fixture-adoption"}')
+        (artifacts / 'execute-plan-run.json').write_text(json.dumps({
+            'run_id': RUN_ID, 'workspace': str(worktree), 'git_dir': str(gitdir), 'artifacts_dir': str(artifacts),
+        }))
+        sid = 'c' * 24
+        stored = gitdir / rw.lr.SWITCH_DIR_NAME / sid
+        stored.mkdir(parents=True)
+        claim = rw.lr.parent_claim_path(gitdir, rw.lr.SWITCH_DIR_NAME, RUN_ID)
+        claim.parent.mkdir()
+        claim.write_text(json.dumps({'switch_id': sid, 'token': 'fixture'}))
+        (stored / 'record.json').write_text(json.dumps({'switch_id': sid, 'token': 'fixture', 'parent_run_id': RUN_ID,
+            'adoption_resume': {'receipt_retry': 'bad proof'}}))
+        self.assertIn('rerun the original parent command', self._inspect(run)['recovery_options'][0])
+        child = '22222222-2222-4222-8222-222222222222'
+        (stored / 'claimed-run.json').write_text(json.dumps({'run_id': child}))
+        status = self._inspect(run)
+        self.assertEqual(status['technical_details']['adoption_retry_dispatch']['child_run_id'], child)
+        self.assertIn(f'watch child `{child}`', status['recovery_options'][0])
+
+    def test_partial_fix_watch(self):
+        run, artifacts = _make_run_record(self.tmp, status='failed', first_failed_node='modules.review_code.code_receipt',
+                                          node_error='blocked review: inspect recovery artifact and supply a fresh review')
+        recovery = dict(kind='code', generation='a' * 32, scope=dict(scope='U1'), report={})
+        (artifacts / 'execute-plan-recovery.json').write_text(json.dumps(recovery))
+        key = rw.rf.decision_key(recovery)
+        decision = dict(context=dict(attempt=dict(run_id=RUN_ID)), **rw.rf.STATUS)
+        (artifacts / f'execute-plan-{key}.json').write_text(json.dumps(decision))
+        out = self._inspect(run)
+        self.assertFalse(out['review_fixes']['advance_allowed'])
+        self.assertEqual(out['review_fixes']['coverage'], 'incomplete')
+        self.assertIn('workflow resume', out['recovery_options'][0])
+        (artifacts / f'execute-plan-{key}-started.json').write_text(json.dumps(dict(token='started')))
+        out = self._inspect(run)
+        self.assertEqual(out['review_fixes']['phase'], 'started')
+        self.assertIn('Do not dispatch', out['recovery_options'][0])
     def test_code_artifact_recovery_keeps_peer_outcome_separate(self):
         run, artifacts = _make_run_record(
             self.tmp, status='failed', first_failed_node='modules.review_code.code_receipt',
@@ -100,6 +242,13 @@ class RunWatchUnitTests(unittest.TestCase):
         self.assertEqual(details['artifact_failure_class'], 'artifact_incomplete')
         self.assertEqual(details['external_review']['status'], 'completed')
         self.assertIn('resume-review-artifacts', out['recovery_options'][0])
+
+        replacement = {'token': 'supplied', 'report': {'coverage_complete': True, 'decisions': []}}
+        (artifacts / 'execute-plan-replacement.json').write_text(json.dumps(replacement))
+        advice = ' '.join(self._inspect(run)['recovery_options'])
+        self.assertIn(f'archon workflow resume {RUN_ID}', advice)
+        self.assertNotIn('review-artifacts', advice)
+        self.assertNotIn('supply-review', advice)
 
     def test_nonselective_ce_guidance_distinguishes_new_and_active_runs(self):
         for change, command in [
@@ -119,11 +268,19 @@ class RunWatchUnitTests(unittest.TestCase):
     def test_stale_ce_replacement_guides_fresh_not_selective_review(self):
         options = rw._failure_recovery_options(
             RUN_ID, 'modules.review_code.code_receipt', 'review inputs changed; repeat recovery review', None,
-            recovery_active={'kind': 'code', 'ce_artifacts': {'scope_id': 'prior'}},
+            recovery_active={'kind': 'code', 'ce_artifacts': {'scope_id': 'prior'}}, replacement={'token': 'legacy'},
             stage_blocker_active=None, has_decisions=False,
         )
         self.assertIn('fresh-review-artifacts', options[0])
         self.assertNotIn('resume-review-artifacts', options[0])
+        for extra in ({'has_decisions': True}, {'node_error': 'rate_limit quota exhausted'}):
+            with self.subTest(**extra):
+                opts = rw._failure_recovery_options(
+                    RUN_ID, 'modules.review_code.code_receipt', extra.get('node_error', 'review failed'), None,
+                    recovery_active={'kind': 'code'}, replacement={'token': 'tok', 'report': {'coverage_complete': True}},
+                    stage_blocker_active=None, has_decisions=extra.get('has_decisions', False),
+                )
+                self.assertIn('Replay the supplied replacement', opts[0])
 
     def test_plan_receipt_with_decisions_triages_as_human_decision_required(self):
         questions = ['  Preserve legacy /v1\tflag? ', 'Use exponential backoff?']

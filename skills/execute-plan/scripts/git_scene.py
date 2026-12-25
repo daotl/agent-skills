@@ -194,6 +194,20 @@ def observe_git_state(d, base=None):
     extra_globs = _trusted_extra_protected(d)
     driver_journals = _driver_journals_for_committed(d, scope)
     plan_working_allowed, plan_committed_allowed = _plan_review_allowed_paths(d, scope, head_sha)
+    if scope and hasattr(d, 'adoption_state') and (adoption := d.adoption_state()):
+        active = adoption.get('active') or {}
+        if (scope.get('scope'), base) == (active.get('scope'), active.get('base')) or scope.get('scope') == 'final-plan':
+            plan = Path(d.load('plan'))
+            historical_metadata = {str(plan), str(plan.with_name(plan.stem + '-review.md'))}
+            changed_after_approval = _git_paths_readonly(
+                d, '--literal-pathspecs', 'diff', '--no-renames', '--name-only', '-z',
+                adoption['approved'], head_sha, '--', *sorted(historical_metadata))
+            driver_journals |= historical_metadata - changed_after_approval
+            journal_paths = {str(p) for p in wc.plan_journal_paths(plan)}
+            changed_since_audit = _git_paths_readonly(
+                d, '--literal-pathspecs', 'diff', '--no-renames', '--name-only', '-z',
+                adoption['audit'], head_sha, '--', *sorted(journal_paths))
+            driver_journals |= journal_paths - changed_since_audit
     working_set = set(staged) | set(unstaged) | set(untracked)
     protected_candidates = (
         (working_set - plan_working_allowed)

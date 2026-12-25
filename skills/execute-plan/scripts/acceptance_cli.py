@@ -10,6 +10,7 @@ import subprocess
 import sys
 from uuid import UUID
 
+from plan_acceptance import NOT_RUN_CLASS_ERROR, PREFLIGHT_CONFLICT, preflight_conflict
 from workflow_config import plan_exhaustion_messages, read_pinned_limit
 
 
@@ -110,11 +111,19 @@ def stopped(run, record, artifacts, max_plan_rounds=None):
     require(isinstance(error, str), 'invalid Archon failure error')
     recovery = artifacts / 'execute-plan-recovery.json'
     reason = 'plan review failed'
+    provenance = {}
     if first == 'review_plan.plan_receipt':
         # A stale recovery file must not mask a later unrelated Git/hook failure at the same node.
         require('; recovery: ' in error and 'execute-plan-recovery.json; inspect the receipt' in error and
                 recovery.is_file(), 'not a semantic review-receipt stop')
         reason = 'semantic review-receipt stop'
+        message = error.rstrip().removeprefix("Bash node 'plan_receipt' failed [exit 1]: ")
+        detail, _, tail = message.partition('; recovery: ')
+        if detail == NOT_RUN_CLASS_ERROR:
+            reported = tail.partition('; inspect the receipt')[0]
+            require(Path(reported).name == recovery.name and not recovery.is_symlink()
+                    and absolute(reported) == recovery.resolve(), 'preflight recovery path mismatch')
+            provenance['failure_category'] = PREFLIGHT_CONFLICT
     elif first == 'review_plan.plan_sha':
         message = error.rstrip().removeprefix("Bash node 'plan_sha' failed [exit 1]: ")
         require(recovery.is_file() and not recovery.is_symlink(), eligible)
@@ -154,7 +163,7 @@ def stopped(run, record, artifacts, max_plan_rounds=None):
         datetime.fromisoformat(completed)
     except ValueError:
         raise ValueError('invalid Archon terminal timestamp') from None
-    return dict(node_id=first, reason=reason, completed_at=completed,
+    return dict(node_id=first, reason=reason, completed_at=completed, **provenance,
                 error_sha256=hashlib.sha256(error.encode()).hexdigest())
 
 
@@ -257,6 +266,12 @@ def dispatch(command, *argv):
         driver, artifacts, inputs, failure = resolve(args.run)
     except (KeyError, TypeError) as exc:
         raise ValueError(f'incomplete Archon run or intake metadata: {exc}') from exc
+    # Diagnose a legacy retry without changing the failure provenance used for acceptance.
+    conflict = failure.get('failure_category') == PREFLIGHT_CONFLICT
+    if failure['node_id'] == 'review_plan.plan_sha' and failure['reason'] == 'missing replacement review':
+        saved = json.loads((artifacts / 'execute-plan-recovery.json').read_bytes())
+        conflict = (isinstance(saved, dict) and saved.get('kind') == saved.get('scope') == 'plan'
+                    and preflight_conflict(saved.get('report'), saved.get('reason')))
     # The installed entrypoint may have changed since dispatch. Load the run's own driver and sibling modules.
     env = dict(os.environ, ARTIFACTS_DIR=str(artifacts), INPUTS_REV=inputs['rev'], INPUTS_PLAN=inputs['plan'], INPUTS_HOME=str(driver.parents[1]))
     params = [] if command == 'acceptance-context' else [args.context, args.reason, args.authorized_by, args.executed_by]
@@ -269,7 +284,14 @@ import acceptance_cli as cli
 if not (hasattr(d, 'acceptance_status') and hasattr(d, 'accept_plan')):
     sys.exit(sys.argv[3])
 try:
-    args, run_id, driver, artifacts, inputs, failure = json.load(sys.stdin)
+    args, run_id, driver, artifacts, inputs, failure, conflict = json.load(sys.stdin)
+    if conflict and not hasattr(cli, 'PREFLIGHT_CONFLICT'):
+        version = d.version() if hasattr(d, 'version') else 'unknown'
+        sys.exit(f'unsupported pinned runtime {version}: cannot accept contradictory not_run peer evidence. '
+                 'Resolve prerequisites, obtain a complete review of the current draft with recovery-context '
+                 'and supply-review, then resume the same run. For an edited draft, independently verify and report '
+                 'the findings addressed by those edits before re-reviewing the new HEAD. '
+                 'Do not edit the snapshot or recovery JSON.')
     if sys.argv[2] == 'acceptance-context':
         result = d.acceptance_status(failure)
     else:
@@ -282,7 +304,7 @@ try:
 except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
     sys.exit(str(exc))
 '''
-    p = subprocess.run([sys.executable, '-I', '-c', invoke, str(driver.parent), command, UNSUPPORTED],
-                       input=json.dumps([params, args.run, str(driver), str(artifacts), inputs, failure]), capture_output=True, text=True, env=env)
+    p = subprocess.run([sys.executable, '-IB', '-c', invoke, str(driver.parent), command, UNSUPPORTED],
+                       input=json.dumps([params, args.run, str(driver), str(artifacts), inputs, failure, conflict]), capture_output=True, text=True, env=env)
     require(p.returncode == 0, p.stderr.strip() or 'pinned driver failed')
     return json.loads(p.stdout)

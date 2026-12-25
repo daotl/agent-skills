@@ -4,94 +4,16 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
 TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
-from fixture_env import isolate_fixture_env  # noqa: E402
-
-SCRIPTS_DIR = TESTS_DIR.parent / 'scripts'
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-import execute_plan as d  # noqa: E402
-import review_temp_policy as rtp  # noqa: E402
+from review_fixtures import CETempDirFixtureMixin, d, rtp  # noqa: E402
 
 
-class CETempDirPolicyTest(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch.dict(os.environ))
-        isolate_fixture_env(os.environ)
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.base = Path(tmp.name)
-        self.repo = self.base / 'MyRepo'
-        self.repo.mkdir()
-        self.out = self.base / 'MyArtifacts'
-        self.out.mkdir()
-        self.fake_tmp = self.base / 'FakeTmp'
-        self.fake_tmp.mkdir()
-        self.alt_tmpdir = self.base / 'AltTmpDir'
-        self.alt_tmpdir.mkdir()
-        old = Path.cwd()
-        os.chdir(self.repo)
-        self.addCleanup(os.chdir, old)
-        d.git('init', '-qb', 'main')
-        d.git('config', 'user.name', 'Test')
-        d.git('config', 'user.email', 'test@example.invalid')
-        self.plan = Path('docs/plans/feature-plan.md')
-        self.plan.parent.mkdir(parents=True)
-        self.plan.write_text('### U1. One\n', encoding='utf-8')
-        Path(d.CONFIG).parent.mkdir()
-        Path(d.CONFIG).write_text('template = "compound-engineering"\n', encoding='utf-8')
-        d.git('add', '.')
-        d.git('commit', '-qm', 'init')
-        self.sha = d.git('rev-parse', 'HEAD')
-        d.git('switch', '-qc', d.branch(self.plan, self.sha))
-        mod = patch.dict(
-            os.environ,
-            INPUTS_PLAN=str(self.plan),
-            INPUTS_REV=self.sha,
-            ARTIFACTS_DIR=str(self.out),
-            TMPDIR=str(self.alt_tmpdir),
-        )
-        mod.start()
-        self.addCleanup(mod.stop)
-        d.init()
-
-    def _report(self, **changes):
-        return dict(
-            {
-                'coverage_complete': True,
-                'findings': [],
-                'blockers': [],
-                'missing_tasks': [],
-                'decisions': [],
-                'prerequisites': [],
-                'summary': 'checked scope',
-                'skills': ['compound-engineering 3.40.0 (ce-code-review)'],
-            },
-            **changes,
-        )
-
-    def _start_code_review(self):
-        d.prepare({'modules': [{'refs': ['U1'], 'reason': 'single unit', 'acceptance': 'tests pass'}]}, self.sha)
-        d.select()
-        feature = Path('feature.txt')
-        feature.write_text('implemented\n', encoding='utf-8')
-        d.git('add', 'feature.txt')
-        d.git('commit', '-qm', 'implement')
-        d.implemented(
-            {
-                'status': 'complete',
-                'not_published': True,
-                'verification': 'ok',
-                'skills': ['compound-engineering 3.40.0 (ce-work)'],
-            }
-        )
-        return d.begin('code')
+class CETempDirPolicyTest(CETempDirFixtureMixin, unittest.TestCase):
 
     def test_workflow_template_docs_and_stages_allow_ce_temp_dir_while_keeping_worktree_readonly(self):
         wf_text = (d.WORKFLOWS / '.archon' / 'workflows' / 'execute-plan.yaml').read_text(encoding='utf-8')
@@ -651,6 +573,7 @@ class CETempDirPolicyTest(unittest.TestCase):
         self.assertTrue(run.is_relative_to(self.fake_tmp / f'compound-engineering-{os.getuid()}'))
         self.assertEqual(stat.S_IMODE(run.stat().st_mode), 0o700)
         self.assertIn(f'run_dir:{run}', prompt)
+        self.assertIn(f'CE_PEER_JOBS_ROOT={run.parent.parent}', prompt)
         self.assertIn('artifact_delivery:auto', prompt)
         self.assertIn(f"scope_id:{binding['scope_id']}", prompt)
         self.assertEqual(list(run.iterdir()), [])
@@ -721,6 +644,25 @@ class CETempDirPolicyTest(unittest.TestCase):
             self.assertNotIn('artifact_delivery:auto', d.workflow_stage('code_review'))
         self.assertNotIn('ce_artifacts', d.load('review-patch'))
 
+    def test_peer_jobs_use_bound_run_for_retry_and_fresh(self):
+        _, token = self._stopped_ce()
+        for render, key in ((d.resume_review_artifacts, 'ce_artifacts'), (d.fresh_review_artifacts, 'fresh_ce_run')):
+            prompt = render(token)
+            run = Path(d.load('recovery')[key]['run_dir'])
+            root = run.parent.parent
+            self.assertIn(f'CE_PEER_JOBS_ROOT={root}', prompt)
+            self.assertEqual(root / 'ce-code-review' / run.name / 'jobs', run / 'jobs')
+            self.assertIn('--no-sweep', prompt)
+
+    def test_rejects_replaced_skill_directory_even_if_run_survives(self):
+        _, token = self._stopped_ce()
+        run = Path(d.load('recovery')['ce_artifacts']['run_dir'])
+        old = run.parent.rename(run.parent.with_name('old'))
+        run.parent.mkdir(mode=0o700)
+        (old / run.name).rename(run)
+        with self.assertRaisesRegex(ValueError, 'unsafe or changed'):
+            d.resume_review_artifacts(token)
+
     def test_setgid_root_keeps_private_mode_and_rejects_parent(self):
         self.enterContext(patch.object(rtp, 'PRIMARY_TEMP_BASE', str(self.fake_tmp)))
         self.enterContext(patch.dict(os.environ, TMPDIR=''))
@@ -731,18 +673,6 @@ class CETempDirPolicyTest(unittest.TestCase):
         self.assertIsNone(rtp.private_run_identity(d, str(root / '..')))
         run, _ = rtp.create_private_review_run(d)
         self.assertEqual(stat.S_IMODE(Path(run).stat().st_mode), 0o700)
-
-    def _stopped_ce(self, missing='correctness,security'):
-        sha = self._start_code_review()
-        self.enterContext(patch.object(rtp, 'PRIMARY_TEMP_BASE', str(self.fake_tmp)))
-        d.workflow_stage('code_review')
-        reason = 'artifact_incomplete' + (' missing_reviewers=' + missing if missing else '')
-        with self.assertRaisesRegex(ValueError, 'artifact_incomplete'):
-            d.review_receipt('code', sha, self._report(
-                artifact_failure={'status': 'failed', 'reason': reason},
-                external_review={'status': 'completed', 'usable_receipt': True},
-            ))
-        return sha, d.recovery_context()
 
     def test_denied_root_fresh_review_tries_other_validated_root(self):
         sha = self._start_code_review()
