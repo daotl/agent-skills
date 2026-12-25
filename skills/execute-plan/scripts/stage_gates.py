@@ -143,7 +143,7 @@ def _check_module_commit(d, scope, base, rev, *, stage, raw_receipt, process, ru
     # A protected commit needs a corrective commit, not replay of a missing proof file.
     if stage in ('modules.impl_verified', 'modules.impl_reconcile_verified') and run_checks and raw_receipt.get('handoff'):
         try:
-            sg.inspect_proof_files(raw_receipt['handoff']['proof_tests'])
+            sg.inspect_proof_files(raw_receipt['handoff']['proof_tests'], tree=rev)
         except (ve.EvidenceInspectionError, OSError, subprocess.CalledProcessError) as exc:
             if not record_blocker:
                 raise ValueError(f'evidence inspection blocked: {exc}') from exc
@@ -237,7 +237,7 @@ def run_implemented(d, receipt, *, process=None):
     return 'verified'
 
 
-def _work_receipt(d, receipt, scope, base, rev, gate, process, *, reconcile=False, record_blocker=True, reject_content=None):
+def _work_receipt(d, receipt, scope, base, rev, gate, process, *, reconcile=False, record_blocker=True):
     """Share executor failure reporting, without imposing new fields on legacy callers."""
     simplify = gate == 'modules.simplify_verified'
     agent = 'modules.simplify' if simplify else ('modules.impl_reconcile' if reconcile else 'modules.implement')
@@ -276,22 +276,10 @@ def _work_receipt(d, receipt, scope, base, rev, gate, process, *, reconcile=Fals
             if not simplify:
                 handoff = sg.handoff(d, parsed, scope, base, rev, inspect_files=False, resolve=False)
         except (ve.EvidenceInspectionError, OSError, subprocess.CalledProcessError) as exc:
-            if reject_content is not None:
-                raise
             if not record_blocker:
                 raise ValueError(f'evidence inspection blocked: {exc}') from exc
             _inspection_blocked(d, {'scope': scope, 'base': base}, gate, parsed, process, exc, head=rev)
         except ValueError as exc:
-            # Only a completed, unpublished receipt without explicit blockers is a correction candidate.
-            if (reject_content is not None and status == 'complete' and parsed.get('not_published') is True
-                    and blocker is None):
-                raw_handoff = parsed.get('handoff')
-                conflicts = raw_handoff.get('settled_decision_conflicts') if isinstance(raw_handoff, dict) else None
-                questions = [f"{c.get('decision')}: {c.get('evidence')}" for c in conflicts
-                             if isinstance(c, dict) and c.get('routing') == 'blocker'] if isinstance(conflicts, list) else []
-                if questions:
-                    stop('blocking settled decision conflicts', 'human_decision_required', questions=questions)
-                reject_content(str(exc), parsed)
             stop(str(exc))
         if handoff:
             flagged_conflicts = [c for c in handoff['settled_decision_conflicts']
@@ -492,7 +480,7 @@ def _inspection_blocked(d, ctx, gate, parsed, process, exc, *, head=None):
                   process=process, base=ctx['base'], head=head)
 
 
-def _validate_module_evidence(d, ctx, parsed, base, rev, recovered=(), deleted=(), prior_proof=()):
+def _validate_module_evidence(d, ctx, parsed, base, rev, recovered=(), deleted=(), prior_proof=(), *, collect_shape_issues=False):
     try:
         paths = d.cumulative()
     except (OSError, subprocess.CalledProcessError) as exc:
@@ -507,6 +495,7 @@ def _validate_module_evidence(d, ctx, parsed, base, rev, recovered=(), deleted=(
         excluded_refs=[ref for group in ctx.get('other_modules', []) for ref in group['refs']],
         require_unit_coverage=True,
         protected_fn=d.protected,
+        collect_shape_issues=collect_shape_issues,
     )
 
 
