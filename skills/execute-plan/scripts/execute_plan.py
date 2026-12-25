@@ -755,7 +755,8 @@ def resolved_modules(scopes=None):
 def run_mode():
     require_branch()
     if file_for('adoption').exists():
-        from adoption_run import validate_seeded, validate_resumed_evidence
+        from adoption_evidence import validate_resumed_evidence
+        from adoption_run import validate_seeded
         resumed = load('adoption')
         if file_for('switch').exists():
             require(load('switch')['resume_mode'] == 'switch_adoption_evidence', 'unexpected adopted switch mode')
@@ -2959,8 +2960,8 @@ if __name__ == '__main__':
                 'check-fix': lambda sha: check_fix(sha, sys.stdin.read()),
                 'adoption-prepare': lambda: prepare(
                     json.dumps(load('adoption')['sizing']['proposal']), load('adoption')['audit']),
-                'adoption-verify-route': lambda: __import__('adoption_run').verification_route(sys.modules[__name__]),
-                'adoption-verify': lambda *args: __import__('adoption_run').verify(
+                'adoption-verify-route': lambda: __import__('adoption_evidence').verification_route(sys.modules[__name__]),
+                'adoption-verify': lambda *args: __import__('adoption_evidence').verify(
                     sys.modules[__name__], sys.stdin.read() if args == ('evidence',) else None),
                 'stage-status': lambda: sd.stage_status(sys.modules[__name__]),
                 'resume-stage': lambda *argv: sd.resume_stage_cli(sys.modules[__name__], list(argv)),

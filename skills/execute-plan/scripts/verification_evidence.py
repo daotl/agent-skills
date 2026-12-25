@@ -28,8 +28,15 @@ _PROOF_TOKEN_RE = re.compile(r'[A-Za-z0-9_./+-]+')
 _DRIVE_PREFIX_RE = re.compile(r'^[A-Za-z]:')
 _REV_RE = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
 _UNIT_REF_RE = re.compile(r'^U\d+$', re.I)
-_RUST_TEST_SYM_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*$')
-_RUST_INLINE_TEST_RE = re.compile(r'#\[\s*(?:cfg\s*\(\s*test\s*\)|(?:[A-Za-z_][A-Za-z0-9_]*::)*test\b)')
+_TEST_SELECTOR_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]*(?:::[A-Za-z_][A-Za-z0-9_.-]*)*')
+TEST_PATH_FIELDS = ('existing_tests_inspected', 'tests_added_or_changed', 'tests_reused_unchanged')
+_RUST_EVIDENCE_TOKEN = re.compile(
+    r'//[^\n]*|/\*|(?:br|cr|r)(?P<fence>\#{0,255})"[\s\S]*?"(?P=fence)'
+    r'|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\\n])\''
+    r'|(?P<test>#\[\s*(?:cfg\s*\(\s*test\s*\)\s*\]|test\s*\]'
+    r'|(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)+test\s*[\](]))'
+)
+_RUST_BLOCK_COMMENT_EDGE = re.compile(r'/\*|\*/')
 # Positive source conventions, not a catalog of every possible build or production artifact.
 _SCRIPT_SOURCES = frozenset('.py .rb .sh .bash .xsh .bats .pl .lua .exs .rs .c .cpp .cc .cxx'.split())
 _WEB_SOURCES = frozenset('.js .jsx .ts .tsx .mjs .cjs .mts .cts'.split())
@@ -168,60 +175,85 @@ def _optional_text(value, label):
     return value
 
 
-def _string_list(value, label):
-    if not isinstance(value, list):
-        raise ValueError(f'{label} must be a list')
-    out = []
-    for item in value:
-        if not isinstance(item, str) or not item:
-            raise ValueError(f'{label} items must be nonempty strings')
-        out.append(item)
-    return out
+def capture_issues(issues, validate, *args, default=None, **kwargs):
+    """Accumulate receipt errors without concealing an unavailable inspection."""
+    try:
+        return validate(*args, **kwargs)
+    except EvidenceInspectionError:
+        raise
+    except EvidenceValidationError as exc:
+        issues.extend(exc.issues)
+    except ValueError as exc:
+        issues.append(str(exc))
+    return default
+
+
+def _array(value, label, issues):
+    if isinstance(value, list):
+        return value
+    issues.append(f'{label} must be a list')
+    return []
+
+
+def _evidence_shape(receipt, issues):
+    """Return usable fields for grounding; missing or invalid fields still prevent acceptance."""
+    if not isinstance(receipt, dict):
+        issues.append('receipt must be a JSON object')
+        return None, []
+    behavior = receipt.get('behavior_change')
+    if type(behavior) is not bool:
+        issues.append('behavior_change must be a boolean')
+        behavior = None
+    entries = []
+    for idx, raw in enumerate(_array(receipt.get('verification_evidence'), 'verification_evidence', issues)):
+        label = f'verification_evidence[{idx}]'
+        if not isinstance(raw, dict) or set(raw) != ENTRY_FIELDS:
+            issues.append(f'{label} requires exactly {", ".join(sorted(ENTRY_FIELDS))}')
+            if not isinstance(raw, dict):
+                continue
+        changed = raw.get('behavior_changed')
+        if type(changed) is not bool:
+            issues.append(f'{label}.behavior_changed must be a boolean')
+            changed = None
+        cmds = []
+        cmds_label = f'{label}.commands_run'
+        for cidx, cmd in enumerate(_array(raw.get('commands_run'), cmds_label, issues)):
+            clabel = f'{cmds_label}[{cidx}]'
+            if not isinstance(cmd, dict) or set(cmd) != COMMAND_FIELDS:
+                issues.append(f'{clabel} requires exactly {", ".join(sorted(COMMAND_FIELDS))}')
+                if not isinstance(cmd, dict):
+                    continue
+            status = cmd.get('status')
+            if status not in COMMAND_STATUSES:
+                issues.append(f'{clabel}.status must be one of {", ".join(COMMAND_STATUSES)}')
+                status = None
+            command = capture_issues(issues, _nonempty_text, cmd.get('command'), f'{clabel}.command')
+            outcome = capture_issues(issues, _nonempty_text, cmd.get('outcome'), f'{clabel}.outcome')
+            if status is not None and command is not None and outcome is not None:
+                cmds.append(dict(command=command, outcome=outcome, status=status))
+        entry = dict(target=capture_issues(issues, _nonempty_text, raw.get('target'), f'{label}.target', default=label),
+                     behavior_changed=changed, commands_run=cmds)
+        for field in TEST_PATH_FIELDS:
+            field_label = f'{label}.{field}'
+            entry[field] = []
+            for item in _array(raw.get(field), field_label, issues):
+                if isinstance(item, str) and item:
+                    entry[field].append(item)
+                else:
+                    issues.append(f'{field_label} items must be nonempty strings')
+        for field in ('red_or_characterization', 'exception_reason'):
+            entry[field] = capture_issues(issues, _optional_text, raw.get(field), f'{label}.{field}')
+        entries.append(entry)
+    return behavior, entries
 
 
 def validate_shape(receipt):
     """Validate strict schema shape of behavior_change and verification_evidence."""
-    if not isinstance(receipt, dict):
-        raise ValueError('receipt must be a JSON object')
-    if 'behavior_change' not in receipt or type(receipt['behavior_change']) is not bool:
-        raise ValueError('behavior_change must be a boolean')
-    if 'verification_evidence' not in receipt or not isinstance(receipt['verification_evidence'], list):
-        raise ValueError('verification_evidence must be a list')
-
-    entries = []
-    for idx, raw in enumerate(receipt['verification_evidence']):
-        label = f'verification_evidence[{idx}]'
-        if not isinstance(raw, dict) or set(raw) != ENTRY_FIELDS:
-            raise ValueError(f'{label} requires exactly {", ".join(sorted(ENTRY_FIELDS))}')
-        if type(raw['behavior_changed']) is not bool:
-            raise ValueError(f'{label}.behavior_changed must be a boolean')
-        cmds_raw = raw['commands_run']
-        if not isinstance(cmds_raw, list):
-            raise ValueError(f'{label}.commands_run must be a list')
-        cmds = []
-        for cidx, cmd in enumerate(cmds_raw):
-            clabel = f'{label}.commands_run[{cidx}]'
-            if not isinstance(cmd, dict) or set(cmd) != COMMAND_FIELDS:
-                raise ValueError(f'{clabel} requires exactly {", ".join(sorted(COMMAND_FIELDS))}')
-            status = cmd['status']
-            if not isinstance(status, str) or status not in COMMAND_STATUSES:
-                raise ValueError(f'{clabel}.status must be one of {", ".join(COMMAND_STATUSES)}')
-            cmds.append({
-                'command': _nonempty_text(cmd['command'], f'{clabel}.command'),
-                'outcome': _nonempty_text(cmd['outcome'], f'{clabel}.outcome'),
-                'status': status,
-            })
-        entries.append({
-            'target': _nonempty_text(raw['target'], f'{label}.target'),
-            'behavior_changed': raw['behavior_changed'],
-            'existing_tests_inspected': _string_list(raw['existing_tests_inspected'], f'{label}.existing_tests_inspected'),
-            'tests_added_or_changed': _string_list(raw['tests_added_or_changed'], f'{label}.tests_added_or_changed'),
-            'tests_reused_unchanged': _string_list(raw['tests_reused_unchanged'], f'{label}.tests_reused_unchanged'),
-            'red_or_characterization': _optional_text(raw['red_or_characterization'], f'{label}.red_or_characterization'),
-            'commands_run': cmds,
-            'exception_reason': _optional_text(raw['exception_reason'], f'{label}.exception_reason'),
-        })
-    return receipt['behavior_change'], entries
+    issues = []
+    result = _evidence_shape(receipt, issues)
+    if issues:
+        raise ValueError('; '.join(issues))
+    return result
 
 
 def is_proof_token_path(path):
@@ -314,28 +346,37 @@ def _source_dirs(name):
     return dirs[len(dirs) - dirs[::-1].index('src'):] if 'src' in dirs else dirs
 
 
-def split_rust_test_ref(value):
-    """Split a Rust `path.rs::module::test` reference into `(path, symbol)` when valid."""
-    if isinstance(value, str) and '::' in value:
-        path, _, sym = value.partition('::')
-        if path.endswith('.rs') and is_safe_repo_path(path) and _RUST_TEST_SYM_RE.fullmatch(sym):
-            return path, sym
-    return value, None
+def split_test_ref(value):
+    """Return the file and optional selector; a malformed file reference has no path."""
+    if not isinstance(value, str):
+        return None, None
+    path, sep, symbol = value.partition('::')
+    if not is_safe_repo_path(path) or (sep and (not PurePosixPath(path).suffix or not _TEST_SELECTOR_RE.fullmatch(symbol))):
+        return None, None
+    return path, symbol if sep else None
 
 
 def evidence_path(value):
-    """Return the repo-relative file path for an evidence item, stripping any valid Rust `::test` suffix."""
-    return split_rust_test_ref(value)[0]
+    """Return only the repository path for diff and proof-file accounting."""
+    return split_test_ref(value)[0]
 
 
 def _rust_source_has_inline_tests(data):
     text = data.decode('utf-8', errors='replace')
-    for line in text.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith('//'):
-            continue
-        if _RUST_INLINE_TEST_RE.search(stripped):
+    pos = 0
+    while match := _RUST_EVIDENCE_TOKEN.search(text, pos):
+        if match.group('test'):
             return True
+        pos = match.end()
+        if match[0] == '/*':
+            depth = 1
+            for edge in _RUST_BLOCK_COMMENT_EDGE.finditer(text, pos):
+                depth += 1 if edge[0] == '/*' else -1
+                if depth == 0:
+                    pos = edge.end()
+                    break
+            else:
+                return False
     return False
 
 
@@ -635,37 +676,29 @@ def regular_in_tree(tree, path, *, allow_absent=False):
     return (allow_absent and not entry) or entry.startswith((b'100644 blob ', b'100755 blob '))
 
 
-def _check_test_candidate(path, *, target, field, protected_fn, test_sym=None, content_tree=None, allow_disk_content=False):
+def test_candidate_issue(path, *, target, field, protected_fn, test_sym=None, content_tree=None, allow_disk_content=False):
     if protected_fn is not None and protected_fn(path):
         return f'{target}: {field} path {path!r} is a protected path and cannot serve as test evidence'
     if is_structural_artifact_path(path):
         return f'{target}: {field} path {path!r} is a structural workflow/hook/OpenAPI file and cannot serve as test evidence'
     if not _disk_path_is_code(path):
         return f'{target}: {field} path {path!r} is a non-code/documentation file and cannot serve as test evidence'
-    if not is_test_like_path(path):
-        if test_sym is not None and path.endswith('.rs') and (content_tree is not None or allow_disk_content):
-            if _path_has_rust_inline_tests(path, tree=content_tree):
-                return None
-            return (
-                f'{target}: {field} path {path!r} does not look like a test file and contains no #[cfg(test)] or #[test] attribute; '
-                'use a recognized test source and name, or explain the ambiguity in exception_reason and run replacement checks'
-            )
-        return (
-            f'{target}: {field} path {path!r} does not look like a test file; '
-            'use a recognized test source and name, or explain the ambiguity in exception_reason and run replacement checks'
-        )
+    recognized = is_test_like_path(path)
+    if path.endswith('.rs') and (test_sym is not None or not recognized) and (content_tree is not None or allow_disk_content):
+        if _path_has_rust_inline_tests(path, tree=content_tree):
+            return None
+        return (f'{target}: {field} path {path!r} does not look like a test file with the supplied reference; '
+                'it contains no #[cfg(test)] or #[test] attribute')
+    if not recognized:
+        return (f'{target}: {field} path {path!r} does not look like a test file; '
+                'use a recognized test source and name, or explain the ambiguity in exception_reason and run replacement checks')
     return None
 
 
 def is_proof_candidate(path, *, tree=None, protected_fn=None):
-    """Return True if path is an eligible proof file (dedicated test or Rust source with inline tests)."""
-    if _check_test_candidate(path, target='handoff', field='proof_tests', protected_fn=protected_fn) is None:
-        return True
-    if protected_fn is not None and protected_fn(path):
-        return False
-    if is_structural_artifact_path(path) or not _disk_path_is_code(path):
-        return False
-    return path.endswith('.rs') and _path_has_rust_inline_tests(path, tree=tree)
+    """Return True for a dedicated test file or Rust source with inline tests."""
+    return test_candidate_issue(path, target='handoff', field='proof_tests', protected_fn=protected_fn,
+                                 content_tree=tree, allow_disk_content=tree is None) is None
 
 
 def _validate_entry_paths(
@@ -682,8 +715,8 @@ def _validate_entry_paths(
     has_unrep = False
 
     for raw_ref in entry['tests_added_or_changed']:
-        path, test_sym = split_rust_test_ref(raw_ref)
-        if not is_safe_repo_path(path) or has_symlink_component(path):
+        path, test_sym = split_test_ref(raw_ref)
+        if path is None or has_symlink_component(path):
             issues.append(f'{target}: unsafe tests_added_or_changed path {raw_ref!r}')
             continue
         if path not in changed_set:
@@ -698,7 +731,7 @@ def _validate_entry_paths(
             content_tree, allow_disk = ((base or 'HEAD') if path in historical else None), False
         else:
             content_tree, allow_disk = target_tree, (target_tree is None)
-        err = _check_test_candidate(
+        err = test_candidate_issue(
             path, target=target, field='tests_added_or_changed', protected_fn=protected_fn,
             test_sym=test_sym, content_tree=content_tree, allow_disk_content=allow_disk,
         )
@@ -719,8 +752,8 @@ def _validate_entry_paths(
             has_unrep = True
 
     for raw_ref in entry['tests_reused_unchanged']:
-        path, test_sym = split_rust_test_ref(raw_ref)
-        if not is_safe_repo_path(path) or not is_existing_regular_file(path):
+        path, test_sym = split_test_ref(raw_ref)
+        if path is None or not is_existing_regular_file(path):
             issues.append(f'{target}: tests_reused_unchanged must name existing non-symlink files ({raw_ref!r})')
             continue
         if path in added_set or path in changed_set:
@@ -729,7 +762,7 @@ def _validate_entry_paths(
         if path not in regular:
             issues.append(f'{target}: tests_reused_unchanged path {raw_ref!r} must be a Git-tracked file')
             continue
-        err = _check_test_candidate(
+        err = test_candidate_issue(
             path, target=target, field='tests_reused_unchanged', protected_fn=protected_fn,
             test_sym=test_sym, content_tree=target_tree, allow_disk_content=(target_tree is None),
         )
@@ -746,8 +779,8 @@ def _validate_entry_paths(
             has_unrep = True
 
     for raw_ref in entry['existing_tests_inspected']:
-        path, test_sym = split_rust_test_ref(raw_ref)
-        if not is_safe_repo_path(path) or has_symlink_component(path):
+        path, test_sym = split_test_ref(raw_ref)
+        if path is None or has_symlink_component(path):
             issues.append(f'{target}: unsafe existing_tests_inspected path {raw_ref!r}')
             continue
         if path not in deleted and path not in changed_set and not Path(path).is_file():
@@ -755,7 +788,7 @@ def _validate_entry_paths(
             continue
         tracked_live = path in inspected_regular and Path(path).is_file()
         if path not in deleted and not tracked_live and (path not in changed_set or path not in historical):
-            err = _check_test_candidate(
+            err = test_candidate_issue(
                 path, target=target, field='existing_tests_inspected', protected_fn=protected_fn,
                 test_sym=test_sym, content_tree=None, allow_disk_content=False,
             )
@@ -768,7 +801,7 @@ def _validate_entry_paths(
             content_tree, allow_disk = inspected_tree, (inspected_tree is None)
         else:
             content_tree, allow_disk = ((base or 'HEAD') if path in historical else None), False
-        err = _check_test_candidate(
+        err = test_candidate_issue(
             path, target=target, field='existing_tests_inspected', protected_fn=protected_fn,
             test_sym=test_sym, content_tree=content_tree, allow_disk_content=allow_disk,
         )
@@ -829,9 +862,11 @@ def validate_complete(
     recovery_paths=(),
     recovery_deletions=(),
     prior_proof=(),
+    collect_shape_issues=False,
 ):
     """Validate completeness and Git grounding of verification_evidence for a completed stage."""
-    behavior_change, entries = validate_shape(receipt)
+    issues = []
+    behavior_change, entries = (_evidence_shape(receipt, issues) if collect_shape_issues else validate_shape(receipt))
     changed_set = set(changed_paths or ())
     code_base = diff_base if diff_base is not None else (base if base is not None else ('HEAD' if tree is not None else None))
     code_head = tree if tree is not None else head
@@ -839,7 +874,6 @@ def validate_complete(
     # A recovered test may restore its base contents. Only the driver supplies this second Git range.
     changed_set.update(recovery_paths)
     changed_set.update(recovery_deletions)  # Historical edits must be reported but are not proof.
-    issues = []
     proof_sources = []
     surviving_tests_by_entry = []
     target_tree = tree if tree is not None else head
@@ -904,7 +938,7 @@ def validate_complete(
                 issues.append(
                     f'{target}: supplied verification_evidence entry requires at least one current passing commands_run entry (status="passed")'
                 )
-    else:
+    elif behavior_change is False:
         if any(entry['behavior_changed'] for entry in entries):
             issues.append('behavior_change=false conflicts with verification_evidence entry behavior_changed=true')
         if has_code:

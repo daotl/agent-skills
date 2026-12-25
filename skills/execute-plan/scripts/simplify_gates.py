@@ -13,6 +13,19 @@ def _text(value, label):
     return value.strip()
 
 
+def validate_impl_receipt_envelope(d, receipt):
+    """Validate implementation receipt top-level keys, verification text, and skills without stopping on the first error."""
+    fields = {'status', 'not_published', 'skills', 'blocker',
+              'behavior_change', 'verification', 'verification_evidence', 'handoff'}
+    issues = []
+    ve.capture_issues(issues, _keys, receipt, fields, 'implementation receipt')
+    ve.capture_issues(issues, _text, receipt.get('verification') if isinstance(receipt, dict) else None, 'verification')
+    skills = ve.capture_issues(issues, d.used, receipt)
+    if issues:
+        raise ve.EvidenceValidationError(issues)
+    return skills
+
+
 def validate_receipt(d, receipt, *, simplify, blocker_fields):
     fields = {'status', 'not_published', 'skills', 'blocker'}
     fields.update(
@@ -70,10 +83,34 @@ def _proof_path(path):
     return path
 
 
-def inspect_proof_files(paths):
-    for path in paths:
-        if not ve.is_existing_regular_file(path):
-            raise ValueError(f'proof_tests must name existing non-symlink files: {path!r}')
+def _handoff_paths(refs, *, inspect_files, tree=None):
+    issues = []
+    paths = []
+    for ref in refs:
+        path, test_sym = ve.split_test_ref(ref)
+        if path is None:
+            issues.append(f'unsafe proof_tests path: {ref!r}; use a repository file path, optionally followed by ::test')
+            continue
+        if inspect_files:
+            if not ve.is_existing_regular_file(path):
+                issues.append(f'proof_tests must name existing non-symlink files: {ref!r}')
+                continue
+            if test_sym is not None:
+                if not ve.regular_tree_paths(tree, (path,)):
+                    issues.append(f'proof_tests must name a tracked test file: {ref!r}')
+                    continue
+                if error := ve.test_candidate_issue(path, target='handoff', field='proof_tests', protected_fn=None,
+                                                    test_sym=test_sym, content_tree=tree, allow_disk_content=tree is None):
+                    issues.append(error)
+                    continue
+        paths.append(path)
+    if issues:
+        raise ve.EvidenceValidationError(issues)
+    return list(dict.fromkeys(paths))
+
+
+def inspect_proof_files(paths, *, tree=None):
+    return _handoff_paths(paths, inspect_files=True, tree=tree)
 
 
 def validate_proof_paths(paths):
@@ -92,36 +129,49 @@ def resolve_coverage(handoff):
 
 def handoff(d, receipt, scope, base, head, *, inspect_files=True, resolve=True):
 
-    data = receipt['handoff']
+    data = receipt.get('handoff')
     if data is None:
-        if receipt['status'] == 'complete' and d.stage_adapter('implement') == 'ce-work':
+        if receipt.get('status') == 'complete' and d.stage_adapter('implement') == 'ce-work':
             raise ValueError('completed ce-work implementation requires handoff')
         data = dict(simplified_through=None, proof_tests=[], settled_decision_conflicts=[])
-    _keys(data, ('simplified_through', 'proof_tests', 'settled_decision_conflicts'), 'handoff')
-    through = data['simplified_through']
+    issues = []
+    ve.capture_issues(issues, _keys, data, ('simplified_through', 'proof_tests', 'settled_decision_conflicts'), 'handoff')
+    if not isinstance(data, dict):
+        raise ve.EvidenceValidationError(issues)
+    through = data.get('simplified_through')
     if through is not None and not isinstance(through, str):
-        raise ValueError('simplified_through must be a string or null')
-    if through is not None and d.stage_adapter('implement') == 'ce-work' and not has_ce_simplify_skill(d.used(receipt)):
-        through = None
-    if not isinstance(data['proof_tests'], list) or not isinstance(data['settled_decision_conflicts'], list):
-        raise ValueError('proof_tests and settled_decision_conflicts must be lists')
+        issues.append('simplified_through must be a string or null')
+    elif through is not None and d.stage_adapter('implement') == 'ce-work':
+        if not has_ce_simplify_skill(ve.capture_issues(issues, d.used, receipt, default=[])):
+            through = None
+    refs = data.get('proof_tests')
+    if isinstance(refs, list):
+        handoff_tokens = ve.capture_issues(issues, _handoff_paths, refs, inspect_files=inspect_files,
+                                           tree=head, default=[])
+    else:
+        issues.append('proof_tests must be a list')
+        handoff_tokens = []
     conflicts = []
-    for item in data['settled_decision_conflicts']:
-        _keys(item, ('decision', 'evidence', 'routing'), 'settled_decision_conflicts entry')
-        routing = item['routing']
+    items = data.get('settled_decision_conflicts')
+    if not isinstance(items, list):
+        issues.append('settled_decision_conflicts must be a list')
+        items = []
+    for i, item in enumerate(items):
+        label = f'settled_decision_conflicts[{i}]'
+        ve.capture_issues(issues, _keys, item, ('decision', 'evidence', 'routing'), label)
+        if not isinstance(item, dict):
+            continue
+        routing = item.get('routing')
         if routing == 'proceeded_and_flagged':
             routing = 'proceeded-and-flagged'
         if routing not in ('blocker', 'proceeded-and-flagged'):
-            raise ValueError('invalid settled decision conflict routing')
-        conflicts.append(dict(decision=_text(item['decision'], 'decision'),
-                              evidence=_text(item['evidence'], 'evidence'), routing=routing))
-    handoff_tokens = data['proof_tests']
-    for path in handoff_tokens:
-        if not ve.is_safe_repo_path(path):
-            raise ValueError(f'unsafe proof_tests path: {path!r}')
+            issues.append(f'{label}: invalid settled decision conflict routing')
+        decision = ve.capture_issues(issues, _text, item.get('decision'), f'{label}.decision')
+        evidence = ve.capture_issues(issues, _text, item.get('evidence'), f'{label}.evidence')
+        conflicts.append(dict(decision=decision, evidence=evidence, routing=routing))
+    if issues:
+        raise ve.EvidenceValidationError(issues)
     has_unrepresentable = not all(map(ve.is_proof_token_path, handoff_tokens))
-    if inspect_files:
-        inspect_proof_files(handoff_tokens)
     result = dict(
         scope=scope, base=base, impl_head=head, simplified_through=through,
         proof_tests=[] if has_unrepresentable else list(dict.fromkeys(handoff_tokens)),

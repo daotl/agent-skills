@@ -1159,7 +1159,7 @@ def seed_switch(d, plan, rev, switch_id):
 
     if not d.file_for('switch').exists():
         if checkpoint := record.get('adoption_resume'):
-            from adoption_run import seed_evidence_switch
+            from adoption_evidence import seed_evidence_switch
             seed_evidence_switch(d, gitdir, checkpoint)
         if baseline := record.get('adoption_baseline'):
             d.store('adoption-baseline', baseline)

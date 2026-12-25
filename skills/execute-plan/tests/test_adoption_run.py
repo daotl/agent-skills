@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ import test_adoption_ledger as fixtures
 from fixture_env import finish_code
 from verification_fixture import make_entry, make_impl_receipt
 import adoption_ledger as ledger
+import adoption_evidence as ae
 import adoption_run as adoption
 import verification_evidence as ve
 from provider_inspect import _active_module_budget, _code_round_usage, inspect_switch
@@ -66,13 +68,13 @@ class AdoptionReplayTest(unittest.TestCase):
         self.assertEqual(set(d.skipped_modules()), {'U1','U5'})
         for path in ledger.journal_paths(self.plan):
             self.assertIn('Adopt prior run progress', Path(path).read_text())
-        self.assertEqual(adoption.verification_route(d), 'evidence')
+        self.assertEqual(ae.verification_route(d), 'evidence')
         with self.assertRaisesRegex(ValueError, 'current evidence'):
-            adoption.verify(d)
+            ae.verify(d)
         d.subprocess.run([sys.executable, '-B', 'test_module.py'], check=True)
         evidence = make_impl_receipt(evidence=[make_entry('U2', added=['test_module.py'],
                                                           commands=[('python3 test_module.py','passed')])])
-        self.assertEqual(adoption.verify(d, json.dumps(evidence)), 'verified')
+        self.assertEqual(ae.verify(d, json.dumps(evidence)), 'verified')
         self.assertEqual(d.load('verified'), ['U2', self.base, audit])
         self.assertEqual(d.code_route(), 'review')
         self.assertEqual(d.begin('code'), audit)
@@ -94,16 +96,19 @@ class AdoptionReplayTest(unittest.TestCase):
         d.init()
         audit = d.head()
         receipt = make_impl_receipt(behavior_change=False, evidence=[make_entry(
-            'U2', behavior_changed=False, inspected=['test_module.py::test_module'])])
+            'U2', behavior_changed=False, inspected=['missing_test.py::test_module'])])
+        receipt['handoff'] = dict(simplified_through=None, settled_decision_conflicts=[],
+                                  proof_tests=['missing_a.py::test_a', 'missing_b.py::test_b'])
         with self.assertRaisesRegex(ValueError, 'existing_tests_inspected'):
-            adoption.verify(d, json.dumps(receipt))
+            ae.verify(d, json.dumps(receipt))
         blocker = d.load('stage-blocker')
         self.assertEqual(blocker['stage'], 'adoption_verified')
         self.assertEqual(blocker['resume_from'], 'adoption_evidence')
         self.assertEqual(blocker['raw_receipt'], receipt)
-        self.assertIn('behavior_change=false', blocker['reason'])
+        for issue in ('behavior_change=false', 'existing_tests_inspected', 'missing_a.py', 'missing_b.py'):
+            self.assertIn(issue, blocker['reason'])
         with self.assertRaisesRegex(ValueError, 'automatic retry not permitted'):
-            adoption.verify(d, json.dumps(receipt))
+            ae.verify(d, json.dumps(receipt))
         with self.assertRaisesRegex(ValueError, '--from adoption_evidence'):
             d.sd.prepare_stage_resume(d, resume_from='implement')
         self.assertEqual(d.load('stage-blocker'), blocker)
@@ -111,13 +116,30 @@ class AdoptionReplayTest(unittest.TestCase):
         self.assertEqual(d.head(), audit)
         self.assertFalse(d.file_for('adoption-verified').exists())
 
+    def test_collects_shape_and_grounding_issues_in_the_same_rejection(self):
+        self._replay()
+        d.init()
+        bad = make_entry('U2', inspected=['missing_test.py'], added=['test_module.py'])
+        bad['commands_run'] = [dict(command='', status='invalid', outcome='')]
+        bad['red_or_characterization'] = 42
+        receipt = make_impl_receipt(evidence=[bad])
+        receipt['verification'] = ''
+        receipt['handoff'] = dict(simplified_through=None, settled_decision_conflicts=[],
+                                  proof_tests=['src/lib.rs::tests::unit'])
+        with self.assertRaisesRegex(ValueError, 'adoption evidence receipt rejected'):
+            ae.verify(d, json.dumps(receipt))
+        reason = d.load('stage-blocker')['reason']
+        for issue in ('verification must', '.commands_run[0].command', '.commands_run[0].status',
+                      '.commands_run[0].outcome', 'red_or_characterization', 'missing_test.py', 'src/lib.rs'):
+            self.assertIn(issue, reason)
+
     def test_adoption_evidence_inspection_failure_does_not_spend_a_retry(self):
         self._replay()
         d.init()
         receipt = make_impl_receipt(evidence=[make_entry('U2')])
         with patch.object(d.stg, '_validate_module_evidence', side_effect=ve.EvidenceInspectionError('git unavailable')):
             with self.assertRaisesRegex(ve.EvidenceInspectionError, 'git unavailable'):
-                adoption.verify(d, json.dumps(receipt))
+                ae.verify(d, json.dumps(receipt))
         self.assertFalse(d.file_for('stage-blocker').exists())
         self.assertFalse(d.file_for('adoption-evidence-retry').exists())
 
@@ -354,22 +376,22 @@ class AdoptionReplayTest(unittest.TestCase):
                     receipt['handoff'] = dict(simplified_through=None, proof_tests=[], settled_decision_conflicts=[
                         dict(decision='Which policy applies?', evidence='Requirements disagree.', routing='blocker')])
                     with self.assertRaisesRegex(ValueError, 'blocking settled decision conflicts'):
-                        adoption.verify(d, json.dumps(receipt))
+                        ae.verify(d, json.dumps(receipt))
                     self.assertEqual(d.load('stage-blocker')['category'], 'human_decision_required')
                     continue
                 if invalid == 'sidecar':
-                    sidecar = patch.object(adoption.sb, '_write_evidence_file', side_effect=OSError('unavailable'))
+                    sidecar = patch.object(ae.sb, '_write_evidence_file', side_effect=OSError('unavailable'))
                 else:
                     from contextlib import nullcontext
                     sidecar = nullcontext()
                 with sidecar, self.assertRaisesRegex(ValueError, error) as failure:
-                    adoption.verify(d, json.dumps(receipt))
+                    ae.verify(d, json.dumps(receipt))
                 blocker = d.load('stage-blocker')
                 self.assertEqual(blocker['resume_from'], 'adoption_evidence')
                 artifacts = d.file_for('stage-blocker').parent
-                self.assertIsNotNone(adoption.receipt_rejection(artifacts, 'adoption_verified', str(failure.exception), None))
-                self.assertIsNone(adoption.receipt_rejection(artifacts, 'adoption_verified', 'Git is unavailable', None))
-                self.assertIsNone(adoption.receipt_rejection(artifacts, 'adoption_verified',
+                self.assertIsNotNone(ae.receipt_rejection(artifacts, 'adoption_verified', str(failure.exception), None))
+                self.assertIsNone(ae.receipt_rejection(artifacts, 'adoption_verified', 'Git is unavailable', None))
+                self.assertIsNone(ae.receipt_rejection(artifacts, 'adoption_verified',
                     str(failure.exception).replace(f"attempt={blocker['attempt']};", 'attempt=0;'), None))
                 d.file_for('stage-blocker').unlink()
 
@@ -407,10 +429,10 @@ class AdoptionReplayTest(unittest.TestCase):
         failed = dict(node_id=node, state='failed', failure_kind='exec_failed')
         collector = dict(node_id='adoption_evidence', state='completed')
         error = "U2: existing_tests_inspected path 'test_module.py::test_case' does not exist"
-        self.assertEqual(adoption.receipt_rejection(root, node, error, {'nodes': [collector, failed]}),
+        self.assertEqual(ae.receipt_rejection(root, node, error, {'nodes': [collector, failed]}),
                          {'reason': error, 'blocker': None})
-        self.assertIsNone(adoption.receipt_rejection(root, node, error, {'nodes': [failed]}))
-        self.assertIsNone(adoption.receipt_rejection(root, node, 'Git is unavailable', {'nodes': [collector, failed]}))
+        self.assertIsNone(ae.receipt_rejection(root, node, error, {'nodes': [failed]}))
+        self.assertIsNone(ae.receipt_rejection(root, node, 'Git is unavailable', {'nodes': [collector, failed]}))
 
     def test_retry_collector_quota_switch_carries_the_retry_but_second_rejection_does_not(self):
         self._replay()
@@ -422,17 +444,17 @@ class AdoptionReplayTest(unittest.TestCase):
         spent = ve.adoption_retry_diagnostics('bad paths')
         d.store('adoption-evidence-retry', spent)
         quota = {'category': 'quota_exhausted', 'stuck_node': 'adoption_evidence'}
-        state = adoption.inspect_evidence_switch(d, root, quota)
+        state = ae.inspect_evidence_switch(d, root, quota)
         self.assertEqual(state['receipt_retry'], 'bad paths')
         with self.assertRaisesRegex(ValueError, 'retry already used'):
-            adoption.inspect_evidence_switch(d, root, {'category': 'invalid_response', 'stuck_node': 'adoption_verified'})
+            ae.inspect_evidence_switch(d, root, {'category': 'invalid_response', 'stuck_node': 'adoption_verified'})
         with self.assertRaisesRegex(ValueError, 'retry already used'):
-            adoption.inspect_evidence_switch(d, root, quota, retry={'reason': 'again', 'blocker': None})
+            ae.inspect_evidence_switch(d, root, quota, retry={'reason': 'again', 'blocker': None})
         with self.assertRaisesRegex(ValueError, 'needs inspection'):
-            adoption.inspect_evidence_switch(d, root, {**quota, 'category': 'invalid_response'})
+            ae.inspect_evidence_switch(d, root, {**quota, 'category': 'invalid_response'})
         d.store('adoption-evidence-retry', {'reason': 'bad `paths`'})
         with self.assertRaisesRegex(ValueError, 'cannot be carried'):
-            adoption.inspect_evidence_switch(d, root, quota)
+            ae.inspect_evidence_switch(d, root, quota)
 
     def test_evidence_rejection_must_match_the_stored_blocker_and_adoption(self):
         self._replay()
@@ -447,24 +469,24 @@ class AdoptionReplayTest(unittest.TestCase):
                    'observed_git': {'head': marker['audit'], 'base': marker['active']['base'], 'dirty': False}}
         d.store('stage-blocker', blocker)
         with self.assertRaisesRegex(ValueError, 'resolve the active stage blocker'):
-            adoption.inspect_evidence_switch(d, root, diagnosis, retry={'reason': 'bad', 'blocker': {**blocker, 'reason': 'other'}})
+            ae.inspect_evidence_switch(d, root, diagnosis, retry={'reason': 'bad', 'blocker': {**blocker, 'reason': 'other'}})
         for key, value in (('head', 'f' * 40), ('base', 'f' * 40), ('dirty', True)):
             stale = {**blocker, 'observed_git': {**blocker['observed_git'], key: value}}
             d.store('stage-blocker', stale)
             with self.assertRaisesRegex(ValueError, 'no longer matches the adoption'):
-                adoption.inspect_evidence_switch(d, root, diagnosis, retry={'reason': 'bad', 'blocker': stale})
+                ae.inspect_evidence_switch(d, root, diagnosis, retry={'reason': 'bad', 'blocker': stale})
         observation_lost = {**blocker, 'observed_git': {'head': 'unknown', 'base': marker['active']['base'],
             'dirty': None, 'inspection_error': 'Git unavailable'}, 'checked_adoption': {
             'id': marker['id'], 'audit': marker['audit'], 'scope': marker['active']['scope'], 'base': marker['active']['base']}}
         d.store('stage-blocker', observation_lost)
-        self.assertEqual(adoption.inspect_evidence_switch(d, root, diagnosis,
+        self.assertEqual(ae.inspect_evidence_switch(d, root, diagnosis,
             retry={'reason': 'bad', 'blocker': observation_lost})['receipt_retry'], 'bad')
         stale = {**blocker, 'module': 'U9'}
         d.store('stage-blocker', stale)
         with self.assertRaisesRegex(ValueError, 'no longer matches the adoption'):
-            adoption.inspect_evidence_switch(d, root, diagnosis, retry={'reason': 'bad', 'blocker': stale})
+            ae.inspect_evidence_switch(d, root, diagnosis, retry={'reason': 'bad', 'blocker': stale})
         d.store('stage-blocker', blocker)
-        self.assertEqual(adoption.inspect_evidence_switch(
+        self.assertEqual(ae.inspect_evidence_switch(
             d, root, diagnosis, retry={'reason': 'bad', 'blocker': blocker})['receipt_retry'], 'bad')
 
     def test_clean_retry_launch_failure_rolls_back_intent_and_allows_retry(self):
@@ -812,12 +834,12 @@ class AdoptionReplayTest(unittest.TestCase):
         record = {**self.record, 'digest': 'fixture-digest',
                   'context': {**self.record['context'], 'require_independent_peer': False}}
         self.enterContext(patch('adoption_launch.inspect_record', return_value=record))
-        state = adoption.inspect_evidence_switch(d, d.file_for('run').parent, diagnosis)
+        state = ae.inspect_evidence_switch(d, d.file_for('run').parent, diagnosis)
         self.assertEqual(state['marker'], marker)
         self.assertEqual(state['intent'], d.load('adoption-commit'))
         self.assertEqual(d.head(), audit)
         self.assertEqual(d.git('rev-list', '--count', f'{dest}..HEAD'), '1')
-        self.assertIsNone(adoption.inspect_evidence_switch(d, d.file_for('run').parent,
+        self.assertIsNone(ae.inspect_evidence_switch(d, d.file_for('run').parent,
                                                             {**diagnosis, 'stuck_node': 'modules.implement'}))
 
     def test_switch_context_and_intake_resume_adoption_without_moving_git(self):
@@ -832,7 +854,10 @@ class AdoptionReplayTest(unittest.TestCase):
     def test_quota_stopped_linked_child_transfers_the_retry_to_a_second_switch(self):
         self._switch_and_seed(rejected=True, transfer_retry=True)
 
-    def _switch_and_seed(self, *, rejected=False, reject_retry=False, transfer_retry=False):
+    def test_recheck_preserves_an_exhausted_switch_receipt_and_resumes_its_owner(self):
+        self._switch_and_seed(rejected=True, recheck_retry=True)
+
+    def _switch_and_seed(self, *, rejected=False, reject_retry=False, transfer_retry=False, recheck_retry=False):
         dest = self._replay()
         d.init()
         audit = d.head()
@@ -851,9 +876,9 @@ class AdoptionReplayTest(unittest.TestCase):
         self.enterContext(patch('adoption_launch._proofs', return_value=run['run_id']))
         if rejected:
             bad_receipt = make_impl_receipt(behavior_change=False, evidence=[make_entry(
-                'U2', behavior_changed=False, inspected=['test_module.py::test_module'])])
+                'U2', behavior_changed=False, inspected=['missing_test.py::test_module'])])
             with self.assertRaisesRegex(ValueError, 'existing_tests_inspected') as rejection:
-                adoption.verify(d, json.dumps(bad_receipt))
+                ae.verify(d, json.dumps(bad_receipt))
             self.assertEqual(d.sd.stage_status(d)['first_unverified_step'], 'adoption_evidence')
             failure = dict(first_failed_node='adoption_verified', nodes=[
                 dict(node_id='adoption_evidence', state='completed'),
@@ -932,7 +957,7 @@ class AdoptionReplayTest(unittest.TestCase):
                 'INPUTS_ADOPTION': '', 'INPUTS_SWITCH': switch_id}):
             seed_switch(d, self.plan, dest, switch_id)
             self.assertEqual(d.run_mode(), 'adopt_module')
-            self.assertEqual(adoption.verification_route(d), 'evidence')
+            self.assertEqual(ae.verification_route(d), 'evidence')
             self.assertEqual(d.load('adoption'), marker)
             self.assertEqual(d.load('scope')['base'], self.base)
             self.assertEqual(d.head(), audit)
@@ -941,69 +966,71 @@ class AdoptionReplayTest(unittest.TestCase):
                                                             commands=[('python3 test_module.py', 'passed')])])
             if rejected:
                 self.assertIn('existing_tests_inspected', d.load('adoption-evidence-retry')['reason'])
-                adoption.validate_resumed_evidence(d, marker)
+                ae.validate_resumed_evidence(d, marker)
                 seeded_retry = d.load('adoption-evidence-retry')
                 d.store('adoption-evidence-retry', {'reason': 'forged'})
                 with self.assertRaisesRegex(ValueError, 'differs from authorization'):
-                    adoption.validate_resumed_evidence(d, marker)
+                    ae.validate_resumed_evidence(d, marker)
                 d.store('adoption-evidence-retry', seeded_retry)
                 import linked_run as lr
                 successor = lr.parent_claim_path(gitdir, lr.SWITCH_DIR_NAME, child_id)
                 successor.parent.mkdir(exist_ok=True)
                 successor.write_text(json.dumps({'switch_id': 'b' * 24}))
                 with self.assertRaisesRegex(ValueError, 'already has a provider switch'):
-                    adoption.verification_route(d)
+                    ae.verification_route(d)
                 with self.assertRaisesRegex(ValueError, 'already has a provider switch'):
-                    adoption.verify(d, json.dumps(receipt))
+                    ae.verify(d, json.dumps(receipt))
                 self.assertFalse((switch_dir / 'retry-receipt.json').exists())
                 successor.unlink()
-                self.assertEqual(adoption.verification_route(d), 'evidence')
+                self.assertEqual(ae.verification_route(d), 'evidence')
                 with patch.dict(os.environ, {'INPUTS_SWITCH': switch_id}):
                     d.file_for('switch').unlink()
                     d.file_for('adoption-evidence-retry').unlink()
                     with self.assertRaisesRegex(ValueError, 'missing adoption retry switch authorization'):
-                        adoption.verify(d, json.dumps(receipt))
+                        ae.verify(d, json.dumps(receipt))
                     seed_switch(d, self.plan, dest, switch_id)
                 identity = d.load('run')
                 d.store('run', {**identity, 'artifacts_dir': str(parent)})
                 with self.assertRaisesRegex(ValueError, 'run marker does not match this artifact directory'):
-                    adoption.verify(d, json.dumps(receipt))
+                    ae.verify(d, json.dumps(receipt))
                 d.store('run', identity)
                 intake_record = switch_dir / 'claimed-run.json'
                 intake_record.write_text(json.dumps({**identity, 'artifacts_dir': str(parent)}))
                 with self.assertRaisesRegex(ValueError, 'intake belongs to a different run or artifact directory'):
-                    adoption.verify(d, json.dumps(receipt))
+                    ae.verify(d, json.dumps(receipt))
                 intake_record.write_text(json.dumps(identity))
                 correct_event = dict(node_id='adoption_evidence', **preflight['resolved'], ok=True)
                 for logs in ('', json.dumps({**correct_event, 'model': 'fixture/wrong-route'}),
                              json.dumps({**correct_event, 'node_id': 'continued_module_review.code_review'})):
                     with patch('provider_routing.fetch_workflow_logs', return_value=logs):
                         with self.assertRaisesRegex(ValueError, 'collector route is not verified'):
-                            adoption.verify(d, json.dumps(receipt))
+                            ae.verify(d, json.dumps(receipt))
                     self.assertFalse(d.file_for('adoption-verified').exists())
                     self.assertFalse((switch_dir / 'retry-receipt.json').exists())
                 self.enterContext(patch('provider_routing.fetch_workflow_logs', return_value=json.dumps(correct_event)))
             if transfer_retry:
                 self._transfer_linked_retry(run_info, child_id, child, runtime, switch_id, preflight, receipt, marker)
+            elif recheck_retry:
+                self._recheck_linked_retry(run_info, child_id, child, runtime, switch_id, receipt, marker)
             elif reject_retry:
                 with self.assertRaisesRegex(ValueError, 'one evidence retry is exhausted'):
-                    adoption.verify(d, json.dumps(bad_receipt))
+                    ae.verify(d, json.dumps(bad_receipt))
                 self.assertEqual(d.sd.stage_status(d)['first_unverified_step'], 'unknown_state')
                 with self.assertRaisesRegex(ValueError, 'retry already used'):
-                    adoption.inspect_evidence_switch(d, child, dict(stuck_node='adoption_verified', category='invalid_response'))
+                    ae.inspect_evidence_switch(d, child, dict(stuck_node='adoption_verified', category='invalid_response'))
             else:
-                self.assertEqual(adoption.verify(d, json.dumps(receipt)), 'verified')
+                self.assertEqual(ae.verify(d, json.dumps(receipt)), 'verified')
                 self.assertEqual(d.code_route(), 'review')
             if rejected and not transfer_retry:
                 self.assertEqual(json.loads((switch_dir / 'retry-receipt.json').read_text())['run_id'], child_id)
                 with self.assertRaisesRegex(ValueError, 'already delivered a receipt'):
-                    adoption.inspect_evidence_switch(d, child, dict(stuck_node='adoption_evidence', category='quota_exhausted'))
+                    ae.inspect_evidence_switch(d, child, dict(stuck_node='adoption_evidence', category='quota_exhausted'))
         self.assertEqual(d.git('rev-list', '--count', f'{dest}..HEAD'), '1')
         if rejected:
             return
 
         # Use a real findings commit to make the original adopted branch eligible for continuation.
-        self.assertEqual(adoption.verify(d, json.dumps(receipt)), 'verified')
+        self.assertEqual(ae.verify(d, json.dumps(receipt)), 'verified')
         reviewed = d.begin('code')
         finding, = adoption.findings_ids(marker['active'])
         report = d.review_receipt('code', reviewed, dict(coverage_complete=True, blockers=[],
@@ -1024,6 +1051,56 @@ class AdoptionReplayTest(unittest.TestCase):
             ctx, _ = inspect_run(d, run['run_id'], 2)
         self.assertEqual((ctx['branch'], ctx['scope'], ctx['base']), (branch, 'U2', self.base))
         self.assertTrue(ctx['token'])
+
+    def _recheck_linked_retry(self, run_info, child_id, artifacts, runtime, switch_id, receipt, marker):
+        raw = json.dumps(receipt, separators=(',', ':'))
+        old_error = ve.EvidenceValidationError(['old driver rejected the handoff path'])
+        with patch.object(ae, '_validate_evidence_receipt', side_effect=old_error):
+            with self.assertRaisesRegex(ValueError, 'one evidence retry is exhausted') as rejection:
+                ae.verify(d, raw)
+        stop = dict(first_failed_node='adoption_verified', nodes=[
+            dict(node_id='adoption_evidence', state='completed'),
+            dict(node_id='adoption_verified', state='failed', failure_kind='exec_failed', error=str(rejection.exception)),
+        ])
+        event = dict(step_name='adoption_evidence', event_type='node_completed', workflow_run_id=child_id,
+                     data=dict(node_output=raw))
+        run = {**run_info[0], 'events': [event]}
+        linked = (run, stop, *run_info[2:6], artifacts, run_info[7], (runtime, 'switch', switch_id))
+        original_blocker = d.file_for('stage-blocker').read_bytes()
+        retry = d.file_for('adoption-evidence-retry').read_bytes()
+        dispatches = []
+        subprocess_run = d.subprocess.run
+
+        def resume_only(args, *argv, **kwargs):
+            if args[0] == 'archon':
+                self.assertEqual(args, ['archon', 'workflow', 'resume', child_id, '--detach'])
+                dispatches.append(args)
+                return d.subprocess.CompletedProcess(args, 0, '', '')
+            return subprocess_run(args, *argv, **kwargs)
+
+        with patch.object(ae, 'resolve_run', return_value=linked), patch.object(d.subprocess, 'run', resume_only):
+            args = ['--from', 'adoption_verified', '--run', child_id]
+            scope = d.load('scope')
+            d.store('scope', {**scope, 'refs': ['U3']})
+            with self.assertRaisesRegex(ValueError, 'module context changed'):
+                d.sd.resume_stage_cli(d, args)
+            d.store('scope', scope)
+            # Same JSON, different raw collector output: the retry's bound digest must still match.
+            event['data']['node_output'] = json.dumps(receipt, indent=2)
+            with self.assertRaisesRegex(ValueError, 'different receipt'):
+                d.sd.resume_stage_cli(d, args)
+            event['data']['node_output'] = raw
+            self.assertEqual(d.file_for('stage-blocker').read_bytes(), original_blocker)
+            self.assertEqual(dispatches, [])
+            self.assertFalse(d.file_for('adoption-verified').exists())
+            self.assertEqual(d.sd.resume_stage_cli(d, args),
+                             dict(status='resumed', run_id=child_id, scope='U2', audit=marker['audit']))
+        self.assertEqual(len(dispatches), 1)
+        self.assertEqual(d.file_for('adoption-evidence-retry').read_bytes(), retry)
+        self.assertFalse(d.file_for('stage-blocker').exists())
+        self.assertEqual(d.load('stage-blocker-history')[-1]['resolution'], 'saved_receipt_rechecked')
+        self.assertEqual(d.load('adoption-verified'), ['U2', self.base, marker['audit']])
+        self.assertEqual(d.code_route(), 'review')
 
     def test_explicit_adoption_route_keeps_equivalent_clean_plan_policy(self):
         runtime = d.HOME
@@ -1071,7 +1148,7 @@ class AdoptionReplayTest(unittest.TestCase):
              patch('workflow_config.build_pinned_runtime', side_effect=fake_pin):
             sid, directory, _ = ps._stage_and_claim_switch(d, root, gitdir, preview, state, transition, {}, None)
         with self.assertRaisesRegex(ValueError, 'already has a provider switch'):
-            adoption.verify(d, json.dumps(receipt))
+            ae.verify(d, json.dumps(receipt))
         grandchild = gitdir / '33333333-3333-4333-8333-333333333333'
         grandchild.mkdir()
         next_runtime = directory / 'runtime'
@@ -1081,7 +1158,7 @@ class AdoptionReplayTest(unittest.TestCase):
             seed_switch(d, self.plan, marker['approved'], sid)
             self.assertEqual(d.load('adoption'), marker)
             self.assertEqual(d.load('scope')['base'], self.base)
-            self.assertEqual(adoption.verify(d, json.dumps(receipt)), 'verified')
+            self.assertEqual(ae.verify(d, json.dumps(receipt)), 'verified')
             self.assertEqual(d.code_route(), 'review')
 
     def test_second_switch_keeps_the_adopted_module_round_budget(self):
@@ -1091,7 +1168,7 @@ class AdoptionReplayTest(unittest.TestCase):
 
     def test_imported_fix_gets_one_iteration_even_with_no_fresh_rounds(self):
         active = dict(scope='U2', base=self.base, used_rounds=10, fix_report={'findings': ['pending fix']})
-        stage = adoption.evidence_switch_stage({'marker': {'active': active}}, ['U2'], {}, 10)
+        stage = ae.evidence_switch_stage({'marker': {'active': active}}, ['U2'], {}, 10)
         self.assertEqual(stage['remaining_rounds'], 1)
         switched = dict(_kind='switch', resume_mode=stage['resume_mode'], head=self.base,
                         active_scope='U2', used_rounds=10)
@@ -1100,7 +1177,7 @@ class AdoptionReplayTest(unittest.TestCase):
         self.assertEqual(_used_review_rounds({**switched, 'head': d.head()}, marker, 'U2',
                                             'continued_module_review', 1), 11)
         with self.assertRaisesRegex(ValueError, 'budget is exhausted'):
-            adoption.evidence_switch_stage({'marker': {'active': {**active, 'fix_report': None}}}, ['U2'], {}, 10)
+            ae.evidence_switch_stage({'marker': {'active': {**active, 'fix_report': None}}}, ['U2'], {}, 10)
 
     def test_switch_after_adopted_continuation_counts_only_new_findings_commits(self):
         audit = d.head()
@@ -1156,3 +1233,168 @@ class AdoptionReplayTest(unittest.TestCase):
     def test_token_parsing_is_strict(self):
         with self.assertRaisesRegex(ValueError, 'invalid adoption token'):
             adoption._decode('adopt1.!')
+
+    def test_blocked_receipt_with_decision_conflicts_preserves_blocker_details(self):
+        self._replay()
+        d.init()
+        conflict = {'decision': 'API shape', 'evidence': 'contradicts spec', 'routing': 'blocker'}
+        flagged = {'decision': 'Retry delay', 'evidence': 'used default', 'routing': 'proceeded-and-flagged'}
+        blocked_receipt = {
+            **make_impl_receipt(evidence=[make_entry('U2', added=['test_module.py'],
+                                                     commands=[('python3 test_module.py', 'passed')])]),
+            'status': 'blocked',
+            'blocker': {'category': 'human_decision_required', 'reason': 'need API schema confirmation',
+                        'questions': ['Which schema version?'], 'retryable': False,
+                        'unblock_condition': 'Answer the schema question.'},
+            'handoff': {'simplified_through': None, 'proof_tests': ['test_module.py'],
+                        'settled_decision_conflicts': [conflict, flagged]},
+        }
+        with self.assertRaisesRegex(ValueError, 'need API schema confirmation'):
+            ae.verify(d, json.dumps(blocked_receipt))
+        blocker = d.load('stage-blocker')
+        self.assertEqual(blocker['category'], 'human_decision_required')
+        self.assertIn('need API schema confirmation', blocker['reason'])
+        self.assertEqual(blocker['decision_questions'], ['Which schema version?', 'API shape: contradicts spec'])
+
+        # A complete, unpublished receipt without a blocker still reports blocking conflicts as human_decision_required.
+        d.file_for('stage-blocker').unlink()
+        conflict_only = {**blocked_receipt, 'status': 'complete', 'blocker': None}
+        with self.assertRaisesRegex(ValueError, 'blocking settled decision conflicts'):
+            ae.verify(d, json.dumps(conflict_only))
+        blocker2 = d.load('stage-blocker')
+        self.assertEqual(blocker2['category'], 'human_decision_required')
+        self.assertEqual(blocker2['decision_questions'], ['API shape: contradicts spec'])
+
+    def test_recheck_enforces_pinned_runtime_selector_support_and_resume_recovery(self):
+        dest = self._replay()
+        d.init()
+        audit = d.head()
+        run = d.load('run')
+        gitdir = Path(run['git_dir'])
+        artifacts = Path(run['artifacts_dir'])
+        marker = d.load('adoption')
+        branch = d.git('branch', '--show-current')
+        limits = d.review_limits()
+        ctx = {**self.record['context'], 'require_independent_peer': False, 'original_limits': limits}
+        record = {**self.record, 'context': ctx, 'digest': 'fixture-digest', 'branch': branch,
+                  'plan': str(self.plan), 'rev': dest, 'gitdir': str(gitdir)}
+        (gitdir / 'execute-plan-adoption.json').touch()
+        self.enterContext(patch('adoption_launch.inspect_record', return_value=record))
+        self.enterContext(patch('adoption_launch._proofs', return_value=run['run_id']))
+        self.enterContext(patch('linked_run.validate_parent_chain', return_value={}))
+
+        # Create a pinned runtime tree outside the worktree whose verification_evidence.py we can vary across versions.
+        pinned = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'pinned-runtime'
+        pinned_ve = pinned / 'scripts' / 'verification_evidence.py'
+        pinned_ve.parent.mkdir(parents=True)
+        run_id = run['run_id']
+        inputs = {'plan': str(self.plan), 'rev': dest}
+
+        def setup_failed_receipt(receipt):
+            for key in ('stage-blocker', 'adoption-verified', 'verified', 'verification', 'implemented'):
+                f = d.file_for(key)
+                if f.exists():
+                    f.unlink()
+            raw = json.dumps(receipt, separators=(',', ':'))
+            old_error = ve.EvidenceValidationError(['old driver rejected selector'])
+            with patch.object(ae, '_validate_evidence_receipt', side_effect=old_error):
+                with self.assertRaisesRegex(ValueError, 'adoption evidence receipt rejected') as rej:
+                    ae.verify(d, raw)
+            stop = dict(first_failed_node='adoption_verified', nodes=[
+                dict(node_id='adoption_evidence', state='completed'),
+                dict(node_id='adoption_verified', state='failed', failure_kind='exec_failed', error=str(rej.exception)),
+            ])
+            event = dict(step_name='adoption_evidence', event_type='node_completed', workflow_run_id=run_id,
+                         data=dict(node_output=raw))
+            run_doc = {'status': 'failed', 'events': [event]}
+            return (run_doc, stop, Path.cwd(), gitdir, gitdir, 'fixture-project', artifacts, inputs,
+                    (pinned, 'adoption', marker['id']))
+
+        args = ['--from', 'adoption_verified', '--run', run_id]
+        py_selector_receipt = make_impl_receipt(evidence=[make_entry(
+            'U2', added=['test_module.py::test_behavior'], commands=[('python3 test_module.py', 'passed')])])
+        linked = setup_failed_receipt(py_selector_receipt)
+        original_blocker = d.file_for('stage-blocker').read_bytes()
+        dispatches = []
+        subprocess_run = d.subprocess.run
+
+        def make_runner(rc=0, stderr=''):
+            def _run(cmd, *argv, **kwargs):
+                if cmd[0] == 'archon':
+                    dispatches.append(cmd)
+                    return d.subprocess.CompletedProcess(cmd, rc, '', stderr)
+                return subprocess_run(cmd, *argv, **kwargs)
+            return _run
+
+        # 0. CLI guard rejects --from adoption_verified without --run or with extra options.
+        for bad_cli in (['--from', 'adoption_verified'],
+                        ['--from', 'adoption_verified', '--run', run_id, '--note', 'extra'],
+                        ['--from', 'adoption_verified', '--run', run_id, '--rework-fix']):
+            with self.assertRaisesRegex(ValueError, 'requires --run and no other options'):
+                d.sd.resume_stage_cli(d, bad_cli)
+
+        # 0b. Still-invalid saved receipt fails with EvidenceValidationError without touching blocker or invoking Archon.
+        bad_receipt = make_impl_receipt(evidence=[make_entry(
+            'U2', added=['missing_file.py::test_x'], commands=[('python3 -m pytest', 'passed')])])
+        bad_linked = setup_failed_receipt(bad_receipt)
+        bad_blocker = d.file_for('stage-blocker').read_bytes()
+        with patch.object(ae, 'resolve_run', return_value=bad_linked), patch.object(d.subprocess, 'run', make_runner()):
+            with self.assertRaisesRegex(ve.EvidenceValidationError, 'missing_file.py'):
+                d.sd.resume_stage_cli(d, args)
+        self.assertEqual(d.file_for('stage-blocker').read_bytes(), bad_blocker)
+        self.assertFalse(d.file_for('adoption-verified').exists())
+        self.assertEqual(dispatches, [])
+
+        # 1. Pre-0.11.2 pinned runtime (no split_*_test_ref) must refuse any :: selector.
+        linked = setup_failed_receipt(py_selector_receipt)
+        original_blocker = d.file_for('stage-blocker').read_bytes()
+        pinned_ve.write_text('# legacy pre-0.11.2 runtime\n')
+        with patch.object(ae, 'resolve_run', return_value=linked), patch.object(d.subprocess, 'run', make_runner()):
+            with self.assertRaisesRegex(ValueError, 'does not support :: test selectors'):
+                d.sd.resume_stage_cli(d, args)
+        self.assertEqual(d.file_for('stage-blocker').read_bytes(), original_blocker)
+        self.assertEqual(dispatches, [])
+
+        # 2. 0.11.2 pinned runtime (split_rust_test_ref only) must refuse non-Rust .py::test selectors.
+        pinned_ve.write_text('def split_rust_test_ref(v): return v, None\n')
+        with patch.object(ae, 'resolve_run', return_value=linked), patch.object(d.subprocess, 'run', make_runner()):
+            with self.assertRaisesRegex(ValueError, 'only supports Rust .rs::ident selectors'):
+                d.sd.resume_stage_cli(d, args)
+        self.assertEqual(d.file_for('stage-blocker').read_bytes(), original_blocker)
+        self.assertEqual(dispatches, [])
+
+        # 3. Stale/mismatched checked_adoption in blocker must be refused.
+        pinned_ve.write_text('def split_test_ref(v): return v, None\n')
+        bad_blocker = d.load('stage-blocker')
+        d.store('stage-blocker', {**bad_blocker, 'checked_adoption': {**bad_blocker['checked_adoption'], 'scope': 'U1'}})
+        with patch.object(ae, 'resolve_run', return_value=linked), patch.object(d.subprocess, 'run', make_runner()):
+            with self.assertRaisesRegex(ValueError, 'does not bind this receipt'):
+                d.sd.resume_stage_cli(d, args)
+        d.store('stage-blocker', bad_blocker)
+        self.assertEqual(dispatches, [])
+
+        # 4. Archon resume failure after verification raises actionable recovery message; retrying succeeds idempotently.
+        with patch.object(ae, 'resolve_run', return_value=linked), \
+             patch.object(d.subprocess, 'run', make_runner(rc=1, stderr='daemon busy')):
+            with self.assertRaisesRegex(ValueError, f'archon workflow resume {run_id}'):
+                d.sd.resume_stage_cli(d, args)
+        self.assertTrue(d.file_for('adoption-verified').exists())
+        self.assertFalse(d.file_for('stage-blocker').exists())
+        self.assertEqual(len(dispatches), 1)
+        with patch.object(ae, 'resolve_run', return_value=linked), patch.object(d.subprocess, 'run', make_runner(rc=0)), \
+             patch.object(d, 'verify', side_effect=AssertionError('must not rerun checks on idempotent retry')):
+            res = d.sd.resume_stage_cli(d, args)
+        self.assertEqual(res, dict(status='resumed', run_id=run_id, scope='U2', audit=audit))
+        self.assertEqual(len(dispatches), 2)
+
+        # 5. Direct check of _require_runtime_selector_support for 0.11.2 Rust ident vs non-ident selectors.
+        pinned_ve.write_text('def split_rust_test_ref(v): return v, None\n')
+        ae._require_runtime_selector_support(pinned, {'entries': [
+            {'existing_tests_inspected': [], 'tests_added_or_changed': ['crates/a/src/lib.rs::tests::unit'],
+             'tests_reused_unchanged': []},
+        ]})
+        with self.assertRaisesRegex(ValueError, 'only supports Rust .rs::ident selectors'):
+            ae._require_runtime_selector_support(pinned, {'entries': [
+                {'existing_tests_inspected': [], 'tests_added_or_changed': ['crates/a/src/lib.rs::tests::bad-name'],
+                 'tests_reused_unchanged': []},
+            ]})

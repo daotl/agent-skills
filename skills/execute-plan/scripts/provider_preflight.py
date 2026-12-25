@@ -157,7 +157,7 @@ def diagnose_stop(run, record, artifacts):
             decisions=decisions,
         )
 
-    from adoption_run import receipt_rejection
+    from adoption_evidence import receipt_rejection
     if status == 'failed' and receipt_rejection(artifacts, first_node, node_error, record):
         return _result('invalid_response', 'adoption evidence receipt rejected; collect a new receipt once')
 

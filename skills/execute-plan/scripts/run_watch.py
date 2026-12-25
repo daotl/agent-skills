@@ -443,7 +443,7 @@ def stage_blocker_applies(stuck_node, node_error, active, current_scope=None, *,
     # crash from resurfacing an older human_decision_required blocker.
     has_marker = 'execute-plan-stage-blocker.json' in node_error or 'diagnostics=' in node_error
     if leaf == stage == 'adoption_verified' and active.get('category') == 'missing_input':
-        from adoption_run import receipt_blocker_matches
+        from adoption_evidence import receipt_blocker_matches
         return artifacts_dir is not None and receipt_blocker_matches(active, node_error, artifacts_dir)
     if leaf in _DRIVER_BLOCKER_GATED_LEAVES:
         return has_marker
@@ -660,13 +660,16 @@ def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
             f'Inspect the rejection with stage-status. Collect fresh evidence once with '
             f'`resume-stage --from adoption_evidence --run {run_id}` or use switch-context to change models. '
             'Do not replay the rejected receipt with archon workflow resume.',
+            *([] if legacy_adoption_rejection else [
+                f'After a driver upgrade, recheck the saved receipt with `resume-stage --from adoption_verified --run {run_id}`.']),
         ]
     if leaf == 'adoption_verified' and (
         ((stage_blocker_active or {}).get('stage') == 'adoption_verified'
          and (stage_blocker_active or {}).get('resume_from') == 'unknown_state')
         or 'one evidence retry is exhausted' in node_error
     ):
-        return ['The evidence retry is exhausted. Inspect stage-status; do not rerun the rejected receipt.']
+        return [f'The evidence retry is exhausted. After upgrading the driver, recheck the saved receipt with '
+                f'`resume-stage --from adoption_verified --run {run_id}`. Do not rerun it directly with Archon.']
     if stage_blocker_active is not None:
         if has_decisions:
             return [
@@ -1081,7 +1084,7 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
     if stuck_node == 'adoption_verified' and stage_blocker_doc is None and artifacts_dir is not None and not any(
         error.startswith('execute-plan-stage-blocker.json:') for error in artifact_errors
     ):
-        from adoption_run import legacy_receipt_rejected
+        from adoption_evidence import legacy_receipt_rejected
         legacy_adoption_rejection = legacy_receipt_rejected(stuck_node, node_error, record)
     base_result['recovery_options'] = _failure_recovery_options(
         run_id,

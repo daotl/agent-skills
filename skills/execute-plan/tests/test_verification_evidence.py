@@ -10,6 +10,9 @@ from verification_fixture import (
 )
 
 
+import simplify_gates as sg
+
+
 class VerificationEvidenceValidationTest(VerificationEvidenceBase):
     def test_r5_command_identity_uses_full_visible_text(self):
         def passes(entry):
@@ -1283,10 +1286,11 @@ class VerificationEvidenceValidationTest(VerificationEvidenceBase):
         admin = Path('crates/agentgateway/src/management/admin.rs')
         for path in (matrix, config_store, tokio_mod, admin):
             path.parent.mkdir(parents=True, exist_ok=True)
-        matrix.write_text('pub fn key_matrix() {}\n')
+        matrix.write_text('#[test]\nfn key_matrix() {}\n')
         config_store.write_text('pub struct ConfigStore;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn sqlite_budget_slot_upgrade() {}\n}\n')
         tokio_mod.write_text('pub async fn run() {}\n#[tokio::test]\nasync fn restarts_cleanly() {}\n')
-        admin.write_text('// #[cfg(test)] commented out only\npub fn handle() {}\n')
+        admin.write_text('// #[cfg(test)] commented out only\n/* outer /* inner */ #[test] */\n'
+                         'const EXAMPLE: &str = r#"\n#[test]\n"#;\npub fn handle() {}\n')
         d.git('add', 'crates')
         d.git('commit', '-qm', 'base rust crate')
         base = d.head()
@@ -1320,12 +1324,23 @@ class VerificationEvidenceValidationTest(VerificationEvidenceBase):
         self.assertEqual(retired['entries'], [])
         self.assertEqual(len(retired['superseded']), 1)
 
-        # Negative: production .rs WITHOUT ::sym is still rejected even when it has #[cfg(test)].
-        with self.assertRaisesRegex(ve.EvidenceValidationError, 'does not look like a test file'):
-            ve.validate_complete(
-                make_impl_receipt(evidence=[make_entry('U1', added=[str(config_store)])]),
-                changes, base=base, head=head, protected_fn=d.protected,
-            )
+        # A bare path can also identify an inline Rust test file.
+        plain = make_impl_receipt(evidence=[make_entry('U1', added=[str(config_store)])])
+        self.assertEqual(ve.validate_complete(plain, changes, base=base, head=head)['proof_tests'], [str(config_store)])
+
+        # Handoff selectors are validated against the commit and reduced to proof-file paths.
+        handoff = sg.handoff(d, {**receipt, 'handoff': dict(simplified_through=None,
+                             proof_tests=[f'{matrix}::key_matrix', f'{config_store}::tests::sqlite_budget_slot_upgrade',
+                                          str(config_store)], settled_decision_conflicts=[])}, 'U1', base, head)
+        self.assertEqual(handoff['proof_tests'], [str(matrix), str(config_store)])
+        link = config_store.with_name('link.rs')
+        link.symlink_to(config_store.name)
+        with self.assertRaisesRegex(ValueError, 'non-symlink files'):
+            sg.handoff(d, {**receipt, 'handoff': dict(simplified_through=None,
+                       proof_tests=[f'{link}::tests::unit'], settled_decision_conflicts=[])}, 'U1', base, head)
+        with self.assertRaisesRegex(ValueError, 'actual file|repository file path'):
+            sg.handoff(d, {**receipt, 'handoff': dict(simplified_through=None,
+                       proof_tests=['config_store::tests::unit'], settled_decision_conflicts=[])}, 'U1', base, head)
 
         # Negative: production .rs WITH ::sym but NO #[cfg(test)]/#[test] (only a comment) is rejected.
         with self.assertRaisesRegex(ve.EvidenceValidationError, r'contains no #\[cfg\(test\)\] or #\[test\]'):
@@ -1334,9 +1349,9 @@ class VerificationEvidenceValidationTest(VerificationEvidenceBase):
                 changes, base=base, head=head, protected_fn=d.protected,
             )
 
-        # Negative: malformed :: references are rejected.
-        for bad_ref in (f'{config_store}::', f'{config_store}::bad name', f'../{config_store}::t', 'parser.py::test_x'):
-            with self.subTest(bad_ref=bad_ref), self.assertRaises(ve.EvidenceValidationError):
+        # Negative: malformed :: references are rejected as unsafe paths before grounding.
+        for bad_ref in (f'{config_store}::', f'{config_store}::bad name', f'../{config_store}::t', 'tests/no_suffix::test_x'):
+            with self.subTest(bad_ref=bad_ref), self.assertRaisesRegex(ve.EvidenceValidationError, 'unsafe'):
                 ve.validate_complete(
                     make_impl_receipt(evidence=[make_entry('U1', added=[bad_ref])]),
                     changes, base=base, head=head, protected_fn=d.protected,
@@ -1457,6 +1472,84 @@ class VerificationEvidenceValidationTest(VerificationEvidenceBase):
         # Operator can still resume impl_reconcile normally.
         sd.prepare_stage_resume(d, resume_from='impl_reconcile')
         self.assertEqual(d.implementation_route(), 'reconcile')
+
+    def test_non_rust_test_selectors_ground_and_strip_cleanly(self):
+        self.assertEqual(ve.split_test_ref('tests/test_app.py::TestSuite::test_ok'),
+                         ('tests/test_app.py', 'TestSuite::test_ok'))
+        self.assertEqual(ve.split_test_ref('tests/app.test.ts::suite-1::case.2'),
+                         ('tests/app.test.ts', 'suite-1::case.2'))
+        for invalid_selector in ('../tests/test_app.py::test_x', 'tests/test_app.py::', '::test_x'):
+            self.assertEqual(ve.split_test_ref(invalid_selector), (None, None))
+        self.assertEqual(ve.split_test_ref('tests/test_app.py'), ('tests/test_app.py', None))
+
+        ctx = self._start_module()
+        base = ctx['base']
+        Path('src').mkdir(parents=True, exist_ok=True)
+        Path('src/app.py').write_text('def add(a, b): return a + b\n')
+        Path('test_app.py').write_text('from src.app import add\nassert add(1, 2) == 3\n')
+        d.git('add', 'src/app.py', 'test_app.py')
+        d.git('commit', '-qm', 'add python module and test')
+        head = d.head()
+
+        ev = ve.validate_complete(
+            make_impl_receipt(
+                behavior_change=True,
+                verification='pytest passed',
+                evidence=[make_entry(
+                    'U1',
+                    inspected=['test_app.py::test_old'],
+                    added=['test_app.py::TestAdd::test_positive'],
+                    commands=[('pytest -q test_app.py::TestAdd::test_positive', '1 passed')],
+                )],
+            ),
+            ['src/app.py', 'test_app.py'],
+            base=base, head=head, refs=ctx['refs'],
+            require_unit_coverage=True, protected_fn=d.protected,
+        )
+        self.assertEqual(ev['proof_tests'], ['test_app.py'])
+        reused_ev = ve.validate_complete(
+            make_impl_receipt(
+                behavior_change=True,
+                verification='pytest passed',
+                evidence=[make_entry(
+                    'U1',
+                    reused=['test_app.py::TestAdd::test_positive'],
+                    commands=[('pytest -q test_app.py::TestAdd::test_positive', '1 passed')],
+                )],
+            ),
+            ['src/app.py'],
+            base=base, head=head, refs=ctx['refs'],
+            require_unit_coverage=True, protected_fn=d.protected,
+        )
+        self.assertEqual(reused_ev['proof_tests'], ['test_app.py'])
+        handoff = sg.handoff(
+            d,
+            {'handoff': {'simplified_through': None,
+                         'proof_tests': ['test_app.py::TestAdd::test_positive', 'test_app.py'],
+                         'settled_decision_conflicts': []}},
+            ctx['scope'], base, head,
+        )
+        self.assertEqual(handoff['proof_tests'], ['test_app.py'])
+
+        # Missing file or non-test source with :: selector must still be rejected.
+        with self.assertRaisesRegex(ve.EvidenceValidationError, 'missing.py'):
+            ve.validate_complete(
+                make_impl_receipt(evidence=[make_entry(
+                    'U1', added=['missing.py::test_x'], commands=[('pytest', 'ok')],
+                )]),
+                ['src/app.py', 'test_app.py'],
+                base=base, head=head, refs=ctx['refs'],
+                require_unit_coverage=True, protected_fn=d.protected,
+            )
+        with self.assertRaisesRegex(ve.EvidenceValidationError, 'does not look like a test file'):
+            ve.validate_complete(
+                make_impl_receipt(evidence=[make_entry(
+                    'U1', added=['src/app.py::add'], commands=[('pytest', 'ok')],
+                )]),
+                ['src/app.py', 'test_app.py'],
+                base=base, head=head, refs=ctx['refs'],
+                require_unit_coverage=True, protected_fn=d.protected,
+            )
 
 if __name__ == "__main__":
     unittest.main()

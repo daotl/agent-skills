@@ -1020,7 +1020,7 @@ def resume_stage_cli(d, argv):
     parser = argparse.ArgumentParser(prog='execute_plan.py resume-stage', allow_abbrev=False)
     parser.add_argument('--from', dest='resume_from', help='stage to resume from, e.g. impl_verified, simplify, simplify_verified')
     parser.add_argument('--note', help='operator note or recorded human decision')
-    parser.add_argument('--run', help='exact Archon run UUID for --from adoption_evidence')
+    parser.add_argument('--run', help='exact Archon run UUID for adoption evidence collection or recheck')
     parser.add_argument('--skip-simplify', action='store_true', help='waive a required pass only on explicit human instruction')
     parser.add_argument('--context', help='current waiver digest from stage-status')
     parser.add_argument('--authorized-by', help='human who explicitly authorized the waiver or fix rework')
@@ -1032,7 +1032,13 @@ def resume_stage_cli(d, argv):
                  'resume-stage --from adoption_evidence requires --run and no waiver or rework options')
         from provider_switch import retry_adoption_evidence
         return retry_adoption_evidence(d, args)
-    _require(args.run is None, '--run here is only for --from adoption_evidence')
+    if args.resume_from == 'adoption_verified':
+        _require(args.run and not (args.rework_fix or args.skip_simplify or args.context or args.note
+                                  or args.authorized_by or args.executed_by),
+                 'resume-stage --from adoption_verified requires --run and no other options')
+        from adoption_evidence import resume_saved_evidence
+        return resume_saved_evidence(d, args.run)
+    _require(args.run is None, '--run here is only for --from adoption_evidence or adoption_verified')
     if args.rework_fix:
         _require(not args.skip_simplify and args.context is None and args.executed_by is None,
                  '--rework-fix cannot be combined with waiver options')

@@ -474,11 +474,16 @@ nodes:
       Read execute-plan-scope.json and execute-plan-adoption.json in $ARTIFACTS_DIR.
       Inspect the authorized current code range described in active.patch and the approved plan at active scope's reviewed_sha.
       Use the exact scope and only its applicable unit IDs. Inspect and run representative tests; report structured
-      verification_evidence for each unit. Use repository-relative file paths only in existing_tests_inspected,
-      tests_reused_unchanged and tests_added_or_changed. Put test names or `path::test` selectors in commands_run.command,
-      never in a path list. Name tracked tests the driver recognizes (for example tests/..., test_*.py or *_test.go);
-      if a test is embedded in a differently named source file, give a concrete test command and explain the ambiguity
-      in exception_reason. For imported code that changes behavior, set behavior_change=true and mark the applicable
+      verification_evidence for each unit. In existing_tests_inspected, tests_reused_unchanged, tests_added_or_changed
+      and handoff.proof_tests, use repository-relative test file paths or `file.ext::module::test` references.
+      The part before `::` must be the actual file path, not a Rust module name. For example, use
+      `crates/example/src/store.rs::tests::opens_db`, never `store::tests::opens_db`. The driver checks the file and,
+      for Rust selectors or inline Rust test files, looks for `#[test]`, `#[cfg(test)]` or a namespaced test attribute.
+      Use real tracked, non-symlink test files. Changed tests go in tests_added_or_changed; list only unchanged tests
+      in tests_reused_unchanged. List concrete executed commands in commands_run, not just selectors. If a test file
+      cannot be grounded, explain why in exception_reason and report a passing replacement check. The driver reports
+      receipt issues together; check every field before submitting. For imported code that changes behavior, set
+      behavior_change=true and mark the applicable
       entries behavior_changed=true. For code that does not change behavior, explain why in each unit's exception_reason
       and record at least one concrete replacement check in commands_run. Each command needs command, outcome,
       and status (passed, failed, or not_run); completed evidence must include a current passed command.

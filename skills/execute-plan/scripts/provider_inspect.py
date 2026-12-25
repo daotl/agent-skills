@@ -987,7 +987,7 @@ def inspect_switch(
                 'plan-commit': plan_commit_art,
             },
         }
-        from adoption_run import evidence_switch_stage, inspect_evidence_switch, receipt_rejection
+        from adoption_evidence import evidence_switch_stage, inspect_evidence_switch, receipt_rejection
         from run_watch import extract_failure
         _, node_error, _ = extract_failure(record)
         retry = (receipt_rejection(artifacts, stop_diag['stuck_node'], node_error, record)
