@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import execute_plan as d
 import run_watch as rw
+import stage_blockers as sb
 from fixture_env import isolate_fixture_env
 
 RUN_ID = '11111111-1111-4111-8111-111111111111'
@@ -292,6 +293,67 @@ class RunWatchUnitTests(unittest.TestCase):
         self.assertEqual(out['technical_details']['stage_blocker']['category'], 'verification_failed')
         self.assertNotIn('recovery', out['technical_details'])
 
+    def test_checkpoint_questions_require_current_unverified_reconciliation(self):
+        run, artifacts = _make_run_record(self.tmp, first_failed_node='modules.impl_reconcile_verified',
+                                          node_error='interrupted blocker publication')
+        scope = dict(scope='U1', base='a' * 40)
+        (artifacts / 'execute-plan-scope.json').write_text(json.dumps(scope))
+        rec = {**scope, 'attempt_blocker': dict(category='human_decision_required', questions=['Which parser?'])}
+        path = artifacts / 'execute-plan-impl-reconcile.json'
+        for stale in ({'scope': 'U2'}, {'base': 'b' * 40}):
+            path.write_text(json.dumps({**rec, **stale}))
+            self.assertEqual(self._inspect(run)['decisions'], [])
+        path.write_text(json.dumps(rec))
+        self.assertEqual(self._inspect(run)['decisions'], ['Which parser?'])
+        (artifacts / 'execute-plan-impl-verified.json').write_text(json.dumps(['U1', scope['base'], 'c' * 40]))
+        self.assertEqual(self._inspect(run)['decisions'], [])
+
+    def test_route_question_requires_specific_blocker_error(self):
+        scope = dict(scope='U1', base='a' * 40)
+        rec = {**scope, 'attempt_blocker': dict(category='human_decision_required', questions=['Which parser?'])}
+        for error, decisions in [('unrelated Git failure', []),
+                                 ('reconciliation blocked; run resume-stage --from impl_reconcile', ['Which parser?'])]:
+            root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+            run, artifacts = _make_run_record(root, first_failed_node='modules.implementation_route', node_error=error)
+            (artifacts / 'execute-plan-scope.json').write_text(json.dumps(scope))
+            (artifacts / 'execute-plan-impl-reconcile.json').write_text(json.dumps(rec))
+            self.assertEqual(self._inspect(run)['decisions'], decisions)
+
+    def test_decision_marker_only_after_blocker_publication(self):
+        for node, stage in [('modules.impl_verified', 'modules.implement'),
+                            ('modules.review_code.fix_verified', 'modules.fix_code')]:
+            with self.subTest(node=node):
+                run, artifacts = _make_run_record(self.tmp / stage, first_failed_node=node)
+                os.environ['ARTIFACTS_DIR'] = str(artifacts)
+                d.store('scope', {'scope': 'U1', 'base': 'a' * 40})
+                scene = dict(head='a' * 40, base='a' * 40, dirty=False, commits_ahead=0,
+                             base_is_ancestor=True, changed_paths=[], protected_paths=[])
+
+                def stop(error):
+                    with patch.object(sb, 'observe_git_state', return_value=scene), self.assertRaises(error) as exc:
+                        sb.fail_stage(d, prefix='blocked', stage=stage, resume_from=stage,
+                                      category='human_decision_required', reason='Keep v1?')
+                    run['terminal_record']['nodes'][-1]['error'] = str(exc.exception)
+                    return self._inspect(run)
+
+                self.assertEqual(stop(ValueError)['decisions'], ['Keep v1?'])
+                store = d.store
+
+                def fail_primary(key, data):
+                    if key == 'stage-blocker':
+                        raise OSError('disk full')
+                    store(key, data)
+
+                with patch.object(d, 'store', fail_primary):
+                    stale = stop(OSError)
+                self.assertEqual(stale['notification_kind'], 'technical_failure')
+                self.assertEqual(stale['decisions'], [])
+                with patch.object(sb, '_write_evidence_file', side_effect=OSError('disk full')):
+                    current = stop(OSError)
+                self.assertIn('disk full', current['technical_details']['error'])
+                self.assertEqual(current['notification_kind'], 'human_decision_required')
+                self.assertEqual(current['decisions'], ['Keep v1?'])
+
     def test_stage_blocker_nodes_namespaces_and_pre_stage_gates(self):
         cases = [
             ('modules.verified', 'modules.implement', 'U2', 'human_decision_required', ['Should column X allow NULL?'], 'human_decision_required'),
@@ -304,7 +366,16 @@ class RunWatchUnitTests(unittest.TestCase):
             ('final_scope', 'final_review.fix_code', 'final-plan', 'human_decision_required', ['Keep legacy hook?'], 'human_decision_required'),
             ('partition', 'size_modules', 'partition', 'human_decision_required', ['Split U3 separately?'], 'human_decision_required'),
             ('sizing_base', 'size_modules', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
+            ('sizing_context', 'size_modules', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
+            ('sizing.sizing_context', 'size_modules', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
+            ('sizing.sizing_route', 'partition', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
+            ('sizing.size_modules', 'size_modules', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
+            ('sizing.partition', 'size_modules', 'partition', 'human_decision_required', ['Confirm grouping?'], 'human_decision_required'),
             ('modules.verified', 'modules.implement', 'U2', 'environment_unavailable', [], 'technical_failure'),
+            ('modules.impl_reconcile_verified', 'modules.impl_reconcile', 'U2', 'missing_input', [], 'technical_failure'),
+            ('modules.impl_reconcile_verified', 'modules.impl_reconcile_verified', 'U2', 'environment_unavailable', [], 'technical_failure'),
+            ('modules.impl_reconcile', 'modules.impl_reconcile', 'U2', 'missing_input', [], 'technical_failure'),
+            ('modules.implementation_route', 'modules.impl_reconcile', 'U2', 'missing_input', [], 'technical_failure'),
         ]
         for stuck_node, blocker_stage, mod, cat, qs, expected_kind in cases:
             with self.subTest(stuck_node=stuck_node, blocker_stage=blocker_stage, cat=cat):
@@ -742,6 +813,526 @@ class RunWatchUnitTests(unittest.TestCase):
         self.assertNotEqual(p2.returncode, 0)
         self.assertIn('between 1', p2.stderr)
 
+    def test_v2r24_pending_commit_intents_preserve_index_and_forbid_switch(self):
+        """V2R24-3: inspect_run classifies prepared/hook/drifted/corrupt commit intents non-destructively and ignores landed intents."""
+        repo = self.tmp / 'pending-commit-repo'
+        repo.mkdir()
+        subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=str(repo), check=True)
+        subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=str(repo), check=True)
+        subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=str(repo), check=True)
+        (repo / 'f.txt').write_text('v1\n', encoding='utf-8')
+        subprocess.run(['git', 'add', 'f.txt'], cwd=str(repo), check=True)
+        subprocess.run(['git', 'commit', '-qm', 'init'], cwd=str(repo), check=True)
+        head1 = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=str(repo), text=True).strip()
+        (repo / 'f.txt').write_text('v2\n', encoding='utf-8')
+        subprocess.run(['git', 'add', 'f.txt'], cwd=str(repo), check=True)
+        subprocess.run(['git', 'commit', '-qm', 'second'], cwd=str(repo), check=True)
+        head2 = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=str(repo), text=True).strip()
+
+        def _make_case(subname, node, err, blocker=None, intents=None):
+            sub = self.tmp / subname
+            sub.mkdir()
+            blk_path = sub / 'artifacts' / 'runs' / RUN_ID / 'execute-plan-stage-blocker.json'
+            full_err = f'{err}; diagnostics={blk_path}' if blocker is not None else err
+            run, art = _make_run_record(sub, status='failed', first_failed_node=node, node_error=full_err, working_path=str(repo))
+            if blocker is not None:
+                blk_path.write_text(json.dumps(blocker), encoding='utf-8')
+            for fname, content in (intents or {}).items():
+                (art / fname).write_text(content if isinstance(content, str) else json.dumps(content), encoding='utf-8')
+            return self._inspect(run)
+
+        # 1. Mid-prepare partition-commit (dirty sizing.partition, non-quota & quota) -> prepared_replay, non-destructive, no switch
+        part_blk = {
+            'status': 'blocked', 'stage': 'partition', 'category': 'unknown_state',
+            'reason': 'interrupted during partition commit', 'observed_git': {'dirty': True, 'head': head2},
+            'retry_policy': {'safe_to_retry': False},
+        }
+        out_prep = _make_case(
+            'prep-part', 'sizing.partition', 'interrupted',
+            blocker=part_blk,
+            intents={'execute-plan-partition-commit.json': {'parent': head2, 'prepare': {'journal': 'm'}}},
+        )
+        self.assertEqual(out_prep['technical_details'].get('pending_commit_state'), 'prepared_replay')
+        self.assertIn('Preserve the index and journals', '\n'.join(out_prep['recovery_options']))
+        self.assertNotIn('clean/restore unexpected edits', '\n'.join(out_prep['recovery_options']))
+        self.assertIn(f'archon workflow resume {RUN_ID}', '\n'.join(out_prep['recovery_options']))
+
+        out_prep_q = _make_case(
+            'prep-part-q', 'sizing.partition', 'OpenAI quota exhausted',
+            blocker={**part_blk, 'reason': 'OpenAI quota exhausted'},
+            intents={'execute-plan-partition-commit.json': {'parent': head2, 'prepare': {'journal': 'm'}}},
+        )
+        self.assertEqual(out_prep_q['technical_details'].get('pending_commit_state'), 'prepared_replay')
+        self.assertNotIn('switch-context', '\n'.join(out_prep_q['recovery_options']))
+        self.assertNotIn('clean/restore unexpected edits', '\n'.join(out_prep_q['recovery_options']))
+        self.assertIn('provider switching is forbidden', '\n'.join(out_prep_q['recovery_options']))
+
+        # 2. Hook-pending clean code-commit (dirty code_action, non-quota & bare quota) -> hook_or_drift
+        code_blk = {
+            'status': 'blocked', 'stage': 'modules.review_code.code_action', 'category': 'unknown_state',
+            'reason': 'hook failed', 'observed_git': {'dirty': True, 'head': head2},
+            'retry_policy': {'safe_to_retry': False},
+        }
+        out_hook = _make_case(
+            'hook-code', 'modules.review_code.code_action', 'hook failed',
+            blocker=code_blk,
+            intents={'execute-plan-code-commit.json': {'parent': head2, 'result': 'clean'}},
+        )
+        self.assertEqual(out_hook['technical_details'].get('pending_commit_state'), 'hook_or_drift')
+        self.assertNotIn('clean/restore unexpected edits', '\n'.join(out_hook['recovery_options']))
+        self.assertIn('stage-status', '\n'.join(out_hook['recovery_options']))
+
+        out_bare_q = _make_case(
+            'bare-quota-commit', 'modules.review_code.code_commit', 'OpenAI quota exhausted',
+            blocker=None,
+            intents={'execute-plan-code-commit.json': {'parent': head2, 'result': 'again'}},
+        )
+        self.assertEqual(out_bare_q['technical_details'].get('pending_commit_state'), 'hook_or_drift')
+        self.assertNotIn('switch-context', '\n'.join(out_bare_q['recovery_options']))
+
+        # 3. Drifted mid-prepare & corrupt commit-intent -> hook_or_drift
+        out_drift = _make_case(
+            'drift-part', 'sizing.partition', 'interrupted',
+            blocker=part_blk,
+            intents={'execute-plan-partition-commit.json': {'parent': head1, 'prepare': {'journal': 'm'}}},
+        )
+        self.assertEqual(out_drift['technical_details'].get('pending_commit_state'), 'hook_or_drift')
+        out_corrupt = _make_case(
+            'corrupt-cc', 'modules.review_code.code_commit', 'interrupted',
+            blocker=None,
+            intents={'execute-plan-code-commit.json': '{'},
+        )
+        self.assertEqual(out_corrupt['technical_details'].get('pending_commit_state'), 'hook_or_drift')
+
+        # 4. Negative control: landed commit intents (no 'prepare', parent == head1 != live head2) MUST NOT trigger pending_commit_state!
+        out_landed = _make_case(
+            'landed-intents', 'sizing.partition', 'OpenAI quota exhausted',
+            blocker={**part_blk, 'reason': 'OpenAI quota exhausted'},
+            intents={
+                'execute-plan-plan-commit.json': {'parent': head1, 'result': 'clean'},
+                'execute-plan-code-commit.json': {'parent': head1, 'result': 'again'},
+            },
+        )
+        self.assertNotIn('pending_commit_state', out_landed['technical_details'])
+        self.assertIn('clean/restore unexpected edits', '\n'.join(out_landed['recovery_options']))
+
+        # 5. V2R25-8 (T-3): human_decision_required blocker + pending commit intent preserves BOTH index and decision follow-up!
+        dec_blk = {
+            **part_blk, 'category': 'human_decision_required', 'decision_questions': ['Keep current split?'],
+        }
+        out_dec = _make_case(
+            'dec-pending', 'sizing.partition', 'decision required',
+            blocker=dec_blk,
+            intents={'execute-plan-partition-commit.json': {'parent': head2, 'prepare': {'journal': 'm'}}},
+        )
+        self.assertEqual(out_dec['notification_kind'], 'human_decision_required')
+        self.assertEqual(out_dec['decisions'], ['Keep current split?'])
+        self.assertIn('Preserve the index and journals', '\n'.join(out_dec['recovery_options']))
+        self.assertIn('After resolving the pending commit intent, ask the human', '\n'.join(out_dec['recovery_options']))
+
+        # 6. V2R25-2: Same-HEAD prepared commit diagnosed as resume_from='unknown_state' by active blocker -> 'hook_or_drift'!
+        out_unk_prep = _make_case(
+            'unk-prep', 'sizing.partition', 'drifted prepared commit',
+            blocker={**part_blk, 'resume_from': 'unknown_state'},
+            intents={'execute-plan-partition-commit.json': {'parent': head2, 'prepare': {'journal': 'm'}}},
+        )
+        self.assertEqual(out_unk_prep['technical_details'].get('pending_commit_state'), 'hook_or_drift')
+        self.assertNotIn('Replay the prepared commit directly', '\n'.join(out_unk_prep['recovery_options']))
+        self.assertIn('stage-status', '\n'.join(out_unk_prep['recovery_options']))
+
+        # 6b. V2R26-3 & V2R27-1: Same-HEAD prepared commit whose driver replay failed with a prepare-drift or git_failure
+        # node_error (and NO active stage-blocker) MUST classify as 'hook_or_drift', while normal crash/quota stays 'prepared_replay'!
+        for cname, node, err_msg, intent_file, intent_payload in (
+            ('drift-err-code', 'modules.review_code.code_route',
+             'pending code commit no longer matches; inspect the checkout',
+             'execute-plan-code-commit.json', {'parent': head2, 'result': 'again', 'prepare': {'journal': 'c'}}),
+            ('drift-err-part', 'sizing_base',
+             'pending partition modules file no longer matches; inspect the checkout',
+             'execute-plan-partition-commit.json', {'parent': head2, 'prepare': {'journal': 'm'}}),
+            ('drift-err-journal', 'modules.review_code.code_commit',
+             'staged review journal differs from expected evidence',
+             'execute-plan-code-commit.json', {'parent': head2, 'result': 'clean', 'prepare': {'journal': 'c'}}),
+            ('drift-err-git-failure-marker-only', 'modules.review_code.code_commit',
+             "Command ['git', 'commit'] returned non-zero exit status 1; stopped in /tmp on main; inspect git status before continuing:\n M app.py",
+             'execute-plan-code-commit.json', {'parent': head2, 'result': 'clean', 'prepare': {'journal': 'c'}}),
+            ('drift-err-plan-missing', 'modules.review_code.code_commit',
+             'plan missing or symlinked',
+             'execute-plan-code-commit.json', {'parent': head2, 'result': 'clean', 'prepare': {'journal': 'c'}}),
+            ('drift-err-jump-record-mismatch', 'intake',
+             'jump record does not match the approved plan or branch',
+             'execute-plan-jump-commit.json', {'parent': head2, 'prepare': {'journal': 'j'}}),
+            ('drift-err-clean-disagree', 'modules.review_code.code_action',
+             'pending clean code commit disagrees with current review findings',
+             'execute-plan-code-commit.json', {'parent': head2, 'result': 'clean', 'prepare': {'journal': 'c'}}),
+            ('drift-err-jump-cfg', 'intake',
+             '.execute-plan/config.toml changed since approved revision abcdef123456; inspect the checkout',
+             'execute-plan-jump-commit.json', {'parent': head2, 'prepare': {'journal': 'j'}}),
+            ('drift-err-jump-plan', 'intake',
+             'committed plan changed after review; jump refused',
+             'execute-plan-jump-commit.json', {'parent': head2, 'prepare': {'journal': 'j'}}),
+            ('drift-err-jump-prot', 'intake',
+             'preserved commits modify protected workflow/plan artifacts: AGENTS.md',
+             'execute-plan-jump-commit.json', {'parent': head2, 'prepare': {'journal': 'j'}}),
+            ('drift-err-part-diff', 'sizing.partition',
+             'partition differs from explicit plan-modules',
+             'execute-plan-partition-commit.json', {'parent': head2, 'prepare': {'journal': 'm'}}),
+        ):
+            out_de = _make_case(cname, node, err_msg, blocker=None, intents={intent_file: intent_payload})
+            self.assertEqual(out_de['technical_details'].get('pending_commit_state'), 'hook_or_drift', cname)
+            self.assertNotIn('Replay the prepared commit directly', '\n'.join(out_de['recovery_options']), cname)
+            self.assertIn('stage-status', '\n'.join(out_de['recovery_options']), cname)
+        for cname, err_msg in (
+            ('normal-crash-prep', 'process exited with signal 9'),
+            ('normal-quota-prep', 'OpenAI quota exhausted'),
+            ('normal-net-prep', 'connection reset by peer'),
+        ):
+            out_okp = _make_case(
+                cname, 'modules.review_code.code_commit', err_msg, blocker=None,
+                intents={'execute-plan-code-commit.json': {'parent': head2, 'result': 'again', 'prepare': {'journal': 'c'}}},
+            )
+            self.assertEqual(out_okp['technical_details'].get('pending_commit_state'), 'prepared_replay', cname)
+            self.assertIn(f'archon workflow resume {RUN_ID}', '\n'.join(out_okp['recovery_options']), cname)
+
+        # 7. V2R25-2 & V2R25-4 (T-4): Non-dict prepare and invalid/missing parent fail closed in BOTH inspect_run AND linked_run!
+        import linked_run as lr
+        for cname, bad_intent in (
+            ('nondict-prep', {'parent': head2, 'prepare': None}),
+            ('bad-parent', {'parent': 'not-a-sha', 'result': 'clean'}),
+            ('empty-parent', {'result': 'clean'}),
+        ):
+            out_bad = _make_case(
+                cname, 'modules.review_code.code_commit', 'interrupted',
+                intents={'execute-plan-code-commit.json': bad_intent},
+            )
+            self.assertEqual(out_bad['technical_details'].get('pending_commit_state'), 'hook_or_drift', cname)
+            bad_art = self.tmp / cname / 'artifacts' / 'runs' / RUN_ID
+            with self.assertRaisesRegex(ValueError, 'pending uncommitted code-commit'):
+                lr.check_no_pending_commit_intent(bad_art, head2)
+
+        # 8. V2R25-9 (T-4): Missing worktree falls back to sb_head; live head_sha overrides stale sb_head; multi-intent precedence!
+        missing_wt = str(self.tmp / 'does-not-exist-wt')
+        for cname, intent_parent, expected_state in (
+            ('miss-wt-hook', head2, 'hook_or_drift'),
+            ('miss-wt-landed', head1, None),
+        ):
+            sub = self.tmp / cname
+            sub.mkdir()
+            blk_path = sub / 'artifacts' / 'runs' / RUN_ID / 'execute-plan-stage-blocker.json'
+            run_m, art_m = _make_run_record(
+                sub, status='failed', first_failed_node='modules.review_code.code_action',
+                node_error=f'hook failed; diagnostics={blk_path}', working_path=missing_wt,
+            )
+            blk_path.write_text(json.dumps({**code_blk, 'observed_git': {'dirty': True, 'head': head2}}), encoding='utf-8')
+            (art_m / 'execute-plan-code-commit.json').write_text(json.dumps({'parent': intent_parent, 'result': 'clean'}), encoding='utf-8')
+            out_m = self._inspect(run_m)
+            self.assertEqual(out_m['technical_details'].get('pending_commit_state'), expected_state, cname)
+
+        # Live worktree head2 MUST override stale sb_head=head1 so landed parent=head1 is NOT flagged as hook_or_drift!
+        out_stale_sb = _make_case(
+            'stale-sb-head', 'sizing.partition', 'quota exhausted',
+            blocker={**part_blk, 'observed_git': {'dirty': True, 'head': head1}},
+            intents={'execute-plan-plan-commit.json': {'parent': head1, 'result': 'clean'}},
+        )
+        self.assertNotIn('pending_commit_state', out_stale_sb['technical_details'])
+
+        # Coexisting prepared partition-commit + hook-pending code-commit -> 'hook_or_drift' wins over 'prepared_replay'!
+        out_multi = _make_case(
+            'multi-intent', 'sizing.partition', 'interrupted',
+            blocker=part_blk,
+            intents={
+                'execute-plan-partition-commit.json': {'parent': head2, 'prepare': {'journal': 'm'}},
+                'execute-plan-code-commit.json': {'parent': head2, 'result': 'again'},
+            },
+        )
+        self.assertEqual(out_multi['technical_details'].get('pending_commit_state'), 'hook_or_drift')
+
+        # Direct unit checks on lr.classify_pending_commit_intent when effective_head=None and worktree_missing=False!
+        self.assertEqual(
+            lr.classify_pending_commit_intent(
+                {'partition-commit': (True, {'parent': head1, 'result': 'clean'})},
+                None, worktree_missing=False, partition_exists=False,
+            ),
+            'hook_or_drift',
+        )
+        self.assertIsNone(
+            lr.classify_pending_commit_intent(
+                {'partition-commit': (True, {'parent': head1, 'result': 'clean'})},
+                None, worktree_missing=False, partition_exists=True,
+            ),
+        )
+        self.assertEqual(
+            lr.classify_pending_commit_intent(
+                {'jump-commit': (True, {'parent': head1, 'subject': 'jump'})},
+                None, worktree_missing=False, jump_exists=False,
+            ),
+            'hook_or_drift',
+        )
+        self.assertIsNone(
+            lr.classify_pending_commit_intent(
+                {'jump-commit': (True, {'parent': head1, 'subject': 'jump'})},
+                None, worktree_missing=False, jump_exists=True,
+            ),
+        )
+        # V2R31-3: recorded uncommitted execute-plan-acceptance.json MUST suppress switch-context / supply-review /
+        # resume-stage / duplicate accept-plan in run_watch.inspect_run and direct workflow resume (or hook_or_drift)!
+        self.assertEqual(
+            lr.classify_pending_commit_intent({}, head1, acceptance_pending=(True, {'context': {'head': head1}})),
+            'prepared_replay',
+        )
+        self.assertEqual(
+            lr.classify_pending_commit_intent({}, head2, acceptance_pending=(True, {'context': {'head': head1}})),
+            'hook_or_drift',
+        )
+        self.assertEqual(
+            lr.classify_pending_commit_intent({}, head1, acceptance_pending=(True, None)),
+            'hook_or_drift',
+        )
+        self.assertIsNone(
+            lr.classify_pending_commit_intent(
+                {}, head1, partition_exists=True, acceptance_pending=(True, {'context': {'head': head1}}),
+            ),
+        )
+        # V2R32-1: Landed acceptance-commit with permanently retained acceptance.json is concluded state (NOT pending)!
+        self.assertIsNone(
+            lr.classify_pending_commit_intent(
+                {'acceptance-commit': (True, {'parent': head2, 'result': 'accepted_by_human'})},
+                head1, acceptance_pending=(True, {'context': {'head': head2}}),
+            ),
+        )
+        self.assertIsNone(
+            lr.classify_pending_commit_intent(
+                {'acceptance-commit': (True, {'parent': head2, 'result': 'accepted_by_human'})},
+                head1, blocker_unknown_state=True, acceptance_pending=(True, {'context': {'head': head2}}),
+            ),
+        )
+        self.assertEqual(
+            lr.classify_pending_commit_intent(
+                {}, head1, blocker_unknown_state=True, acceptance_pending=(True, {'context': {'head': head1}}),
+            ),
+            'hook_or_drift',
+        )
+        # V2R32-1 inspect_run parity: post-acceptance sizing failures (quota AND stage-blocker) MUST NOT set pending_commit_state!
+        for sz_name, sz_node, sz_err, sz_blk in (
+            ('sizing_quota', 'sizing.size_modules', 'OpenAI quota exhausted', None),
+            (
+                'sizing_blocker',
+                'sizing.partition',
+                'invalid sizing output',
+                {
+                    'status': 'blocked', 'stage': 'size_modules', 'module': 'partition',
+                    'category': 'unknown_state', 'reason': 'invalid sizing output', 'resume_from': 'size_modules',
+                },
+            ),
+        ):
+            with self.subTest(case=sz_name):
+                sub_sz = self.tmp / f'post-acc-{sz_name}'
+                sub_sz.mkdir()
+                blk_sz_path = sub_sz / 'artifacts' / 'runs' / RUN_ID / 'execute-plan-stage-blocker.json'
+                sz_err_full = f'{sz_err}; diagnostics={blk_sz_path}' if sz_blk is not None else sz_err
+                run_sz, art_sz = _make_run_record(
+                    sub_sz, status='failed', first_failed_node=sz_node, node_error=sz_err_full, working_path=sub_sz,
+                )
+                (art_sz / 'execute-plan-acceptance.json').write_text(
+                    json.dumps({'context': {'head': head1, 'plan': 'docs/plans/p.md'}}), encoding='utf-8',
+                )
+                (art_sz / 'execute-plan-acceptance-commit.json').write_text(
+                    json.dumps({'parent': head1, 'result': 'accepted_by_human', 'subject': 'plan review (plan): accepted_by_human'}),
+                    encoding='utf-8',
+                )
+                if sz_blk is not None:
+                    (art_sz / 'execute-plan-stage-blocker.json').write_text(json.dumps(sz_blk), encoding='utf-8')
+                with patch.object(rw, '_read_worktree_ref', return_value=('execute-plan/test', head2, False)):
+                    info_sz = self._inspect(run_sz)
+                self.assertNotIn('pending_commit_state', info_sz['technical_details'])
+                joined_sz = '\n'.join(info_sz['recovery_options'])
+                if sz_blk is None:
+                    self.assertIn('switch-context', joined_sz)
+                else:
+                    self.assertIn('resume-stage', joined_sz)
+
+        # V2R32-5 & V2R32-7: drift error regex covers plan_acceptance.context / _apply_plan_acceptance errors,
+        # and inspect_run classifies both drift node_errors and corrupt execute-plan-acceptance.json as hook_or_drift!
+        for drift_msg in (
+            'workspace changed outside the plan',
+            'startup acceptance requires the untouched approved checkout before review',
+            'startup acceptance requires the exact committed plan bytes and mode',
+            'working journal differs from prior evidence',
+            'staged plan differs from the proposed draft',
+            'interrupted draft differs from the complete receipt; re-review the current draft',
+            'Git filters would change the accepted bytes',
+            'unsafe review journal path',
+            'review history does not start at the approved revision',
+            'unexpected commit in plan review history',
+            'review round does not match current HEAD',
+        ):
+            self.assertTrue(lr.is_prepared_commit_drift_error(drift_msg), drift_msg)
+        self.assertFalse(lr.is_prepared_commit_drift_error('OpenAI quota exhausted'))
+        for drift_case, drift_err, raw_acc in (
+            ('ws_drift', 'workspace changed outside the plan', json.dumps({'context': {'head': head1, 'plan': 'docs/plans/p.md'}})),
+            ('startup_drift', 'startup acceptance requires the untouched approved checkout before review', json.dumps({'context': {'head': head1, 'plan': 'docs/plans/p.md'}})),
+            ('corrupt_acc', 'OpenAI quota exhausted', '{bad'),
+        ):
+            with self.subTest(case=drift_case):
+                sub_d = self.tmp / f'acc-drift-{drift_case}'
+                sub_d.mkdir()
+                run_d, art_d = _make_run_record(
+                    sub_d, status='failed', first_failed_node='review_plan.plan_route',
+                    node_error=drift_err, working_path=sub_d,
+                )
+                (art_d / 'execute-plan-acceptance.json').write_text(raw_acc, encoding='utf-8')
+                with patch.object(rw, '_read_worktree_ref', return_value=('execute-plan/test', head1, False)):
+                    info_d = self._inspect(run_d)
+                self.assertEqual(info_d['technical_details'].get('pending_commit_state'), 'hook_or_drift')
+                joined_d = '\n'.join(info_d['recovery_options'])
+                self.assertNotIn('Replay the prepared commit directly', joined_d)
+                self.assertNotIn('switch-context', joined_d)
+                if raw_acc == '{bad':
+                    self.assertTrue(info_d['technical_details'].get('artifact_errors'))
+        for case_name, node_id, node_err, extra_files in (
+            (
+                'quota_plan_receipt',
+                'review_plan.plan_receipt',
+                'OpenAI quota exhausted',
+                {
+                    'execute-plan-recovery.json': {'kind': 'plan', 'scope': 'plan', 'sha': head1, 'reason': 'quota exhausted'},
+                    'execute-plan-stage-blocker.json': {
+                        'status': 'blocked', 'stage': 'review_plan.plan_review', 'category': 'environment_unavailable',
+                        'reason': 'quota exhausted', 'resume_from': 'review_plan.plan_review',
+                    },
+                },
+            ),
+            (
+                'plan_exhausted',
+                'review_plan.plan_result',
+                'plan review exhausted: 10 rounds completed',
+                {
+                    'execute-plan-plan-commit.json': {'parent': head2, 'result': 'again', 'subject': 'plan review (plan): apply findings'},
+                },
+            ),
+        ):
+            with self.subTest(case=case_name):
+                sub_acc = self.tmp / f'acc-{case_name}'
+                sub_acc.mkdir()
+                run_acc, art_acc = _make_run_record(
+                    sub_acc, status='failed', first_failed_node=node_id, node_error=node_err, working_path=sub_acc,
+                )
+                for fname, payload in extra_files.items():
+                    (art_acc / fname).write_text(json.dumps(payload), encoding='utf-8')
+                (art_acc / 'execute-plan-acceptance.json').write_text(
+                    json.dumps({'context': {'head': head1, 'plan': 'docs/plans/p.md'}}), encoding='utf-8',
+                )
+                with patch.object(rw, '_read_worktree_ref', return_value=('execute-plan/test', head1, False)):
+                    info = self._inspect(run_acc)
+                self.assertEqual(info['technical_details'].get('pending_commit_state'), 'prepared_replay')
+                joined = '\n'.join(info['recovery_options'])
+                self.assertIn(f'archon workflow resume {RUN_ID}', joined)
+                self.assertNotIn('switch-context', joined)
+                self.assertNotIn('supply-review', joined)
+                self.assertNotIn('accept-plan', joined)
+                self.assertNotIn('resume-stage --from plan_review', joined)
+                # Negative control: drifted HEAD -> hook_or_drift!
+                with patch.object(rw, '_read_worktree_ref', return_value=('execute-plan/test', head2, False)):
+                    info_drift = self._inspect(run_acc)
+                self.assertEqual(info_drift['technical_details'].get('pending_commit_state'), 'hook_or_drift')
+                self.assertNotIn('switch-context', '\n'.join(info_drift['recovery_options']))
+
+        # V2R31-2: code_action verification_failed with co-occurring recovery + valid replacement surfaces replacement guidance!
+        import recovery_policy as rp
+        sub_ca = self.tmp / 'ca-repl'
+        sub_ca.mkdir()
+        run_ca, art_ca = _make_run_record(
+            sub_ca, status='failed', first_failed_node='final_review.code_action',
+            node_error='verify failed', working_path=sub_ca,
+        )
+        blk_ca = {
+            'status': 'blocked', 'stage': 'final_review.code_action', 'module': 'final-plan',
+            'category': 'verification_failed', 'reason': 'verify failed', 'resume_from': 'final_review.code_review',
+        }
+        rec_ca = {'kind': 'code', 'scope': {'scope': 'final-plan'}, 'sha': head1, 'reason': 'blocked'}
+        self.assertTrue(rp.cooccurring_recovery_applies('final_review.code_action', rec_ca, blk_ca, 'final-plan'))
+        (art_ca / 'execute-plan-recovery.json').write_text(json.dumps(rec_ca), encoding='utf-8')
+        (art_ca / 'execute-plan-replacement.json').write_text(json.dumps({'token': 't', 'report': {'findings': []}}), encoding='utf-8')
+        (art_ca / 'execute-plan-stage-blocker.json').write_text(json.dumps(blk_ca), encoding='utf-8')
+        (art_ca / 'execute-plan-scope.json').write_text(json.dumps({'scope': 'final-plan', 'base': head2}), encoding='utf-8')
+        with patch.object(rw, '_read_worktree_ref', return_value=('execute-plan/test', head1, False)):
+            info_ca = self._inspect(run_ca)
+        joined_ca = '\n'.join(info_ca['recovery_options'])
+        self.assertIn('supply-review', joined_ca)
+        self.assertIn('resume-stage --from review', joined_ca)
+        # Quota variant of code_action verification_failed with valid replacement also surfaces supply-review guidance!
+        opts_ca_q = rw._failure_recovery_options(
+            RUN_ID, 'final_review.code_action', 'quota exhausted', None,
+            recovery_active=rec_ca, stage_blocker_active=blk_ca,
+            has_decisions=False, has_replacement=True,
+        )
+        self.assertIn('supply-review', '\n'.join(opts_ca_q))
+        # V2R32-3: blocker_has_instructions + has_valid_replacement + blocker_verification_failed surfaces supply-review,
+        # while non-verification_failed blocker_has_instructions omits verification failed / supply-review!
+        blk_ca_instr = {**blk_ca, 'instructions': {'target': 'code_review', 'note': 'keep X'}}
+        opts_ca_instr = rw._failure_recovery_options(
+            RUN_ID, 'final_review.code_action', 'verify failed', None,
+            recovery_active=rec_ca, stage_blocker_active=blk_ca_instr,
+            has_decisions=False, has_replacement=True,
+        )
+        joined_ca_instr = '\n'.join(opts_ca_instr)
+        self.assertIn('verification failed', joined_ca_instr)
+        self.assertIn('supply-review', joined_ca_instr)
+        self.assertIn('carry forward the recorded decision', joined_ca_instr)
+        blk_ca_instr_nonvf = {**blk_ca_instr, 'category': 'unknown_state'}
+        opts_ca_instr_nonvf = rw._failure_recovery_options(
+            RUN_ID, 'final_review.code_action', 'review stopped', None,
+            recovery_active=rec_ca, stage_blocker_active=blk_ca_instr_nonvf,
+            has_decisions=False, has_replacement=True,
+        )
+        joined_ca_instr_nonvf = '\n'.join(opts_ca_instr_nonvf)
+        self.assertNotIn('verification failed', joined_ca_instr_nonvf)
+        self.assertNotIn('supply-review', joined_ca_instr_nonvf)
+        # V2R32-9 (T-V2R32-4): non-quota non_receipt_blocker_needs_resume with category != verification_failed omits verification failed / supply-review!
+        blk_ca_nonvf = {**blk_ca, 'category': 'unknown_state'}
+        opts_ca_nonvf = rw._failure_recovery_options(
+            RUN_ID, 'final_review.code_action', 'review stopped', None,
+            recovery_active=rec_ca, stage_blocker_active=blk_ca_nonvf,
+            has_decisions=False, has_replacement=True,
+        )
+        joined_ca_nonvf = '\n'.join(opts_ca_nonvf)
+        self.assertIn('A replacement review is already recorded; run `resume-stage --from review` to clear the pending stage blocker before resuming.', joined_ca_nonvf)
+        self.assertNotIn('verification failed', joined_ca_nonvf)
+        self.assertNotIn('supply-review', joined_ca_nonvf)
+        # V2R34-4 (AN-V2R34-2): plan_recovery with has_decisions=True + has_valid_replacement=True + accept_plan_allowed=True
+        # MUST instruct refreshing the replacement via recovery-context + supply-review before acceptance-context + accept-plan!
+        plan_rec_dec = {'kind': 'plan', 'scope': 'plan', 'sha': head1, 'reason': 'blocked', 'report': {'findings': []}}
+        plan_blk_dec = {
+            'status': 'blocked', 'stage': 'review_plan.plan_review', 'category': 'human_decision_required',
+            'reason': 'need answer', 'decision_questions': ['Use OAuth or SAML?'],
+        }
+        opts_dec_repl_blk = rw._failure_recovery_options(
+            RUN_ID, 'review_plan.plan_method', 'blocked', None,
+            recovery_active=plan_rec_dec, stage_blocker_active=plan_blk_dec,
+            has_decisions=True, has_replacement=True,
+        )
+        accept_line_blk = [o for o in opts_dec_repl_blk if 'accept-plan' in o][0]
+        self.assertIn('refresh the supplied replacement via recovery-context + supply-review', accept_line_blk)
+        opts_dec_norepl_blk = rw._failure_recovery_options(
+            RUN_ID, 'review_plan.plan_method', 'blocked', None,
+            recovery_active=plan_rec_dec, stage_blocker_active=plan_blk_dec,
+            has_decisions=True, has_replacement=False,
+        )
+        accept_line_norepl = [o for o in opts_dec_norepl_blk if 'accept-plan' in o][0]
+        self.assertNotIn('refresh the supplied replacement', accept_line_norepl)
+        opts_dec_repl_noblk = rw._failure_recovery_options(
+            RUN_ID, 'review_plan.plan_receipt', 'blocked', None,
+            recovery_active=plan_rec_dec, stage_blocker_active=None,
+            has_decisions=True, has_replacement=True,
+        )
+        self.assertIn('after refreshing the supplied replacement', '\n'.join(opts_dec_repl_noblk))
+        opts_dec_norepl_noblk = rw._failure_recovery_options(
+            RUN_ID, 'review_plan.plan_receipt', 'blocked', None,
+            recovery_active=plan_rec_dec, stage_blocker_active=None,
+            has_decisions=True, has_replacement=False,
+        )
+        accept_line_norepl_noblk = [o for o in opts_dec_norepl_noblk if 'accept-plan' in o][0]
+        self.assertNotIn('refreshing the supplied replacement', accept_line_norepl_noblk)
+
     def test_skill_doc_contains_version_and_background_notification_contract(self):
         text = (SKILL / 'SKILL.md').read_text(encoding='utf-8')
         self.assertRegex(d.version(), r'^\d+\.\d+\.\d+$')
@@ -840,6 +1431,8 @@ class DetachedArchonAcceptanceTests(unittest.TestCase):
             if m_prompt and current_id is not None:
                 indent = m_prompt.group(1)
                 cmd = f'{shlex.quote(sys.executable)} {shlex.quote(str(agent_path))} {shlex.quote(current_id)}'
+                if current_id == 'size_modules' and lines[i + 1].strip() == '$sizing_context.output':
+                    cmd = f'context=$sizing_context.output\n{indent}  printf %s "$context" | {cmd}'
                 out.append(f'{indent}bash: |\n{indent}  {cmd}\n')
                 i += 1
                 while i < len(lines):
@@ -889,6 +1482,81 @@ class DetachedArchonAcceptanceTests(unittest.TestCase):
         thread.start()
         return thread
 
+    def _failed_sizing_run(self, mode):
+        self.env['SIZING_FIXTURE'] = mode
+        agent = r'''
+import json, os, sys
+from pathlib import Path
+if sys.argv[1] == 'plan_review':
+    print(json.dumps(dict(coverage_complete=True, findings=[], blockers=[], summary='clean',
+                          skills=[], missing_tasks=[], decisions=[], prerequisites=[])))
+elif sys.argv[1] == 'size_modules':
+    calls = Path(os.environ['ARTIFACTS_DIR']) / 'sizing-calls'
+    first = not calls.exists()
+    with calls.open('a') as log:
+        print(json.dumps(sys.stdin.read()), file=log)
+    if first and os.environ['SIZING_FIXTURE'] == 'question':
+        sys.exit('Keep U1?')
+    print(json.dumps(dict(modules=[dict(refs=['U2' if first else 'U1'], reason='unit', acceptance='works')])))
+else:
+    sys.exit('fixture stops after partition')
+'''
+        worktree, runtime = self._prepare_worktree_and_runtime('sizing', agent)
+        self._run(['archon', 'workflow', 'run', 'execute-plan', '--project', self.project['project']['id'],
+                   '--cwd', str(worktree), '--no-worktree', '--workflow-source', str(runtime / 'assets'),
+                   '--input', f'plan={self.plan}', '--input', f'rev={self.base_rev}', '--input', f'home={runtime}'], ok=False)
+        calls, = self.archon_home.rglob('sizing-calls')
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
+        self.env.update(ARTIFACTS_DIR=str(calls.parent), INPUTS_REV=self.base_rev)
+        driver = [sys.executable, str(runtime / 'scripts' / 'execute_plan.py')]
+        event = json.loads(self._run(driver + ['inspect-run', '--run', calls.parent.name], cwd=worktree))
+        expected = 'sizing.size_modules' if mode == 'question' else 'sizing.partition'
+        self.assertEqual(event['stuck_node'], expected, event)
+        if mode == 'coverage':
+            self.assertIn('cover every plan unit exactly once', event['technical_details']['error'])
+        return worktree, driver, calls
+
+    def test_sizing_resume_requires_and_forwards_decision(self):
+        wt, driver, calls = self._failed_sizing_run('question')
+        resume = ['archon', 'workflow', 'resume', calls.parent.name]
+        self._run(driver + ['record-stage-failure', 'sizing.size_modules', '--category', 'human_decision_required',
+                            '--question', 'Keep U1?'], cwd=wt)
+        self._run(resume, cwd=wt, ok=False)
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
+        self.assertFalse((calls.parent / 'execute-plan-partition.json').exists())
+        event = json.loads(self._run(driver + ['inspect-run', '--run', calls.parent.name], cwd=wt))
+        self.assertEqual(event['stuck_node'], 'sizing.sizing_context', event)
+        self.assertEqual(event['decisions'], ['Keep U1?'], event)
+        self._run(driver + ['resume-stage', '--from', 'size_modules', '--note', 'Keep U1 together'], cwd=wt)
+        self._run(resume, cwd=wt, ok=False)
+        first, second = calls.read_text().splitlines()
+        self.assertNotIn('Keep U1 together', first)
+        self.assertIn('Keep U1 together', second)
+        self.assertTrue((calls.parent / 'execute-plan-partition.json').exists())
+
+    def test_sizing_resume_replaces_rejected_coverage(self):
+        wt, driver, calls = self._failed_sizing_run('coverage')
+        partition = calls.parent / 'execute-plan-partition.json'
+        self.assertFalse(partition.exists())
+        self._run(driver + ['resume-stage', '--from', 'size_modules'], cwd=wt)
+        self._run(['archon', 'workflow', 'resume', calls.parent.name], cwd=wt, ok=False)
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.assertEqual(json.loads(partition.read_text())['modules'][0]['refs'], ['U1'])
+
+    def test_sizing_resume_replays_partition_after_commit_before_node_completion(self):
+        wt, driver, calls = self._failed_sizing_run('coverage')
+        # Simulate the interrupted node having committed before Archon recorded its completion.
+        rev = self._run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        proposal = {'modules': [dict(refs=['U1'], reason='saved', acceptance='works')]}
+        self._run(driver + ['prepare', rev], cwd=wt, input_text=json.dumps(proposal))
+        committed = self._run(['git', 'rev-parse', 'HEAD'], cwd=wt)
+        self.assertNotEqual(committed, rev)
+        self._run(['archon', 'workflow', 'resume', calls.parent.name], cwd=wt, ok=False)
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
+        self.assertEqual(self._run(['git', 'rev-parse', 'HEAD'], cwd=wt), committed)
+        scope = json.loads((calls.parent / 'execute-plan-scope.json').read_text())
+        self.assertEqual(scope['reason'], 'saved')
+
     def test_detached_decisions_resume_technical_failure_and_completion_notify_proactively(self):
         agent_code = r'''
 import json, os, subprocess, sys
@@ -937,7 +1605,7 @@ elif node == 'implement':
     Path('U1.txt').write_text('implemented\n', encoding='utf-8')
     subprocess.run(['git', 'add', 'U1.txt'], check=True)
     subprocess.run(['git', 'commit', '-qm', 'implement U1'], check=True)
-    print(json.dumps({'status': 'complete', 'not_published': True, 'verification': 'ok', 'skills': ['fixture-worker 1.0'], 'blocker': None, 'handoff': None}))
+    print(json.dumps({'status': 'complete', 'not_published': True, 'behavior_change': False, 'verification': 'ok', 'verification_evidence': [], 'skills': ['fixture-worker 1.0'], 'blocker': None, 'handoff': None}))
 elif node == 'code_review':
     print(json.dumps(report(
         'unable to complete security check',
@@ -947,7 +1615,7 @@ elif node == 'code_review':
         coverage_complete=False,
     )))
 elif node == 'fix_code':
-    print(json.dumps({'complete': True, 'evidence': 'fixed', 'blocker': None}))
+    print(json.dumps({'complete': True, 'behavior_change': False, 'evidence': 'fixed', 'verification_evidence': [], 'blocker': None}))
 '''
         worktree, runtime = self._prepare_worktree_and_runtime('detached-lifecycle', agent_code)
         driver = SKILL / 'scripts' / 'execute_plan.py'
@@ -1100,7 +1768,9 @@ elif node == 'implement':
     print(json.dumps({{
         'status': 'blocked',
         'not_published': True,
+        'behavior_change': False,
         'verification': 'blocked: dependency registry unreachable',
+        'verification_evidence': [],
         'handoff': None,
         'skills': ['fixture-worker 1.0'],
         'blocker': {{

@@ -10,6 +10,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from fixture_env import finish_code
 from provider_switch_fixture import (
     JUMP_RUN,
     ROOT_RUN,
@@ -222,6 +223,14 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
         finally:
             d.git('reset', '--hard', '-q', reviewed_sha)
 
+        with patch.dict(os.environ, env_root):
+            d.sd.record_stage_blocker(d, stage='size_modules', category='human_decision_required',
+                                      reason='grouping', questions=['Keep U5 with U1?'])
+            with self.assertRaisesRegex(ValueError, 'sizing blocker'):
+                ps.inspect_switch(d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+                                  archon_fn=self._fake_archon(runs), adapter_inspector=_agy_ready_adapter)
+            d.sd.prepare_stage_resume(d, note='Keep U5 with U1')
+
         # Clean switch_sizing executes end-to-end: inspect -> execute -> seed_switch (worktree_digest!) -> sizing_base
         ctx, _ = ps.inspect_switch(
             d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
@@ -247,6 +256,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             d.init()
             self.assertEqual(d.run_mode(), 'switch_sizing')
             self.assertEqual(d.sizing_base(), reviewed_sha)
+            self.assertIn('Keep U5 with U1', d.workflow_stage('size_modules'))
 
         # Chained switch_sizing reads reviewed_sha_for_sizing and rejects drifted HEAD
         runs[SWITCH_CHILD_RUN] = self._archon_run(
@@ -452,7 +462,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             d.init()
             self.assertEqual(d.final_scope(), 'required')
             self.assertEqual(d.code_route(), 'fix')
-            self.assertEqual(d.finish('code', f_sha, d.fix_receipt(), 'fixed final issue'), 'again')
+            self.assertEqual(finish_code(d, f_sha, d.fix_receipt(), 'fixed final issue'), 'again')
             # After committing fix, HEAD advanced -> .fix_code shortcut must NOT stay armed!
             self.assertEqual(d.code_route(), 'review')
 
@@ -594,7 +604,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             r1 = d.review_receipt('code', c1, self._report(findings=['fix 1']))
             d.review_action(c1, r1)
             Path('u1.txt').write_text('v1\n', encoding='utf-8')
-            d.finish('code', c1, r1, 'fixed 1')
+            finish_code(d, c1, r1, 'fixed 1')
             # Add CE peer policy coinciding with agy
             d.store('partial-review', {
                 'kind': 'code', 'scope': 'U1', 'base': d.load('scope')['base'], 'head': d.head(),
@@ -636,7 +646,7 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             ))
             d.review_action(c2, r2)
             Path('u1.txt').write_text('v2\n', encoding='utf-8')
-            d.finish('code', c2, r2, 'fixed 2')
+            finish_code(d, c2, r2, 'fixed 2')
 
         # Switched child exhausts remaining 1 round -> continue-review MUST preserve agy/gemini-4-neon-high@high!
         child_exhausted = self._archon_run(
@@ -869,11 +879,15 @@ class ProviderSwitchHardeningTests(ProviderSwitchTestBase):
             self.assertEqual(d.code_route(), 'fix')
             self.assertNotIn('_recovery_token', d.fix_receipt())
             Path('u1.txt').write_text('v1 fixed\n', encoding='utf-8')
-            self.assertEqual(d.finish('code', c_sha, d.fix_receipt(), 'fixed'), 'again')
-            # In round 2 (new HEAD), even if fix-receipt exists without stage-resume, shortcut MUST NOT fire!
+            self.assertEqual(finish_code(d, c_sha, d.fix_receipt(), 'fixed'), 'again')
+            # In round 2 (new HEAD), the round-1 switch shortcut MUST NOT stay armed!
             c2 = d.begin('code')
-            d.store('fix-receipt', {'scope': 'U1', 'base': d.load('scope')['base'], 'sha': c2, 'report': self._report(findings=['f2'])})
+            self.assertFalse(d._has_switched_fix_shortcut(d.load('scope')))
             self.assertEqual(d.code_route(), 'review')
+            # A fresh pending fix-receipt at c2 routes a plain restart to fix under C4 (not via switch shortcut).
+            d.store('fix-receipt', {'scope': 'U1', 'base': d.load('scope')['base'], 'sha': c2, 'report': self._report(findings=['f2'])})
+            self.assertFalse(d._has_switched_fix_shortcut(d.load('scope')))
+            self.assertEqual(d.code_route(), 'fix')
 
     def test_run_watch_quota_options_under_recovery_and_stage_blocker_and_default_live_probe(self):
         # 1. Quota failure with active recovery AND with active stage_blocker still recommends switch-context/switch-provider

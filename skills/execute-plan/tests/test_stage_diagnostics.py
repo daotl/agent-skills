@@ -232,6 +232,64 @@ class StageDiagnosticsTest(unittest.TestCase):
         )
         self.assertFalse(non_anc_policy['safe_to_retry'])
 
+    def test_scope_read_failure_cannot_consume_decision(self):
+        self.complete_plan_review_and_partition('U1,U2')
+        self.assertEqual(sd.prepare_stage_resume(d)['resume_from'], 'modules.select')
+        d.select()
+        load = d.load
+        for failure in (OSError('offline'), []):
+            def read(key):
+                if key != 'scope':
+                    return load(key)
+                if isinstance(failure, Exception):
+                    raise failure
+                return failure
+
+            with patch.object(d, 'load', read):
+                sd.record_stage_blocker(d, stage='modules.implement', module='U1,U2',
+                                        category='human_decision_required', reason='choose')
+                with self.assertRaisesRegex(ValueError, 'restore.*scope'):
+                    sd.prepare_stage_resume(d, note='KEEP_V1')
+                self.assertTrue(d.file_for('stage-blocker').exists())
+        sd.prepare_stage_resume(d, note='KEEP_V1')
+        self.assertIn('KEEP_V1', d.workflow_stage('implement'))
+
+    def test_review_decision_survives_resume_and_quota_retry_until_findings_are_accepted(self):
+        self.complete_plan_review_and_partition('U1,U2')
+        ctx = d.select()
+        Path('feature.txt').write_text('feature')
+        d.git('add', 'feature.txt')
+        d.git('commit', '-qm', 'implement feature')
+        d.implemented(dict(status='complete', not_published=True, verification='ok'))
+        reviewed = d.begin('code')
+        stage = 'modules.review_code.code_review'
+        sd.record_stage_failure_cli(d, [stage, '--question', 'Keep legacy mode?'])
+        with self.assertRaisesRegex(ValueError, 'needs --note'):
+            sd.prepare_stage_resume(d)
+        sd.prepare_stage_resume(d, note='Keep it for v1')
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                self.assertEqual(d.begin('code'), reviewed)
+                prompt = d.workflow_stage('code_review')
+                self.assertIn('Keep legacy mode?', prompt)
+                self.assertIn('Keep it for v1', prompt)
+            if not attempt:
+                sd.record_stage_failure_cli(d, [stage, '--reason', 'quota exhausted'])
+                sd.prepare_stage_resume(d)
+        checkpoint = d.load('stage-resume')
+        self.assertEqual((checkpoint['module'], checkpoint['base'], checkpoint['head']),
+                         (ctx['scope'], ctx['base'], reviewed))
+        with self.assertRaisesRegex(ValueError, 'review incomplete'):
+            d.review_receipt('code', reviewed, self.report(missing_tasks=['reviewer offline']))
+        fresh = self.report(findings=['fix a bug'])
+        d.supply_review(d.recovery_context(), fresh)
+        receipt = d.review_receipt('code', reviewed, fresh)
+        replay = d.workflow_stage('code_review')
+        self.assertIn('Keep legacy mode?', replay)
+        self.assertIn('Keep it for v1', replay)
+        self.assertEqual(d.review_action(reviewed, receipt), 'fix')
+        self.assertFalse(d.file_for('stage-resume').exists())
+
     def test_human_decision_blocker_surfaces_questions_and_gates_resume(self):
         self.complete_plan_review_and_partition('U1,U2')
         d.select()
@@ -499,7 +557,8 @@ class StageDiagnosticsTest(unittest.TestCase):
 
         # Verification command fails (exit 2) -> verification_failed with captured exit code & stderr
         with self.assertRaisesRegex(ValueError, r'implementation blocked \[verification_failed / 验证失败\]'):
-            d.impl_verified(dict(status='complete', not_published=True, verification='ran locally',
+            d.impl_verified(dict(status='complete', not_published=True, behavior_change=False,
+                                 verification='ran locally', verification_evidence=[],
                                  skills=[], blocker=None, handoff=None))
         v_rec = d.load('stage-blocker')
         self.assertEqual(v_rec['category'], 'verification_failed')
@@ -594,7 +653,9 @@ class StageDiagnosticsTest(unittest.TestCase):
         r1_report = self.report(findings=['round 1 integration fix'])
         self.assertEqual(d.review_action(r1_sha, r1_report), 'fix')
         Path('u1.txt').write_text('U1 round 1 fix\n')
-        self.assertEqual(d.finish('code', r1_sha, r1_report, 'round 1 ok'), 'again')
+        ev = d.check_fix(r1_sha, dict(complete=True, behavior_change=False, evidence='round 1 ok',
+                                     verification_evidence=[], blocker=None))
+        self.assertEqual(d.finish('code', r1_sha, r1_report, ev), 'again')
 
         reviewed = d.begin('code')
         r2_report = self.report(findings=['integration fix'])
@@ -603,7 +664,9 @@ class StageDiagnosticsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'fix blocked \[environment_unavailable'):
             d.check_fix(reviewed, {
                 'complete': False,
+                'behavior_change': False,
                 'evidence': 'integration runner unavailable',
+                'verification_evidence': [],
                 'blocker': {
                     'category': 'environment_unavailable',
                     'reason': 'Integration test daemon unavailable',
@@ -625,7 +688,10 @@ class StageDiagnosticsTest(unittest.TestCase):
         self.assertEqual(d.fix_sha(), reviewed)
         self.assertEqual(d.fix_receipt(), r2_report)
         self.assertIn('Apply final integration fix', d.workflow_stage('fix'))
-        ev = d.check_fix(reviewed, {'complete': True, 'evidence': 'integration fixed', 'blocker': None})
+        ev = d.check_fix(reviewed, {
+            'complete': True, 'behavior_change': False, 'evidence': 'integration fixed',
+            'verification_evidence': [], 'blocker': None,
+        })
         self.assertEqual(ev, 'integration fixed')
         self.assertEqual(d.finish('code', reviewed, r2_report, ev), 'again')
         self.assertFalse(d.file_for('stage-blocker').exists())
@@ -775,7 +841,8 @@ class StageDiagnosticsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'saved complete receipt'):
             sd.prepare_stage_resume(d, resume_from='verified')
         sd.prepare_stage_resume(d, resume_from='implement')
-        d.impl_verified(dict(status='complete', not_published=True, verification='checked',
+        d.impl_verified(dict(status='complete', not_published=True, behavior_change=False,
+                             verification='checked', verification_evidence=[],
                              skills=[], blocker=None, handoff=None))
         self.assertEqual(d.simplify_route(), 'skip')
         d.simplify_skip()
@@ -815,7 +882,10 @@ class StageDiagnosticsTest(unittest.TestCase):
         # If fix_code stops with dirty edits while pending_review('code') is still active, resume works cleanly!
         Path('u1.txt').write_text('partial recovery fix\n')
         with self.assertRaises(ValueError):
-            d.check_fix(reviewed, {'complete': False, 'evidence': 'missing env', 'blocker': None})
+            d.check_fix(reviewed, {
+                'complete': False, 'behavior_change': False, 'evidence': 'missing env',
+                'verification_evidence': [], 'blocker': None,
+            })
         sd.prepare_stage_resume(d, resume_from='fix', note='env ready')
         self.assertEqual(d.implementation_route(), 'review')
         self.assertEqual(d.code_route(), 'fix')
@@ -835,7 +905,9 @@ class StageDiagnosticsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             d.check_fix(reviewed, {
                 'complete': False,
+                'behavior_change': False,
                 'evidence': 'need choice',
+                'verification_evidence': [],
                 'blocker': {
                     'category': 'human_decision_required',
                     'reason': 'Choose status code',
@@ -864,7 +936,10 @@ class StageDiagnosticsTest(unittest.TestCase):
         self.assertEqual(d.fix_sha(), reviewed)
         self.assertEqual(d.fix_receipt(), findings_report)
         self.assertIn('Return 422', d.workflow_stage('fix'))
-        ev = d.check_fix(reviewed, {'complete': True, 'evidence': 'returned 422', 'blocker': None})
+        ev = d.check_fix(reviewed, {
+            'complete': True, 'behavior_change': False, 'evidence': 'returned 422',
+            'verification_evidence': [], 'blocker': None,
+        })
         self.assertEqual(d.finish('code', reviewed, findings_report, ev), 'again')
 
     def test_finish_verify_failure_records_diagnostics_and_plan_unstructured_supports_acceptance(self):
@@ -890,8 +965,10 @@ class StageDiagnosticsTest(unittest.TestCase):
         self.assertEqual(d.review_action(reviewed, findings_report), 'fix')
         Path('u1.txt').write_text('bad trailing space  \n')
         Path('temp_extra.txt').write_text('temp file to revert later\n')
+        ev = d.check_fix(reviewed, dict(complete=True, behavior_change=False, evidence='attempted fix',
+                                       verification_evidence=[], blocker=None))
         with self.assertRaises(subprocess.CalledProcessError):
-            d.finish('code', reviewed, findings_report, 'attempted fix')
+            d.finish('code', reviewed, findings_report, ev)
         rec = d.load('stage-blocker')
         self.assertEqual(rec['stage'], 'modules.fix_code')
         self.assertEqual(rec['category'], 'verification_failed')
@@ -903,7 +980,10 @@ class StageDiagnosticsTest(unittest.TestCase):
         self.assertEqual(d.code_route(), 'fix')
         Path('temp_extra.txt').unlink()
         Path('u1.txt').write_text('clean fix\n')
-        ev = d.check_fix(reviewed, {'complete': True, 'evidence': 'whitespace fixed', 'blocker': None})
+        ev = d.check_fix(reviewed, {
+            'complete': True, 'behavior_change': False, 'evidence': 'whitespace fixed',
+            'verification_evidence': [], 'blocker': None,
+        })
         self.assertEqual(d.finish('code', reviewed, findings_report, ev), 'again')
 
     def test_classify_text_blocker_and_record_stage_failure_cli_options(self):
@@ -950,7 +1030,10 @@ class StageDiagnosticsTest(unittest.TestCase):
         })
         proc2 = self.run_cli('record-stage-failure', 'modules.implement', '--stdin-receipt', stdin_text=structured)
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
-        self.assertEqual(json.loads(proc2.stdout)['category'], 'missing_input')
+        active = json.loads(proc2.stdout)
+        self.assertEqual(json.loads(Path(active['evidence_file']).read_text())['category'], 'missing_input')
+        self.assertEqual(active['category'], 'human_decision_required')
+        self.assertEqual(active['decision_questions'], ['Use v1 or v2?'])
 
     def test_record_stage_failure_malformed_blocker_and_verify_permission_error_and_nested_dir_digest(self):
         # Missing / non-executable verify script -> environment_unavailable (exit 126/127)
@@ -1006,23 +1089,40 @@ class StageDiagnosticsTest(unittest.TestCase):
 
         # Stale HEAD
         with self.assertRaisesRegex(ValueError, 'stale fix receipt'):
-            d.check_fix('0' * 40, {'complete': True, 'evidence': 'ok', 'blocker': None})
+            d.check_fix('0' * 40, {
+                'complete': True, 'behavior_change': False, 'evidence': 'ok',
+                'verification_evidence': [], 'blocker': None,
+            })
         # Contradictory complete=True + blocker
         with self.assertRaisesRegex(ValueError, 'contradictory fix receipt'):
             d.check_fix(reviewed, {
                 'complete': True,
+                'behavior_change': False,
                 'evidence': 'ok',
+                'verification_evidence': [],
                 'blocker': {'category': 'missing_input', 'reason': 'x', 'questions': [], 'unblock_condition': None, 'retryable': None},
             })
-        # Blank evidence
-        with self.assertRaisesRegex(ValueError, r'missing_input'):
-            d.check_fix(reviewed, {'complete': True, 'evidence': '   ', 'blocker': None})
+        # A real dirty candidate must reach the blank-evidence check, not the no-edits guard.
+        d.review_action(reviewed, self.report(findings=['fix u1.txt']))
+        Path('u1.txt').write_text('v2\n')
+        with self.assertRaisesRegex(ValueError, 'without fix/verification evidence'):
+            d.check_fix(reviewed, {
+                'complete': True, 'behavior_change': False, 'evidence': '   ',
+                'verification_evidence': [], 'blocker': None,
+            })
+        self.assertTrue(sd.stage_status(d)['fix_recovery']['evidence_only'])
         # Invalid blocker payload
         with self.assertRaisesRegex(ValueError, 'invalid blocker payload'):
-            d.check_fix(reviewed, {'complete': False, 'evidence': 'x', 'blocker': {'category': 'nope', 'reason': 'x'}})
+            d.check_fix(reviewed, {
+                'complete': False, 'behavior_change': False, 'evidence': 'x',
+                'verification_evidence': [], 'blocker': {'category': 'nope', 'reason': 'x'},
+            })
         # complete=False without blocker -> classified from evidence
         with self.assertRaisesRegex(ValueError, r'environment_unavailable'):
-            d.check_fix(reviewed, {'complete': False, 'evidence': 'service unavailable: timeout'})
+            d.check_fix(reviewed, {
+                'complete': False, 'behavior_change': False, 'evidence': 'service unavailable: timeout',
+                'verification_evidence': [], 'blocker': None,
+            })
 
     def test_check_fix_records_diagnostics_for_blocked_and_unstructured_fixer(self):
         self.complete_plan_review_and_partition('U1,U2')
@@ -1033,12 +1133,15 @@ class StageDiagnosticsTest(unittest.TestCase):
         d.implemented({'status': 'complete', 'not_published': True, 'verification': 'ok'})
         reviewed = d.begin('code')
 
+        self.assertEqual(d.review_action(reviewed, self.report(findings=['fix u1.txt'])), 'fix')
         # Structured blocked fix_code
         Path('u1.txt').write_text('partial-fix\n')
         with self.assertRaisesRegex(ValueError, r'fix blocked \[human_decision_required / 需人工决定\]'):
             d.check_fix(reviewed, {
                 'complete': False,
+                'behavior_change': False,
                 'evidence': 'cannot choose API error code',
+                'verification_evidence': [],
                 'blocker': {
                     'category': 'human_decision_required',
                     'reason': 'Review asks to change HTTP status code',
@@ -1057,18 +1160,38 @@ class StageDiagnosticsTest(unittest.TestCase):
         proc = self.run_cli('check-fix', reviewed, stdin_text='segfault in fixer\n')
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn('unknown_state', proc.stderr)
-        self.assertEqual(d.load('stage-blocker')['category'], 'unknown_state')
+        active = d.load('stage-blocker')
+        self.assertEqual(json.loads(Path(active['evidence_file']).read_text())['category'], 'unknown_state')
+        self.assertEqual(active['category'], 'human_decision_required')
 
+        # A later diagnostic is not an answer, even if another worker claims completion.
+        self.assertEqual(d.load('stage-blocker')['decision_questions'], rec['decision_questions'])
+        with self.assertRaisesRegex(ValueError, 'decision'):
+            d.check_fix(reviewed, {'complete': True, 'behavior_change': False, 'evidence': 'fixed',
+                                   'verification_evidence': [], 'blocker': None})
+        sd.prepare_stage_resume(d, resume_from='fix', note='Return 409')
         # Valid complete fix_code returns evidence and clears active blocker
-        ev = d.check_fix(reviewed, {'complete': True, 'evidence': 'fixed and tested', 'blocker': None})
+        ev = d.check_fix(reviewed, {
+            'complete': True, 'behavior_change': False, 'evidence': 'fixed and tested',
+            'verification_evidence': [], 'blocker': None,
+        })
         self.assertEqual(ev, 'fixed and tested')
         self.assertFalse(d.file_for('stage-blocker').exists())
 
     def test_workflow_yaml_blocker_schema_matches_openai_strict_mode(self):
         wf_text = WORKFLOW_YAML.read_text(encoding='utf-8')
         # Verify implement & fix_code output_format schemas follow OpenAI/Codex strict mode.
-        self.assertIn('required: [complete, evidence, blocker]', wf_text)
-        self.assertIn('required: [status, not_published, verification, skills, blocker, handoff]', wf_text)
+        self.assertIn('required: [complete, behavior_change, evidence, verification_evidence, blocker]', wf_text)
+        self.assertIn(
+            'required: [status, not_published, behavior_change, verification, verification_evidence, skills, blocker, handoff]',
+            wf_text,
+        )
+        self.assertIn('verification_evidence: &verification_evidence', wf_text)
+        self.assertIn('verification_evidence: *verification_evidence', wf_text)
+        self.assertIn('output_format: &implement_receipt', wf_text)
+        self.assertIn('output_format: *implement_receipt', wf_text)
+        self.assertIn('- id: impl_reconcile', wf_text)
+        self.assertIn('- id: impl_reconcile_verified', wf_text)
         self.assertIn('blocker: &stage_blocker', wf_text)
         self.assertIn('blocker: *stage_blocker', wf_text)
         self.assertIn('required: [category, reason, questions, unblock_condition, retryable]', wf_text)
@@ -1129,12 +1252,17 @@ class StageDiagnosticsTest(unittest.TestCase):
         self.assertEqual(set(req), set(props))
         self.assertEqual(set(props), set(sd.BLOCKER_FIELDS))
 
-        for field in ('proof_tests', 'routing', 'mode_used'):
+        import verification_evidence as ve
+        for field in ('proof_tests', 'routing', 'mode_used', 'red_or_characterization', 'outcome'):
             matches = [o for o in objects if field in o[1]]
             self.assertEqual(len(matches), 1, field)
             required, properties, additional = matches[0]
             self.assertEqual(additional, 'false')
             self.assertEqual(set(required), set(properties))
+            if field == 'red_or_characterization':
+                self.assertEqual(set(properties), set(ve.ENTRY_FIELDS))
+            elif field == 'outcome':
+                self.assertEqual(set(properties), set(ve.COMMAND_FIELDS))
         impl_objs = [o for o in objects if 'handoff' in o[1]]
         self.assertEqual(len(impl_objs), 1)
         self.assertEqual(impl_objs[0][2], 'false')

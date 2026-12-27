@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 
 from acceptance_cli import REV_RE, absolute, require
+import artifact_store as astore
 import plan_modules as pm
 import workflow_config as wc
 
@@ -40,6 +41,43 @@ IMMUTABLE_SWITCH_KEYS = (
 )
 ABANDON_TIMEOUT_SECONDS = 30
 COMMIT_INTENT_KEYS = ('partition-commit', 'plan-commit', 'acceptance-commit', 'code-commit', 'jump-commit')
+GIT_FAILURE_MARKER = 'inspect git status before continuing:'
+_PREPARED_COMMIT_DRIFT_RE = re.compile(
+    r'(?:inspect git status before continuing:|'
+    r'no longer matches|changed since (?:preparation|approved revision)|'
+    r'committed plan changed after review|'
+    r'preserved commits modify protected workflow/plan artifacts|'
+    r'plan missing or symlinked|jump record does not match|'
+    r'partition differs from explicit plan-modules|'
+    r'staged (?:review journal|modules file) differs from expected evidence|'
+    r'working plan text differs from reviewed Git blob|'
+    r'pending (?:clean )?(?:partition|code|plan|jump) [^;\n]*disagrees?|'
+    r'accepted decision and pending commit disagree|accepted checkout changed|'
+    r'stopped review evidence changed|accepted bytes or mode do not match|'
+    r'accepted plan staging changed unexpected index entries|'
+    r'cannot apply a plan decision after downstream work|'
+    r'decision does not match reviewed HEAD|decision context changed before commit|'
+    r'workspace changed outside the plan|'
+    r'startup acceptance requires the (?:untouched approved checkout|exact committed plan bytes)|'
+    r'working journal differs from prior evidence|staged plan differs from the proposed draft|'
+    r'interrupted draft differs from the complete receipt|Git filters would change the accepted bytes|'
+    r'unsafe review journal path|review history does not start at the approved revision|'
+    r'unexpected commit in plan review history|review round does not match current HEAD|'
+    r'invalid pending (?:partition|code|plan|jump) commit|invalid sizing switch|'
+    r'HEAD does not match the pending (?:partition|code|plan|jump) commit|'
+    r'plan review has not concluded|commit hook changed reviewed contents|'
+    r'may have invoked a hook|left isolated implementation branch|'
+    r'not on the expected jump branch|Git operation in progress|'
+    r'hidden or conflicted index entries|not the run worktree root|'
+    r'Git repository override|Restore the matching prepared|'
+    r'Prepared (?:partition|plan|plan acceptance|fix|clean review|jump) commit)',
+    re.I,
+)
+
+
+def is_prepared_commit_drift_error(node_error):
+    """Return True iff node_error reports a driver prepare-validation or git-replay failure."""
+    return isinstance(node_error, str) and bool(_PREPARED_COMMIT_DRIFT_RE.search(node_error))
 QUOTA_ERROR_RE = re.compile(
     r'\b(quota(?:_|\s+)exhausted|insufficient[_ ]quota|usage[_ ]limit|usage\s+limit|'
     r'subscription[_ ]limit|subscription\s+limit|credit(?:s)?\s+exhausted|'
@@ -81,13 +119,57 @@ def is_quota_failure(node_error='', *, attention=None, recovery=None, stage_bloc
     return bool(QUOTA_ERROR_RE.search(combined))
 
 
+def classify_pending_commit_intent(commit_intents, effective_head, *, worktree_missing=False,
+                                   partition_exists=False, jump_exists=False,
+                                   blocker_unknown_state=False, acceptance_pending=None):
+    """Classify pending write-ahead commit intents ('prepared_replay' | 'hook_or_drift' | None)."""
+    head_valid = isinstance(effective_head, str) and bool(REV_RE.fullmatch(effective_head))
+    state = None
+    for intent_key, (exists, intent) in commit_intents.items():
+        if not exists:
+            continue
+        if not isinstance(intent, dict):
+            return 'hook_or_drift'
+        parent = intent.get('parent')
+        if not isinstance(parent, str) or not REV_RE.fullmatch(parent):
+            return 'hook_or_drift'
+        if 'prepare' in intent:
+            if (not blocker_unknown_state and isinstance(intent.get('prepare'), dict)
+                    and head_valid and parent == effective_head):
+                state = state or 'prepared_replay'
+            else:
+                return 'hook_or_drift'
+        elif head_valid:
+            if parent == effective_head:
+                return 'hook_or_drift'
+        elif not worktree_missing:
+            if intent_key in ('partition-commit', 'plan-commit', 'acceptance-commit') and partition_exists:
+                continue
+            if intent_key == 'jump-commit' and jump_exists:
+                continue
+            return 'hook_or_drift'
+    if acceptance_pending is not None and not partition_exists:
+        acc_exists, acc_doc = acceptance_pending
+        if acc_exists:
+            ac_exists, _ = commit_intents.get('acceptance-commit', (False, None))
+            if not ac_exists:
+                ctx = acc_doc.get('context') if isinstance(acc_doc, dict) else None
+                acc_head = ctx.get('head') if isinstance(ctx, dict) else None
+                if (blocker_unknown_state or not head_valid
+                        or not isinstance(acc_head, str) or not REV_RE.fullmatch(acc_head)
+                        or acc_head != effective_head):
+                    return 'hook_or_drift'
+                state = state or 'prepared_replay'
+    return state
+
+
 def check_no_pending_commit_intent(artifacts, head, *, action_label='operation'):
     """Refuse linked-run transitions while the parent has a pending uncommitted journal intent."""
     for intent_key in COMMIT_INTENT_KEYS:
         intent = read_artifact(artifacts, intent_key, required=False)
         if intent is not None:
             require(isinstance(intent, dict), f'invalid parent {intent_key} artifact')
-            if 'prepare' in intent or head == intent.get('parent'):
+            if classify_pending_commit_intent({intent_key: (True, intent)}, head) is not None:
                 raise ValueError(
                     f'parent run has a pending uncommitted {intent_key}; '
                     f'inspect git status and the commit outcome before {action_label}'
@@ -168,7 +250,29 @@ def read_json_file(path, *, required=True, label='artifact'):
 
 
 def read_artifact(artifacts, key, *, required=True):
-    return read_json_file(artifacts / f'execute-plan-{key}.json', required=required, label=f'run artifact {key}')
+    return astore.load_typed(artifacts, key, required=required)
+
+
+def publish_seeded_child(
+    d,
+    *,
+    pre_partition_writes=(),
+    prepare_fn=None,
+    post_prepare_writes=(),
+    partition=None,
+    terminal_key,
+    terminal_doc,
+):
+    """Publish linked child-run artifacts in canonical crash-safe order: downstream -> partition -> terminal marker."""
+    for key, value in pre_partition_writes:
+        d.store(key, value)
+    if prepare_fn is not None:
+        prepare_fn()
+    for key, value in post_prepare_writes:
+        d.store(key, value)
+    if partition is not None:
+        d.store('partition', partition)
+    d.store(terminal_key, terminal_doc)
 
 
 @contextmanager
@@ -575,9 +679,9 @@ def validate_preserved_commits_and_config(d, plan, rev, part_base, current_base,
     code_log, mod_log = str(code_log_path), str(mod_log_path)
     allowed_prior_journals = {code_log, mod_log}
 
-    committed_paths = d.git_paths('diff', '--no-renames', '--name-only', '-z', part_base, head)
+    committed_paths = d.git_paths(*d.TREE_PATHS, part_base, head)
     if current_base and current_base != part_base:
-        committed_paths |= d.git_paths('diff', '--no-renames', '--name-only', '-z', current_base, head)
+        committed_paths |= d.git_paths(*d.TREE_PATHS, current_base, head)
     protected_hits = sorted(
         p for p in committed_paths
         if p not in allowed_prior_journals and wc.is_protected_path(p, plan_prefix, extra_globs, ce_config=d.CE_CONFIG)

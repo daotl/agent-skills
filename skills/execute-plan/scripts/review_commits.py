@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 
+from git_scene import check_split_index, index_entries_digest
 from journal_commit import (
     build_append_prep,
     build_replace_prep,
@@ -13,6 +14,7 @@ from journal_commit import (
     finalize_staged_commit,
     finish_append_file,
     finish_replace_file,
+    inspect_pending_append,
     prepare_append_file,
     prepare_replace_file,
     raise_if_hook_pending,
@@ -33,7 +35,7 @@ def resume_partition_prepare(d, intent):
     validate_append_prep(d, prep, error)
     d.require(prep['entry'] == pm.render_run(intent['state']), error)
     d.require(prep['candidate'] == d.git('rev-parse', f"{intent['parent']}^{{tree}}"), error)
-    pending = prepare_append_file(d, path, intent['parent'], prep, '.execute-plan-modules-', error)
+    pending = prepare_append_file(d, path, intent['parent'], prep, MODULES_JOURNAL_TMP_PREFIX, error)
     require_safe_file(path, error)
     d.require(d.head() == intent['parent'] and d.dirty() <= {str(path)}, error)
     data, digest, entry, written = check_append_state(d, path, prep, error)
@@ -138,16 +140,27 @@ def stage_journal_and_modules_commit(d, intent, *, intent_key, tmp_prefix, error
     validate_append_prep(d, prep, error)
     if has_modules:
         validate_replace_prep(d, prep, error, prefix='modules_')
-    d.require(d.head() == intent['parent']
-              and prep['candidate'] == d.git('rev-parse', f"{intent['parent']}^{{tree}}"), error)
+    d.require(d.head() == intent['parent'], error)
+    fix_paths = set()
+    if intent_key == 'code-commit' and intent['result'] == 'again':
+        d.require(not has_modules, error)
+        fix_paths = d.git_paths(*d.TREE_PATHS, intent['parent'], prep['candidate'])
+        d.require(fix_paths and not any(map(d.protected, fix_paths)), error)
+    else:
+        d.require(prep['candidate'] == d.git('rev-parse', f"{intent['parent']}^{{tree}}"), error)
 
     pending = prepare_append_file(d, path, intent['parent'], prep, tmp_prefix, error)
+    if fix_paths:
+        # The index may contain the journal, but only the journal may still be unstaged.
+        unstaged = (d.git_paths(*d.WORKTREE_DIFF_PATHS) |
+                    d.git_paths('ls-files', '--others', '--exclude-standard', '-z'))
+        d.require(unstaged <= {str(path)}, error)
     if has_modules:
         next_state = intent['modules_state']
         prior = subprocess.check_output(['git', 'cat-file', 'blob', f"{intent['parent']}:{mpath}"])
         mbytes = pm.render_with_prior(next_state, prior, error)
         m_pending = prepare_replace_file(d, mpath, intent['parent'], mbytes, prep,
-                                         '.execute-plan-modules-', error, prefix='modules_')
+                                         MODULES_JOURNAL_TMP_PREFIX, error, prefix='modules_')
     else:
         next_state = None
         mbytes = None
@@ -155,7 +168,7 @@ def stage_journal_and_modules_commit(d, intent, *, intent_key, tmp_prefix, error
 
     require_safe_file(path, error)
     allowed_dirty = {str(path), str(mpath)} if has_modules else {str(path)}
-    d.require(d.head() == intent['parent'] and d.dirty() <= allowed_dirty, error)
+    d.require(d.head() == intent['parent'] and d.dirty() <= allowed_dirty | fix_paths, error)
     data, digest, entry, written = check_append_state(d, path, prep, error)
     if has_modules:
         _, mdigest = check_replace_state(d, mpath, prep, error, prefix='modules_')
@@ -190,26 +203,24 @@ def stage_journal_and_modules_commit(d, intent, *, intent_key, tmp_prefix, error
         d, candidate, stage_spec, files_ready, write_files, error,
         verify_tree=verify_tree, after_digests=after_digests,
     )
-    final_intent = {k: v for k, v in intent.items() if k != 'prepare'} | {
-        'tree': expected,
-        'modules_state': state,
-    }
+    final_intent = {k: v for k, v in intent.items() if k != 'prepare'} | {'tree': expected}
+    if not fix_paths:
+        final_intent['modules_state'] = state
     finalize_staged_commit(d, intent_key, final_intent, intent['parent'], expected, intent['subject'])
     return state
 
 
 def resume_code_prepare(d, intent):
-    """Continue only our exact clean code-review journal and modules-file update; never reset user edits."""
+    """Continue only the prepared candidate and journal; never reset user edits."""
     d.require_branch()
     ctx = d.load('scope')
     _, base, result, _ = validate_code_intent(d, intent, ctx)
     error = 'pending code commit no longer matches; inspect the checkout'
-    d.require(result == 'clean' and isinstance(intent.get('modules_state'), dict), error)
     d.require_canonical_plan(intent['parent'])
     d.git('merge-base', '--is-ancestor', base, intent['parent'])
     stage_journal_and_modules_commit(
-        d, intent, intent_key='code-commit', tmp_prefix='.execute-plan-code-',
-        error=error, require_modules=True,
+        d, intent, intent_key='code-commit', tmp_prefix=CODE_JOURNAL_TMP_PREFIX,
+        error=error, require_modules=result == 'clean',
     )
 
 
@@ -217,20 +228,348 @@ def resume_code_commit(d):
     d.require_branch()
     ctx = d.load('scope')
     intent = d.load('code-commit')
-    _, _, result, subject = validate_code_intent(d, intent, ctx)
+    _, _, _, subject = validate_code_intent(d, intent, ctx)
     if d.head() != intent['parent']:
         return
     if 'prepare' not in intent:
         raise_if_hook_pending(d, intent, 'code', subject,
                               'pending code review scope, base or result disagrees')
-    d.require(result == 'clean', 'pending code review scope, base or result disagrees')
     try:
         resume_code_prepare(d, intent)
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         raise d.git_failure(exc) from exc
 
 
-def committed_code_result(d):
+PLAN_JOURNAL_TMP_PREFIX = '.execute-plan-'
+CODE_JOURNAL_TMP_PREFIX = '.execute-plan-code-'
+JUMP_JOURNAL_TMP_PREFIX = '.execute-plan-jump-'
+MODULES_JOURNAL_TMP_PREFIX = '.execute-plan-modules-'
+
+
+def _staged_index_entries(d, paths):
+    """Read unique stage-0 (mode, oid) index entries for paths without acquiring optional Git locks."""
+    raw = subprocess.check_output(
+        ['git', '--no-optional-locks', '--literal-pathspecs', 'ls-files', '--stage', '-z', '--', *(str(p) for p in paths)]
+    )
+    entries = {}
+    for rec in raw.split(b'\0'):
+        if not rec:
+            continue
+        meta, path_b = rec.split(b'\t', 1)
+        parts = meta.decode('ascii').split()
+        d.require(len(parts) == 3 and parts[2] == '0', 'conflicted or invalid staged entry')
+        path_s = path_b.decode('utf-8', 'surrogateescape')
+        d.require(path_s not in entries, 'duplicate staged entry')
+        entries[path_s] = (parts[0], parts[1])
+    return entries
+
+
+def _validate_prepared_append_readonly(d, intent, observed, *, path, tmp_prefix, noun,
+                                       require_blob=False, extra_unstaged=(), original_index=None,
+                                       check_modules_replace=False):
+    """Validate a prepared append/replace commit read-only without mutating disk or Git."""
+    prep = intent['prepare']
+    validate_append_prep(d, prep, f'invalid {noun} intent', require_blob=require_blob)
+    pending, pending_exists, linked = inspect_pending_append(
+        d, path, intent['parent'], prep, tmp_prefix, 'invalid pending journal temp file')
+    unstaged = set(observed['unstaged_paths']) | set(observed['untracked_paths'])
+    staged = d.git_paths('--no-optional-locks', *d.STAGED_DIFF_PATHS, prep['candidate'])
+    allowed_unstaged = {str(path), *extra_unstaged} | ({pending.as_posix()} if pending_exists else set())
+    expected_specs = {path: (prep['git_mode'], prep.get('blob'))}
+    has_modules = bool(check_modules_replace and intent.get('modules_state') is not None)
+    mpath = mdata = mdigest = None
+    if has_modules:
+        validate_replace_prep(d, prep, f'invalid {noun} intent', prefix='modules_')
+        mpath = d.modules_journal()
+        m_pending = mpath.with_name(MODULES_JOURNAL_TMP_PREFIX + prep['modules_id'] + '.tmp')
+        allowed_unstaged.add(str(mpath))
+        if m_pending.is_symlink() or m_pending.exists():
+            require_safe_file(m_pending, 'invalid pending modules temp file', expected_links=1)
+            prior_m = subprocess.check_output(
+                ['git', '--no-optional-locks', 'cat-file', 'blob', f"{intent['parent']}:{mpath}"]
+            )
+            expected_content = pm.render_with_prior(
+                intent['modules_state'], prior_m, 'invalid pending modules temp file',
+            )
+            d.require(expected_content.startswith(m_pending.read_bytes()),
+                      'invalid pending modules temp file')
+            allowed_unstaged.add(m_pending.as_posix())
+        require_safe_file(mpath, 'unsafe modules journal path', required=True)
+        check_replace_state(d, mpath, prep, 'modules journal changed since preparation', prefix='modules_')
+        mdata = mpath.read_bytes()
+        mdigest = hashlib.sha256(mdata).hexdigest()
+        expected_specs[mpath] = (prep['modules_git_mode'], None)
+    d.require(unstaged <= allowed_unstaged, 'working files changed since preparation')
+    require_safe_file(path, 'unsafe journal path', expected_links=2 if linked else 1)
+    data, digest, _, _ = check_append_state(d, path, prep, 'journal changed since preparation')
+    if not staged:
+        return
+    if original_index is not None and not d.git_paths('--no-optional-locks', *d.STAGED_DIFF_PATHS, original_index):
+        d.require(digest == prep['before'], 'index changed since preparation')
+        return
+    files_ready = (digest == prep['after']) and (not has_modules or mdigest == prep['modules_after'])
+    expected_paths = {str(p) for p in expected_specs}
+    d.require(files_ready and staged == expected_paths, 'index changed since preparation')
+    index_entries = _staged_index_entries(d, expected_specs.keys())
+    d.require(set(index_entries) == expected_paths, 'index changed since preparation')
+    for p, (exp_mode, exp_blob) in expected_specs.items():
+        got_mode, got_oid = index_entries[str(p)]
+        d.require(got_mode == exp_mode, 'staged mode changed since preparation')
+        if exp_blob is not None:
+            d.require(got_oid == exp_blob, 'staged blob changed since preparation')
+        else:
+            disk_bytes = data if p == path else mdata
+            staged_bytes = subprocess.check_output(['git', '--no-optional-locks', 'cat-file', 'blob', got_oid])
+            d.require(staged_bytes in (disk_bytes, disk_bytes.replace(b'\r\n', b'\n')),
+                      'staged content changed since preparation')
+
+
+def _verify_landed_intent_readonly(d, intent, observed, *, allow_dirty_paths=()):
+    """Read-only parity check matching verify_committed_intent for landed pre-partition intents."""
+    parent = intent.get('parent')
+    tree = intent.get('tree')
+    subject = intent.get('subject')
+    if not (isinstance(parent, str) and parent and isinstance(tree, str) and tree
+            and isinstance(subject, str) and subject):
+        return False
+    if allow_dirty_paths:
+        allowed = set(allow_dirty_paths)
+        working = (set(observed.get('staged_paths') or ())
+                   | set(observed.get('unstaged_paths') or ())
+                   | set(observed.get('untracked_paths') or ()))
+        if not working <= allowed:
+            return False
+    elif observed.get('dirty'):
+        return False
+    try:
+        meta = d.git('--no-optional-locks', 'show', '--no-show-signature',
+                     '-s', '--format=%P%n%T%n%s', 'HEAD').splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return meta == [parent, tree, subject]
+
+
+def pending_pre_partition_publication(d, observed):
+    """Classify pending or hook-interrupted pre-partition commits (jump, partition, acceptance, plan) without mutating Git."""
+    head = observed['head']
+    def _valid_parent(intent):
+        parent = intent.get('parent')
+        return isinstance(parent, str) and bool(d._REV_RE.fullmatch(parent))
+
+    if d.file_for('jump-commit').exists() and not d.file_for('jump').exists():
+        try:
+            intent = d.load('jump-commit')
+        except (OSError, ValueError):
+            return 'unknown_state', 'Corrupted jump-commit artifact; inspect the checkout before resuming.'
+        if not isinstance(intent, dict) or not _valid_parent(intent):
+            return 'unknown_state', 'Corrupted jump-commit artifact; inspect the checkout before resuming.'
+        if intent.get('parent') == head:
+            if 'prepare' not in intent:
+                return 'unknown_state', 'A jump commit hook may have run; inspect the hook outcome before continuing.'
+            try:
+                _validate_prepared_append_readonly(
+                    d, intent, observed, path=d.code_journal(), tmp_prefix=JUMP_JOURNAL_TMP_PREFIX,
+                    noun='jump', require_blob=False, check_modules_replace=True,
+                )
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                return 'unknown_state', f'Restore the matching prepared jump artifacts: {exc}'
+            return 'intake', 'Resume the workflow to replay the prepared jump audit commit; preserve the index and journals.'
+        if 'prepare' in intent:
+            return 'unknown_state', 'Prepared jump commit parent no longer matches HEAD; restore the checkout before resuming.'
+        if not _verify_landed_intent_readonly(d, intent, observed):
+            return 'unknown_state', 'Committed jump audit does not match HEAD or the worktree is dirty; inspect the checkout before resuming.'
+        return 'intake', 'Resume the workflow to finish seeding the committed jump audit.'
+    import stage_state as st_state
+    if st_state.has_partition(d):
+        return None
+    if d.file_for('partition-commit').exists():
+        try:
+            intent = d.load('partition-commit')
+        except (OSError, ValueError):
+            return 'unknown_state', 'Corrupted partition-commit artifact; inspect the checkout before resuming.'
+        if not isinstance(intent, dict) or not _valid_parent(intent):
+            return 'unknown_state', 'Corrupted partition-commit artifact; inspect the checkout before resuming.'
+        if intent.get('parent') == head:
+            if 'prepare' not in intent:
+                return 'unknown_state', 'A partition commit hook may have run; inspect the hook outcome before continuing.'
+            if not d.sd.plan_review_done(d):
+                return 'unknown_state', 'Prepared partition commit does not match a concluded clean plan checkout; inspect git status and artifacts before resuming.'
+            try:
+                prep = intent['prepare']
+                d.require(isinstance(intent.get('state'), dict), 'invalid partition intent')
+                validate_append_prep(d, prep, 'invalid partition intent')
+                d.require(prep['entry'] == pm.render_run(intent['state']), 'partition entry disagrees with state')
+                d.require(prep['candidate'] == d.git('--no-optional-locks', 'rev-parse', f"{intent['parent']}^{{tree}}"),
+                          'partition candidate tree changed')
+                _validate_prepared_append_readonly(
+                    d, intent, observed, path=d.modules_journal(), tmp_prefix=MODULES_JOURNAL_TMP_PREFIX,
+                    noun='partition', require_blob=False,
+                )
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                return 'unknown_state', f'Restore the matching prepared partition artifacts: {exc}'
+            return 'size_modules', 'Resume the workflow to replay the prepared partition commit; preserve the index and modules journal.'
+        if 'prepare' in intent:
+            return 'unknown_state', 'Prepared partition commit parent no longer matches HEAD; restore the checkout before resuming.'
+        return None
+    if d.file_for('acceptance-commit').exists():
+        try:
+            intent = d.load('acceptance-commit')
+        except (OSError, ValueError):
+            return 'unknown_state', 'Corrupted acceptance-commit artifact; inspect the checkout before resuming.'
+        if not isinstance(intent, dict) or not _valid_parent(intent) or intent.get('result') != d.ACCEPTED:
+            return 'unknown_state', 'Corrupted acceptance-commit artifact; inspect the checkout before resuming.'
+        if intent.get('parent') == head:
+            if 'prepare' not in intent:
+                return 'unknown_state', 'A plan acceptance commit hook may have run; inspect the hook outcome before continuing.'
+            try:
+                plan = d.plan_path(d.load('plan'))
+                path = plan.with_name(plan.stem + '-review.md')
+                ctx = d.validate_accepted_intent(intent)['context']
+                from plan_acceptance import has_downstream_artifacts
+                d.require(not has_downstream_artifacts(d), 'cannot apply a plan decision after downstream work')
+                prep = intent['prepare']
+                d.require(isinstance(prep, dict) and isinstance(prep.get('original_index'), str),
+                          'invalid plan acceptance intent')
+                d.require([hashlib.sha256(plan.read_bytes()).hexdigest(), plan.stat().st_mode] == prep.get('draft'),
+                          'plan draft changed since preparation')
+                validate_append_prep(d, prep, 'invalid plan acceptance intent', require_blob=True)
+                d.require(d.git_paths('--no-optional-locks', *d.TREE_PATHS, intent['parent'], prep['candidate']) <= {str(plan)},
+                          'plan acceptance candidate tree changed')
+                d.validate_accepted_tree(prep['candidate'], ctx)
+                _validate_prepared_append_readonly(
+                    d, intent, observed, path=path, tmp_prefix=PLAN_JOURNAL_TMP_PREFIX,
+                    noun='plan acceptance', require_blob=True,
+                    extra_unstaged=(str(plan),), original_index=prep['original_index'],
+                )
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                return 'unknown_state', f'Restore the matching prepared plan acceptance artifacts: {exc}'
+            return 'review_plan.plan_commit', 'Resume the workflow to replay the prepared plan acceptance commit; preserve the index, draft, and review journal.'
+        if 'prepare' in intent:
+            return 'unknown_state', 'Prepared plan acceptance commit parent no longer matches HEAD; restore the checkout before resuming.'
+        return None
+    if d.has_acceptance():
+        try:
+            decision = d.load('acceptance')
+            ctx = decision.get('context') if isinstance(decision, dict) else None
+            if not (isinstance(ctx, dict) and d.acceptance_context(ctx.get('failure')) == ctx):
+                return ('unknown_state',
+                        'Recorded plan acceptance no longer matches the checkout; preserve edits separately, '
+                        'inspect the decision, and restore the exact accepted state before resuming.')
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return ('unknown_state',
+                    'Recorded plan acceptance is unreadable or no longer matches the checkout; preserve edits '
+                    'separately, inspect the decision, and restore the exact accepted state before resuming.')
+        return 'review_plan.plan_route', 'Recorded plan acceptance is pending; resume the workflow to commit the acceptance.'
+    if d.file_for('plan-commit').exists():
+        try:
+            intent = d.load('plan-commit')
+        except (OSError, ValueError):
+            return 'unknown_state', 'Corrupted plan-commit artifact; inspect the checkout before resuming.'
+        if not isinstance(intent, dict) or not _valid_parent(intent) or intent.get('result') not in ('again', 'clean'):
+            return 'unknown_state', 'Corrupted plan-commit artifact; inspect the checkout before resuming.'
+        if intent.get('parent') == head:
+            if 'prepare' not in intent:
+                return 'unknown_state', 'A plan commit hook may have run; inspect the hook outcome before continuing.'
+            try:
+                plan = d.plan_path(d.load('plan'))
+                path = plan.with_name(plan.stem + '-review.md')
+                d.validate_plan_intent(intent)
+                if intent['result'] == 'clean':
+                    d.require_canonical_plan(intent['parent'])
+                prep = intent['prepare']
+                d.require(isinstance(prep, dict), 'invalid plan intent')
+                d.require([hashlib.sha256(plan.read_bytes()).hexdigest(), plan.stat().st_mode] == prep.get('draft'),
+                          'plan draft changed since preparation')
+                validate_append_prep(d, prep, 'invalid plan intent', require_blob=True)
+                allowed_cand = {str(plan)} if intent['result'] == 'again' else set()
+                d.require(d.git_paths('--no-optional-locks', *d.TREE_PATHS, intent['parent'], prep['candidate']) <= allowed_cand,
+                          'plan candidate tree changed')
+                _validate_prepared_append_readonly(
+                    d, intent, observed, path=path, tmp_prefix=PLAN_JOURNAL_TMP_PREFIX,
+                    noun='plan', require_blob=True,
+                    extra_unstaged=(str(plan),) if intent['result'] == 'again' else (),
+                )
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                return 'unknown_state', f'Restore the matching prepared plan artifacts: {exc}'
+            return 'review_plan.plan_commit', 'Resume the workflow to replay the prepared plan commit; preserve the index, draft, and review journal.'
+        if 'prepare' in intent:
+            return 'unknown_state', 'Prepared plan commit parent no longer matches HEAD; restore the checkout before resuming.'
+        if intent.get('result') == 'again':
+            try:
+                exhausted = d.exhausted_plan_round('again')
+                d.validate_plan_intent(intent)
+                allow_dirty = (str(d.plan_path(d.load('plan'))),) if exhausted else ()
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                return 'unknown_state', 'Plan review round or commit artifact is invalid; inspect the checkout before resuming.'
+            if not _verify_landed_intent_readonly(d, intent, observed, allow_dirty_paths=allow_dirty):
+                return 'unknown_state', 'Committed plan review round does not match HEAD or has unexpected worktree changes; inspect the checkout before resuming.'
+            if exhausted:
+                return 'review_plan.plan_result', 'Plan review round limit exhausted; use acceptance-context and accept-plan with explicit human authorization.'
+            return 'review_plan.plan_commit', 'Resume the workflow to finish replaying the committed plan review round.'
+    return None
+
+
+def pending_fix_publication(d, scope, observed):
+    """Classify pending fix or clean code publication without staging files or invoking hooks."""
+    if not scope or not d.file_for('code-commit').exists():
+        return None
+    try:
+        intent = d.load('code-commit')
+    except (OSError, ValueError):
+        return 'unknown_state', 'Corrupted code-commit artifact; inspect the checkout before resuming.'
+    result = intent.get('result') if isinstance(intent, dict) else None
+    parent = intent.get('parent') if isinstance(intent, dict) else None
+    if (not isinstance(intent, dict) or result not in ('again', 'clean')
+            or not isinstance(parent, str) or not d._REV_RE.fullmatch(parent)):
+        return 'unknown_state', 'Corrupted code-commit artifact; inspect the checkout before resuming.'
+    noun = 'fix' if result == 'again' else 'clean review'
+    if parent != observed['head']:
+        if 'prepare' in intent:
+            return 'unknown_state', f'Prepared {noun} commit parent no longer matches HEAD; restore the checkout before resuming.'
+        return None
+    if 'prepare' not in intent:
+        return 'unknown_state', f'A {noun} commit hook may have run; inspect the hook outcome before continuing.'
+    try:
+        validate_code_intent(d, intent, scope)
+        _validate_prepared_append_readonly(
+            d, intent, observed, path=d.code_journal(), tmp_prefix=CODE_JOURNAL_TMP_PREFIX,
+            noun=noun, require_blob=(result == 'again'), check_modules_replace=(result == 'clean'),
+        )
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        return 'unknown_state', f'Restore the matching prepared {noun} artifacts: {exc}'
+    prefix = 'final_review' if scope['scope'] == 'final-plan' else 'modules.review_code'
+    return prefix + '.code_commit', f'Resume the workflow to replay the prepared {noun}; preserve the index and journal.'
+
+
+def landed_fix(d, scope, fix):
+    """Check a parent-bound fix receipt against the landed commit without publishing results."""
+    try:
+        intent = d.load('code-commit')
+        return (intent.get('parent') == fix.get('sha') and fix.get('scope') == scope.get('scope')
+                and fix.get('base') == scope.get('base') and committed_code_result(d, publish=False) == 'again')
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+        return False
+
+
+def landed_clean(d, scope, head_sha=None):
+    """Check a landed clean code-review commit against code-commit.json without publishing results."""
+    if not (isinstance(scope, dict) and d.file_for('code-commit').exists()):
+        return False
+    try:
+        intent = d.load('code-commit')
+        head = d.head() if head_sha is None else head_sha
+        return (
+            intent.get('result') == 'clean'
+            and intent.get('scope') == scope.get('scope')
+            and intent.get('base') == scope.get('base')
+            and intent.get('parent') != head
+            and committed_code_result(d, publish=False) == 'clean'
+        )
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+        return False
+
+
+def committed_code_result(d, *, publish=True):
     d.require_branch()
     ctx = d.load('scope')
     intent = d.load('code-commit')
@@ -240,6 +579,8 @@ def committed_code_result(d):
     verify_committed_intent(d, intent, subject,
                             'HEAD does not match the pending code commit; inspect the checkout', rev)
     d.git('merge-base', '--is-ancestor', base, intent['parent'])
+    if not publish:
+        return result
     receipt = [scope, base, rev]
     if 'verification' in intent:
         d.store('verification', {'scope': scope, 'base': base, 'sha': rev, **intent['verification']})
@@ -291,7 +632,7 @@ def resume_plan_prepare(d, intent):
     error = 'pending plan journal no longer matches; inspect the checkout'
     d.require_branch()
     validate_append_prep(d, prep, error, require_blob=True)
-    pending = prepare_append_file(d, path, intent['parent'], prep, '.execute-plan-', error)
+    pending = prepare_append_file(d, path, intent['parent'], prep, PLAN_JOURNAL_TMP_PREFIX, error)
     require_safe_file(path, error)
     d.require(d.head() == intent['parent'] and d.dirty() <= {str(plan), str(path)}, error)
     d.require([hashlib.sha256(plan.read_bytes()).hexdigest(), plan.stat().st_mode] == prep.get('draft'), error)
@@ -299,8 +640,9 @@ def resume_plan_prepare(d, intent):
     candidate = prep['candidate']
     stage_spec = {path: (prep['git_mode'], prep['blob'])}
     staged = d.git('write-tree')
+    allowed_candidate = {str(plan)} if intent['result'] in ('again', d.ACCEPTED) else set()
+    d.require(d.git_paths(*d.TREE_PATHS, intent['parent'], candidate) <= allowed_candidate, error)
     if accepted:
-        d.require(d.git_paths('diff', '--no-renames', '--name-only', '-z', intent['parent'], candidate) <= {str(plan)}, error)
         d.validate_accepted_tree(candidate, ctx)
     if accepted and staged == prep['original_index'] and staged != candidate:
         d.require(digest == prep['before'], error)
@@ -327,16 +669,15 @@ def resume_plan_prepare(d, intent):
     )
 
 
+def legacy_no_modules(d):
+    return (not d.file_for('modules-state').exists() and not d.modules_journal().exists()
+            and any(d.file_for(key).exists() and d.load(key).get('has_modules_state') is False
+                    for key in ('continuation', 'jump', 'switch')))
+
+
 def commit_review(d, path, entry, message, reviewed, plan_result=None, *, code_scope=None, accepted=None,
-                  verification=None):
-    legacy_no_modules = (
-        ((d.file_for('continuation').exists() and d.load('continuation').get('has_modules_state') is False)
-         or (d.file_for('jump').exists() and d.load('jump').get('has_modules_state') is False)
-         or (d.file_for('switch').exists() and d.load('switch').get('has_modules_state') is False))
-        and not d.file_for('modules-state').exists()
-        and not d.modules_journal().exists()
-    )
-    if code_scope is not None and code_scope[2] == 'clean' and not legacy_no_modules:
+                  verification=None, fix_tree=None, fix_changes=None):
+    if code_scope is not None and code_scope[2] == 'clean' and not legacy_no_modules(d):
         scope, base, _ = code_scope
         require_safe_file(path, 'unsafe review journal path')
         d.require(d.file_for('modules-state').exists(), 'missing module status state')
@@ -379,6 +720,30 @@ def commit_review(d, path, entry, message, reviewed, plan_result=None, *, code_s
             intent['decision'] = accepted
         d.store('acceptance-commit' if accepted else 'plan-commit', intent)
         d.resume_plan_prepare(intent)
+        return
+    if code_scope is not None and code_scope[2] == 'again':
+        scope, base, result = code_scope
+        # Only touch the live index after the journal and its Git filters passed preflight.
+        unstaged = (d.git_paths(*d.WORKTREE_DIFF_PATHS) |
+                    d.git_paths('ls-files', '--others', '--exclude-standard', '-z'))
+        check_split_index(d, unstaged)
+        if remaining := fix_changes & unstaged:
+            saved_fix = d.load('fix-receipt') if d.file_for('fix-receipt').exists() else None
+            if isinstance(saved_fix, dict) and 'non_test_snapshot' in saved_fix:
+                # Bind the exact verified staging before git add can change the live index.
+                saved_fix['publication_staging'] = True
+                saved_fix['publication_index'] = index_entries_digest(fix_tree)
+                d.store('fix-receipt', saved_fix)
+            d.git('--literal-pathspecs', 'add', '-A', '--', *sorted(remaining))
+        d.require(not d.git_paths(*d.WORKTREE_DIFF_PATHS)
+                  and not d.git_paths('ls-files', '--others', '--exclude-standard', '-z'),
+                  'verification changed the candidate; inspect the checkout before committing')
+        prep = build_append_prep(d, path, data, entry, blob=blob)
+        d.require(prep['candidate'] == fix_tree, 'verified fix candidate changed before journal publication')
+        intent = dict(parent=reviewed, subject=message, result=result, scope=scope, base=base,
+                      prepare=prep, verification=verification)
+        d.store('code-commit', intent)
+        resume_code_prepare(d, intent)
         return
     with path.open('ab') as f:
         f.write(entry)

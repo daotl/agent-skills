@@ -6,11 +6,11 @@ import stat
 import subprocess
 
 
-def require_safe_file(path, error, *, required=False):
-    """Reject symlinks, symlinked ancestors, non-regular files, and multi-hardlink targets."""
+def require_safe_file(path, error, *, required=False, expected_links=1):
+    """Reject symlinks, symlinked ancestors, non-regular files, and unexpected hardlink counts."""
     ok = not path.is_symlink() and path.resolve() == path.absolute()
     if ok and (required or path.exists()):
-        ok = path.is_file() and path.stat().st_nlink == 1
+        ok = path.is_file() and path.stat().st_nlink == expected_links
     if not ok:
         raise ValueError(error)
 
@@ -28,7 +28,7 @@ def check_git_blob(d, path, content, error='Git filter changes committed evidenc
 def matches_staged_tree(d, candidate, tree, expected):
     """Verify only expected paths changed from candidate to tree, matching each mode and optional blob."""
     entries = {str(path): spec for path, spec in expected.items()}
-    if d.git_paths('diff', '--no-renames', '--name-only', '-z', candidate, tree) != set(entries):
+    if d.git_paths(*d.TREE_PATHS, candidate, tree) != set(entries):
         return False
     for path_str, (git_mode, blob) in entries.items():
         line = d.git('--literal-pathspecs', 'ls-tree', tree, '--', path_str)
@@ -82,20 +82,28 @@ def validate_append_prep(d, prep, error, *, require_blob=False):
               error)
 
 
-def prepare_append_file(d, path, parent, prep, tmp_prefix, error):
-    """Validate and clean up our own new-file temp link when before is None."""
+def inspect_pending_append(d, path, parent, prep, tmp_prefix, error):
+    """Validate our new-file temp link when before is None without mutating disk."""
     if prep['before'] is not None:
-        return None
+        return None, False, False
     journal_id = prep.get('journal_id')
     d.require(path.resolve() == path.absolute()
               and isinstance(journal_id, str) and re.fullmatch('[0-9a-f]{32}', journal_id), error)
     pending = path.with_name(tmp_prefix + journal_id + '.tmp')
-    if pending.is_symlink() or pending.exists():
-        d.require(not pending.is_symlink() and pending.is_file() and d.head() == parent, error)
-        if path.exists():
-            d.require(pending.samefile(path) and hashlib.sha256(pending.read_bytes()).hexdigest() == prep['after'], error)
-        else:
-            d.require(pending.stat().st_nlink == 1 and prep['entry'].encode().startswith(pending.read_bytes()), error)
+    if not (pending.is_symlink() or pending.exists()):
+        return pending, False, False
+    d.require(not pending.is_symlink() and pending.is_file() and d.head() == parent, error)
+    if path.exists():
+        d.require(pending.samefile(path) and hashlib.sha256(pending.read_bytes()).hexdigest() == prep['after'], error)
+        return pending, True, True
+    d.require(pending.stat().st_nlink == 1 and prep['entry'].encode().startswith(pending.read_bytes()), error)
+    return pending, True, False
+
+
+def prepare_append_file(d, path, parent, prep, tmp_prefix, error):
+    """Validate and clean up our own new-file temp link when before is None."""
+    pending, exists, _ = inspect_pending_append(d, path, parent, prep, tmp_prefix, error)
+    if exists:
         pending.unlink()
     return pending
 

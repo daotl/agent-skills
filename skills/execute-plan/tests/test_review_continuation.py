@@ -9,13 +9,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fixture_env import isolate_fixture_env
+from fixture_env import check_fixture_fix, finish_code, isolate_fixture_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import execute_plan as d
 import implement_context as ic
 import review_continuation as rc_cont
 import workflow_config as wc
+from verification_fixture import VerificationEvidenceBase, make_entry, make_fix_receipt
 
 
 ROOT_RUN = '11111111-1111-4111-8111-111111111111'
@@ -38,6 +39,74 @@ LEGACY_030_YAML = (
     '  - id: final_review\n'
     '    loop_group: *code_review_loop\n'
 )
+
+
+class FixPublicationTest(VerificationEvidenceBase):
+    def interrupt_publication(self, *, after_add):
+        Path('test_guard.py').write_text('assert True\n')
+        reviewed, report = self._start_fix()
+        d.git('add', 'parser.py')  # The original index need not be empty.
+        with self.assertRaisesRegex(ValueError, 'missing_input'):
+            d.check_fix(reviewed, make_fix_receipt())
+        d.sd.prepare_stage_resume(d, resume_from='fix')
+        Path('test_parser.py').write_text('assert True\n')
+        receipt = make_fix_receipt(verification_evidence=[make_entry(added=['test_parser.py'])])
+        evidence = d.check_fix(reviewed, receipt)
+        guard = dict(paths=['*.py'], run=['git', 'diff', '--quiet', '--', 'test_guard.py'])
+        self.enterContext(patch.object(d, 'checks', return_value=[guard]))
+        git = d.git
+
+        def interrupt(*args):
+            if args[:3] == ('--literal-pathspecs', 'add', '-A'):
+                if after_add:
+                    git(*args)
+                raise KeyboardInterrupt
+            return git(*args)
+
+        with patch.object(d, 'git', interrupt), self.assertRaises(KeyboardInterrupt):
+            d.finish('code', reviewed, report, evidence)
+        staged = d.git_paths('diff', '--cached', '--name-only', '-z')
+        self.assertEqual(staged, {'parser.py', 'test_parser.py'} if after_add else {'parser.py'})
+        return reviewed, report, receipt
+
+    def test_resume_original_index_before_add(self):
+        reviewed, report, receipt = self.interrupt_publication(after_add=False)
+        self.assertEqual(d.finish('code', reviewed, report, d.check_fix(reviewed, receipt)), 'again')
+
+    def test_resume_exact_candidate_after_add(self):
+        reviewed, report, receipt = self.interrupt_publication(after_add=True)
+        self.assertEqual(d.finish('code', reviewed, report, d.check_fix(reviewed, receipt)), 'again')
+
+    def check_guard_drift(self, *, after_add, staged):
+        reviewed, report, _ = self.interrupt_publication(after_add=after_add)
+        Path('test_guard.py').write_text('assert False\n')
+        receipt = make_fix_receipt(verification_evidence=[make_entry(added=['test_parser.py', 'test_guard.py'])])
+        if staged:
+            d.git('add', 'test_guard.py')
+            with self.assertRaisesRegex(ValueError, 'changed the index'):
+                d.check_fix(reviewed, receipt)
+        else:
+            evidence = d.check_fix(reviewed, receipt)
+            with self.assertRaises(subprocess.CalledProcessError):
+                d.finish('code', reviewed, report, evidence)
+        self.assertEqual(d.head(), reviewed)
+
+    def test_unstaged_test_drift_fails_configured_guard(self):
+        self.check_guard_drift(after_add=False, staged=False)
+
+    def test_reject_worker_staging_before_add(self):
+        self.check_guard_drift(after_add=False, staged=True)
+
+    def test_reject_replaced_candidate_blob_after_add(self):
+        reviewed, _, receipt = self.interrupt_publication(after_add=True)
+        Path('test_parser.py').write_text('assert False\n')
+        d.git('add', 'test_parser.py')
+        with self.assertRaisesRegex(ValueError, 'changed the index'):
+            d.check_fix(reviewed, receipt)
+        self.assertEqual(d.head(), reviewed)
+
+    def test_reject_worker_staging_after_add(self):
+        self.check_guard_drift(after_add=True, staged=True)
 
 
 class ReviewContinuationTest(unittest.TestCase):
@@ -152,7 +221,7 @@ class ReviewContinuationTest(unittest.TestCase):
                 rep = d.review_receipt('code', c_sha, self._report(findings=[f'issue {i}']))
                 self.assertEqual(d.review_action(c_sha, rep), 'fix')
                 Path('u1.txt').write_text(f'v{i}\n')
-                self.assertEqual(d.finish('code', c_sha, rep, f'fixed {i}'), 'again')
+                self.assertEqual(finish_code(d, c_sha, rep, f'fixed {i}'), 'again')
         return d.head()
 
     def _setup_final_exhausted(self, *, rounds=5):
@@ -185,7 +254,7 @@ class ReviewContinuationTest(unittest.TestCase):
                 rep = d.review_receipt('code', c_sha, self._report(findings=[f'integration {i}']))
                 self.assertEqual(d.review_action(c_sha, rep), 'fix')
                 Path('integrated.txt').write_text(f'v{i}\n')
-                self.assertEqual(d.finish('code', c_sha, rep, f'integrated fix {i}'), 'again')
+                self.assertEqual(finish_code(d, c_sha, rep, f'integrated fix {i}'), 'again')
         return d.head()
 
     def _archon_run(self, run_id, *, first_node, prior_limit, artifacts, home,
@@ -401,8 +470,21 @@ class ReviewContinuationTest(unittest.TestCase):
             sha6 = d.begin('code')
             rep6 = d.review_receipt('code', sha6, self._report(findings=['issue 6']))
             self.assertEqual(d.review_action(sha6, rep6), 'fix')
+            self.assertEqual(d.code_route(), 'fix')
+            d.sd.resume_stage_cli(d, ['--from', 'fix', '--note', 'KEEP_V1_ONLY'])
             Path('u1.txt').write_text('v6\n')
-            self.assertEqual(d.finish('code', sha6, rep6, 'fixed 6'), 'again')
+            checked = check_fixture_fix(d, sha6, rep6, 'fixed 6')
+            # Interrupted between check-fix and finish: the continued loop re-enters at code-route.
+            self.assertFalse(d.file_for('stage-resume').exists())
+            self.assertEqual(d.load('fix-evidence')['instructions']['note'], 'KEEP_V1_ONLY')
+            for command in (d.code_route, d.fix_sha, lambda: d.workflow_stage('fix')):
+                with self.subTest(command=command), self.assertRaisesRegex(ValueError, 'resume-stage --from fix'):
+                    command()
+            d.sd.resume_stage_cli(d, ['--from', 'fix'])
+            self.assertEqual(d.code_route(), 'fix')
+            self.assertEqual(d.fix_sha(), sha6)
+            self.assertIn('KEEP_V1_ONLY', d.workflow_stage('fix'))
+            self.assertEqual(d.finish('code', sha6, rep6, checked), 'again')
 
             sha7 = d.begin('code')
             rep7 = d.review_receipt('code', sha7, self._report())
@@ -422,7 +504,7 @@ class ReviewContinuationTest(unittest.TestCase):
                 r = d.review_receipt('code', s, self._report(findings=[f'u2 issue {i}']))
                 self.assertEqual(d.review_action(s, r), 'fix')
                 Path('u2.txt').write_text(f'u2-v{i}\n')
-                self.assertEqual(d.finish('code', s, r, f'u2 fix {i}'), 'again')
+                self.assertEqual(finish_code(d, s, r, f'u2 fix {i}'), 'again')
 
         # Archon records outer_iteration=1 for U2 inside child1!
         run_u2 = self._archon_run(CHILD_RUN, first_node='modules.review_code', prior_limit=5,
@@ -475,6 +557,97 @@ class ReviewContinuationTest(unittest.TestCase):
             self.assertEqual(d.modules_route(), 'skip')
             self.assertEqual(d.final_scope(), 'skip')
 
+    def test_final_scope_replay_keeps_first_findings_until_explicit_review_restart(self):
+        sha = self._setup_final_exhausted(rounds=0)
+        with patch.dict(os.environ, ARTIFACTS_DIR=str(self.parent_artifacts), INPUTS_REV=self.approved_rev,
+                        INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(self.parent_home)):
+            self.assertEqual(d.code_route(), 'review')
+            self.assertEqual(d.begin('code'), sha)
+            report = d.review_receipt('code', sha, self._report(findings=['integration']))
+            self.assertEqual(d.review_action(sha, report), 'fix')
+            self.assertEqual(d.final_scope(), 'required')
+            self.assertEqual(d.code_route(), 'fix')
+            self.assertEqual(d.fix_receipt(), report)
+            d.sd.resume_stage_cli(d, ['--from', 'review', '--note', 'retry review'])
+            self.assertEqual(d.final_scope(), 'required')
+            self.assertEqual(d.code_route(), 'review')
+
+    def _inspect_review_switch(self, run_id, node, **inputs):
+        import provider_switch as ps
+        from provider_switch_fixture import _agy_ready_adapter
+
+        run = self._archon_run(run_id, first_node=node, prior_limit=1,
+                               artifacts=Path(os.environ['ARTIFACTS_DIR']), home=Path(os.environ['INPUTS_HOME']))
+        run['metadata']['inputs'].update(inputs)
+        run['error'] = 'quota exceeded'
+        _, state = ps.inspect_switch(
+            d, run_id, 'pi', 'openai/gpt-6.3-astra', 'medium', 'remaining',
+            archon_fn=self._fake_archon({run_id: run}), adapter_inspector=_agy_ready_adapter,
+        )
+        return state
+
+    def test_module_switch_requires_receipt_for_pending_fix(self):
+        self._setup_module_exhausted(rounds=0)
+        self._assert_pending_fix_switch('modules.fix_code')
+
+    def test_final_switch_requires_receipt_for_pending_fix(self):
+        self._setup_final_exhausted(rounds=0)
+        self._assert_pending_fix_switch('final_review.fix_code')
+
+    def _assert_pending_fix_switch(self, stage):
+        def inspect():
+            return self._inspect_review_switch(ROOT_RUN, stage)
+
+        with patch.dict(os.environ, ARTIFACTS_DIR=str(self.parent_artifacts), INPUTS_REV=self.approved_rev,
+                        INPUTS_PLAN=str(self.plan), INPUTS_HOME=str(self.parent_home)):
+            self.assertTrue(inspect()['binding']['first_unfinished_stage'].endswith('.code_review'))
+            sha = d.begin('code')
+            self.assertEqual(d.review_action(sha, self._report(findings=['fix API'])), 'fix')
+            receipt = d.load('fix-receipt')
+            d.sd.record_stage_blocker(d, stage=stage, category='human_decision_required',
+                                      reason='choose API', questions=['Keep v1?'])
+            with self.assertRaisesRegex(ValueError, 'active blocker'):
+                inspect()
+            for pending in ('stage-blocker', 'stage-resume'):
+                with self.subTest(pending=pending):
+                    self.assertTrue(d.file_for(pending).exists())
+                    d.file_for('fix-receipt').unlink()
+                    with self.assertRaisesRegex(ValueError, 'restore.*fix-receipt'):
+                        inspect()
+                d.store('fix-receipt', receipt)
+                if pending == 'stage-blocker':
+                    d.sd.prepare_stage_resume(d, resume_from='fix', note='KEEP_V1_ONLY')
+            self.assertEqual(inspect()['stage_resume']['note'], 'KEEP_V1_ONLY')
+
+    def _assert_final_child_verification(self, **inputs):
+        def inspect():
+            return self._inspect_review_switch(CHILD_RUN, 'final_review.code_review', **inputs)
+
+        saved = d.load('verification')
+        self.assertEqual(inspect()['verification'], saved)
+        d.file_for('verification').unlink()
+        with self.subTest(transfer=inputs), self.assertRaisesRegex(ValueError, 'restore.*verification'):
+            inspect()
+        with self.assertRaisesRegex(ValueError, 'restore.*verification'):
+            d.begin('code')
+        # Legacy seeds did not declare an inherited verification requirement.
+        key = next(iter(inputs))
+        seed = d.load(key)
+        self.assertTrue(seed['has_verification'])
+        d.store(key, {k: v for k, v in seed.items() if k != 'has_verification'})
+        self.assertIsNone(inspect()['verification'])
+        d.store(key, seed)
+        d.store('verification', {**saved, 'sha': saved['base']})
+        with self.assertRaisesRegex(ValueError, 'verification'):
+            inspect()
+        with self.assertRaisesRegex(ValueError, 'restore.*verification'):
+            d.workflow_stage('code_review')
+        with self.assertRaisesRegex(ValueError, 'restore.*verification'):
+            d.finish('code', d.head(), self._report())
+        d.store('verification', saved)
+        self.assertEqual(d.begin('code'), saved['sha'])
+        self.assertIn('synthetic Git fixture files', d.workflow_stage('code_review'))
+
     def test_final_review_chained_continuation(self):
         self._setup_final_exhausted(rounds=5)
         run1 = self._archon_run(ROOT_RUN, first_node='final_review', prior_limit=5,
@@ -501,12 +674,13 @@ class ReviewContinuationTest(unittest.TestCase):
             self.assertEqual(d.run_mode(), 'continue_final')
             self.assertEqual(d.modules_route(), 'skip')
             self.assertEqual(d.final_scope(), 'required')
+            self._assert_final_child_verification(continuation=cont1)
             for i in (6, 7):
                 sha = d.begin('code')
                 rep = d.review_receipt('code', sha, self._report(findings=[f'integration {i}']))
                 self.assertEqual(d.review_action(sha, rep), 'fix')
                 Path('integrated.txt').write_text(f'v{i}\n')
-                self.assertEqual(d.finish('code', sha, rep, f'integrated fix {i}'), 'again')
+                self.assertEqual(finish_code(d, sha, rep, f'integrated fix {i}'), 'again')
 
         # Chained final_review -> final_review accumulates used_rounds (5 + 2 = 7).
         run2 = self._archon_run(CHILD_RUN, first_node='final_review', prior_limit=2,
@@ -544,6 +718,17 @@ class ReviewContinuationTest(unittest.TestCase):
             self.assertEqual(d.review_action(sha, rep), 'clean')
             self.assertEqual(d.advance_continued(), 'again')
             self.assertFalse(d.modules_journal().exists())
+            d.select()
+            Path('u2.txt').write_text('impl\n')
+            d.git('add', 'u2.txt')
+            d.git('commit', '-qm', 'implement U2')
+            d.implemented(dict(status='complete', not_published=True, verification='ok'))
+            self.assertEqual(d.review_action(d.begin('code'), self._report()), 'clean')
+            d.advance('U2')
+            self.assertEqual(d.final_scope(), 'required')
+            sha = d.begin('code')
+            self.assertIn('Authoritative code-review patch', d.workflow_stage('code_review'))
+            self.assertEqual(d.review_action(sha, self._report()), 'clean')
 
     def test_legacy_six_key_scope_artifact_continuation_and_next_module_upgrade(self):
         head = self._setup_module_exhausted(rounds=5)
@@ -759,6 +944,70 @@ class ReviewContinuationTest(unittest.TestCase):
             verified_path.write_text(saved_verified, encoding='utf-8')
             cc_path.write_text(saved_cc, encoding='utf-8')
             d.git('reset', '--hard', '-q', head)
+
+    def test_v2r2_13_final_missing_verification_blocks_inspect_run_and_inspect_switch(self):
+        import provider_switch as ps
+        from provider_switch_fixture import _agy_ready_adapter
+
+        # 1. provider_inspect.inspect_switch during active final-plan review (1 findings commit, 4 rounds left)
+        sw_head = self._setup_final_exhausted(rounds=1)
+        run_doc_switch = self._archon_run(
+            ROOT_RUN, first_node='final_review.code_review', prior_limit=5,
+            artifacts=self.parent_artifacts, home=self.parent_home,
+        )
+        run_doc_switch['error'] = 'quota exceeded'
+        v_path = self.parent_artifacts / 'execute-plan-verification.json'
+        saved_v = v_path.read_text(encoding='utf-8')
+        v_path.unlink()
+        try:
+            with self.assertRaisesRegex(ValueError, 'missing parent verification artifact.*code-route'):
+                ps.inspect_switch(
+                    d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+                    archon_fn=self._fake_archon({ROOT_RUN: run_doc_switch}),
+                    adapter_inspector=_agy_ready_adapter,
+                )
+        finally:
+            v_path.write_text(saved_v, encoding='utf-8')
+        sw_ctx, sw_state = ps.inspect_switch(
+            d, ROOT_RUN, 'agy', 'gemini-4-neon-high', 'high', 'remaining',
+            archon_fn=self._fake_archon({ROOT_RUN: run_doc_switch}),
+            adapter_inspector=_agy_ready_adapter,
+        )
+        self.assertEqual((sw_state['scope_ctx']['scope'], sw_ctx['head']), ('final-plan', sw_head))
+        self.assertEqual(sw_state['verification']['sha'], sw_head)
+        args = ps.arguments('switch-provider', ['--run', ROOT_RUN, '--context', sw_ctx['token'], '--reason', 'quota'])
+        with ps.lr.child_run_lock(d, self.gitdir, ps.SWITCH_DIR_NAME) as root:
+            sw_id, sw_dir, _ = ps._stage_and_claim_switch(
+                d, root, self.gitdir, sw_ctx, sw_state, args, os.environ, self._ok_subprocess())
+        runtime = sw_dir / 'runtime'
+        child = self.archon_root / 'artifacts' / 'runs' / CHILD_RUN
+        child.mkdir(parents=True)
+        with patch.object(d, 'HOME', runtime), patch.dict(
+                os.environ, ARTIFACTS_DIR=str(child), INPUTS_REV=self.approved_rev, INPUTS_PLAN=str(self.plan),
+                INPUTS_HOME=str(runtime), INPUTS_SWITCH=sw_id):
+            d.init()
+            self.assertEqual(d.final_scope(), 'required')
+            self._assert_final_child_verification(switch=sw_id)
+
+        # 2. review_continuation.inspect_run on exhausted final-plan review (5 findings commits)
+        self.setUp()
+        cont_head = self._setup_final_exhausted(rounds=5)
+        run_doc = self._archon_run(
+            ROOT_RUN, first_node='final_review', prior_limit=5,
+            artifacts=self.parent_artifacts, home=self.parent_home,
+        )
+        v_path = self.parent_artifacts / 'execute-plan-verification.json'
+        saved_v = v_path.read_text(encoding='utf-8')
+        v_path.unlink()
+        try:
+            with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: run_doc})):
+                with self.assertRaisesRegex(ValueError, 'missing parent verification artifact.*code-route'):
+                    rc_cont.inspect_run(d, ROOT_RUN, 1)
+        finally:
+            v_path.write_text(saved_v, encoding='utf-8')
+        with patch.object(rc_cont, 'archon', side_effect=self._fake_archon({ROOT_RUN: run_doc})):
+            cont_ctx, _ = rc_cont.inspect_run(d, ROOT_RUN, 1)
+            self.assertEqual((cont_ctx['target_kind'], cont_ctx['head']), ('final', cont_head))
 
 
 if __name__ == '__main__':

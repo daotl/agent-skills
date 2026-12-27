@@ -188,8 +188,9 @@ class AcceptedJournalTest(unittest.TestCase):
                 real_git('add', 'unrelated')
             return real_git(*args)
 
-        with patch.object(d, 'git', stage_other), self.assertRaisesRegex(ValueError, 'unexpected index'):
+        with patch.object(d, 'git', stage_other), self.assertRaisesRegex(ValueError, 'unexpected index') as cm:
             d.plan_route()
+        self.assertIn('inspect git status before continuing:', str(cm.exception))
         self.assertEqual(d.head(), self.sha)
         self.assertEqual(d.git('show', ':unrelated'), 'not authorized')
         self.assertFalse(self.journal.exists())
@@ -211,8 +212,9 @@ class AcceptedJournalTest(unittest.TestCase):
         hook.write_text('#!/bin/sh\necho rejected >> "$0.count"\nexit 1\n')
         hook.chmod(0o755)
         d.git('config', 'core.hooksPath', str(hooks))
-        with self.assertRaises(d.subprocess.CalledProcessError):
+        with self.assertRaisesRegex(ValueError, 'inspect git status before continuing:') as cm:
             d.plan_route()
+        self.assertIsInstance(cm.exception.__cause__, d.subprocess.CalledProcessError)
         with self.assertRaisesRegex(ValueError, 'Do not retry automatically'):
             d.plan_route()
         self.assertEqual(Path(str(hook) + '.count').read_text(), 'rejected\n')

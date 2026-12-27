@@ -19,12 +19,11 @@ from acceptance_cli import (
 )
 import linked_run as lr
 from plan_acceptance import run_identity, validate_git
+from provider_checkpoint import module_checkpoint_fields, seed_module_checkpoints
 from provider_inspect import (
     VALID_SCOPES,
     decode_token,
     inspect_switch,
-    seed_simplify,
-    simplify_fields,
     token_for_binding,
 )
 from provider_preflight import evaluate_live_probe
@@ -482,7 +481,7 @@ def _stage_and_claim_switch(d, root, gitdir, ctx, state, args, env, call_run):
             'partition': state['partition'], 'completed': state['completed'], 'skipped': state['skipped'],
             'scope_ctx': state['scope_ctx'], 'verified': state['verified'],
             'implemented': state['implemented'], 'verification': state['verification'],
-            'stage_blocker': state['stage_blocker'], **simplify_fields(state),
+            'stage_blocker': state['stage_blocker'], **module_checkpoint_fields(state),
             'modules_state': state['modules_state'], 'has_modules_state': state['has_modules_state'],
             'fix_receipt': state['fix_receipt'], 'stage_resume': state['stage_resume'],
             'partial_review': state['partial_review'], 'evidence_reuse': ctx['evidence_reuse'],
@@ -937,47 +936,50 @@ def seed_switch(d, plan, rev, switch_id):
         require(sd.worktree_digest(d, obs) == record['worktree_digest'],
                 'worktree changed after provider switch authorization; inspect checkout')
 
+        pre_writes = []
         if record.get('partition') is not None:
-            d.store('partition', record['partition'])
-            d.store('completed', record.get('completed') or {})
+            pre_writes.append(('completed', record.get('completed') or {}))
             if record.get('skipped'):
-                d.store('skipped', record['skipped'])
+                pre_writes.append(('skipped', record['skipped']))
             if record.get('has_modules_state') and record.get('modules_state') is not None:
-                d.store('modules-state', record['modules_state'])
+                pre_writes.append(('modules-state', record['modules_state']))
         for rec_key, art_key in (
             ('scope_ctx', 'scope'), ('implemented', 'implemented'), ('stage_blocker', 'stage-blocker'),
             ('verification', 'verification'), ('stage_resume', 'stage-resume'),
         ):
             if record.get(rec_key) is not None:
-                d.store(art_key, record[rec_key])
-        seed_simplify(d, record)
+                pre_writes.append((art_key, record[rec_key]))
+
+        post_writes = []
         if record.get('verified') is not None:
-            d.store('verified', record['verified'])
+            post_writes.append(('verified', record['verified']))
         if record.get('fix_receipt') is not None:
             fix_rec = record['fix_receipt']
             if isinstance(fix_rec, dict) and isinstance(fix_rec.get('report'), dict):
                 fix_rec = {**fix_rec, 'report': d.canonical_report(fix_rec['report'])}
                 if fix_rec.get('pre_switch_review') is True:
                     fix_rec['pre_switch_switch_id'] = switch_id
-            d.store('fix-receipt', fix_rec)
+            post_writes.append(('fix-receipt', fix_rec))
 
-        if record.get('patch_sha256') is not None and record.get('base') is not None:
-            digest = (d.prepare_review_patch(record['scope_ctx'], record['head'])
-                      if isinstance(record.get('scope_ctx'), dict)
-                      else d.review_patch(record['base'], record['head'], write=True))
-            require(digest == record['patch_sha256'],
-                    'authoritative review patch changed after provider switch authorization')
+        def _prepare_switch_checkpoints():
+            seed_module_checkpoints(d, record)
+            if record.get('patch_sha256') is not None and record.get('base') is not None:
+                digest = (d.prepare_review_patch(record['scope_ctx'], record['head'])
+                          if isinstance(record.get('scope_ctx'), dict)
+                          else d.review_patch(record['base'], record['head'], write=True))
+                require(digest == record['patch_sha256'],
+                        'authoritative review patch changed after provider switch authorization')
 
         if record.get('partial_review') is not None or (record.get('evidence_reuse') or {}).get('has_partial_evidence'):
-            d.store('switch-evidence', {
+            post_writes.append(('switch-evidence', {
                 'switch_id': switch_id, 'parent_run_id': record['parent_run_id'],
                 'patch_sha256': record.get('patch_sha256'), 'old_route': record['old_route'],
                 'evidence_old_route': record['evidence_old_route'] if isinstance(record.get('evidence_old_route'), dict) else record['old_route'],
                 'resolved_route': record['resolved_route'], 'evidence_reuse': record['evidence_reuse'],
                 'peer_eligibility': record['peer_eligibility'], 'partial_review': record.get('partial_review'),
-            })
+            }))
 
-        d.store('switch', {
+        switch = {
             k: record[k] for k in (
                 'switch_id', 'parent_run_id', 'root_run_id', 'created_at', 'authorization', 'scope',
                 'old_route', 'requested_route', 'resolved_route', 'stop_diagnosis', 'resume_mode',
@@ -986,7 +988,19 @@ def seed_switch(d, plan, rev, switch_id):
                 'has_modules_state', 'plan_accepted_by_human', 'reviewed_sha_for_sizing',
                 'prior_resolved_count', 'evidence_reuse', 'peer_eligibility',
             )
-        })
+        }
+        # At the first final review the last module's verification can still be on disk.
+        switch['has_verification'] = d.pm.matches_verification(
+            record.get('verification'), record['active_scope'], record['base'], record['head'])
+        lr.publish_seeded_child(
+            d,
+            pre_partition_writes=pre_writes,
+            prepare_fn=_prepare_switch_checkpoints,
+            post_prepare_writes=post_writes,
+            partition=record.get('partition'),
+            terminal_key='switch',
+            terminal_doc=switch,
+        )
     return str(plan)
 
 

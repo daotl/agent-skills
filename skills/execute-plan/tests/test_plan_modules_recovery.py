@@ -4,6 +4,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from fixture_env import finish_code
+
 import test_execute_plan as fixture
 
 d = fixture.d
@@ -170,7 +172,7 @@ class PlanModulesRecoveryTest(unittest.TestCase):
         d.implemented(dict(status='complete', not_published=True, verification='v1 ok'))
         first = d.begin('code')
         Path('u1.txt').write_text('v2\n')
-        self.assertEqual(d.finish('code', first, self.report(findings=['polish']), 'v2 ok'), 'again')
+        self.assertEqual(finish_code(d, first, self.report(findings=['polish']), 'v2 ok'), 'again')
 
         prior_journal = d.code_journal().read_bytes()
         reviewed = d.begin('code')

@@ -25,7 +25,7 @@ from journal_commit import (
 import linked_run as lr
 from plan_acceptance import run_identity, validate_git
 import plan_modules as pm
-from review_commits import stage_journal_and_modules_commit
+from review_commits import JUMP_JOURNAL_TMP_PREFIX, stage_journal_and_modules_commit
 import workflow_config as wc
 
 
@@ -201,7 +201,7 @@ def inspect_jump(d, run_id, target_raw):
     )
 
     if target_kind == 'final':
-        net_code = d.git_paths('diff', '--name-only', '-z', part_base, head,
+        net_code = d.git_paths(*d.TREE_DIFF, '--name-only', '-z', part_base, head,
                                '--', '.', f':(exclude){code_log}', f':(exclude){mod_log}')
         require(bool(net_code),
                 'cannot jump to final-plan:review with no committed code changes since partition base')
@@ -438,7 +438,7 @@ def _resume_jump_prepare(d, intent):
     """Continue only our exact jump audit journal and modules-file update; never reset user edits."""
     d.require_branch()
     return stage_journal_and_modules_commit(
-        d, intent, intent_key='jump-commit', tmp_prefix='.execute-plan-jump-',
+        d, intent, intent_key='jump-commit', tmp_prefix=JUMP_JOURNAL_TMP_PREFIX,
         error='pending jump commit no longer matches; inspect the checkout',
         require_modules=False,
     )
@@ -595,28 +595,32 @@ def seed_jump(d, plan, rev, jump_id):
                 'recorded_at': record['created_at'],
                 'authorization': record['authorization'],
             }
-        d.store('partition', record['partition'])
-        d.store('completed', record['completed'])
-        d.store('skipped', skipped_map)
+        pre_writes = [('completed', record['completed']), ('skipped', skipped_map)]
         if record.get('has_modules_state') and updated_modules_state is not None:
-            d.store('modules-state', updated_modules_state)
-        d.store('jump', {
-            'jump_id': record['jump_id'],
-            'parent_run_id': record['parent_run_id'],
-            'root_run_id': record['root_run_id'],
-            'authorization': record['authorization'],
-            'target': record['target'],
-            'target_kind': record['target_kind'],
-            'target_scope': record['target_scope'],
-            'target_stage': record['target_stage'],
-            'skipped_modules': record['skipped_modules'],
-            'from_head': record['from_head'],
-            'jump_commit': jump_commit,
-            'original_limits': record['original_limits'],
-            'has_modules_state': record['has_modules_state'],
-            'prior_resolved_count': record['prior_resolved_count'],
-            **lr.inherited_route_fields(record),
-        })
+            pre_writes.append(('modules-state', updated_modules_state))
+        lr.publish_seeded_child(
+            d,
+            pre_partition_writes=pre_writes,
+            partition=record['partition'],
+            terminal_key='jump',
+            terminal_doc={
+                'jump_id': record['jump_id'],
+                'parent_run_id': record['parent_run_id'],
+                'root_run_id': record['root_run_id'],
+                'authorization': record['authorization'],
+                'target': record['target'],
+                'target_kind': record['target_kind'],
+                'target_scope': record['target_scope'],
+                'target_stage': record['target_stage'],
+                'skipped_modules': record['skipped_modules'],
+                'from_head': record['from_head'],
+                'jump_commit': jump_commit,
+                'original_limits': record['original_limits'],
+                'has_modules_state': record['has_modules_state'],
+                'prior_resolved_count': record['prior_resolved_count'],
+                **lr.inherited_route_fields(record),
+            },
+        )
     return str(plan)
 
 

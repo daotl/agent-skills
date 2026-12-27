@@ -7,55 +7,62 @@ from pathlib import Path
 import stat
 import subprocess
 
-from acceptance_cli import GIT_OVERRIDES, absolute, require, validate_run_uuid
+from acceptance_cli import GIT_OVERRIDES, REV_RE, absolute, require, validate_run_uuid
 import linked_run as lr
+import recovery_policy as rp
 
 
+_RECONCILE_STAGES = frozenset({
+    'start_reconcile', 'resume_reconcile', 'impl_reconcile_method',
+    'impl_reconcile', 'impl_reconcile_verified', 'impl_done',
+})
 _SIMPLIFY_STAGES = frozenset({'simplify', 'simplify_verified', 'simplify_method', 'simplify_route',
                               'simplify_skipped', 'reuse_impl_verified'})
 _MODULE_RESUME_STAGES = frozenset({
-    'impl_verified', *_SIMPLIFY_STAGES,
-    'implement', 'verified', 'fix_code', 'fix_verified', 'code_commit', 'code_action', 'code_receipt',
+    'impl_verified', *_RECONCILE_STAGES, *_SIMPLIFY_STAGES,
+    'implement', 'verified', 'fix_code', 'fix_verified', 'code_review', 'code_commit', 'code_action', 'code_receipt',
 })
 _FIX_RESUME_STAGES = frozenset({
-    'fix_code', 'fix_verified', 'code_commit', 'code_action', 'code_receipt',
+    'fix_code', 'fix_verified', 'code_review', 'code_commit', 'code_action', 'code_receipt',
 })
 
 _STAGE_COMPATIBILITY = {
     'implement': frozenset({'implement', 'verified', 'impl_verified'}),
     'impl_verified': frozenset({'implement', 'impl_verified'}),
+    **{leaf: _RECONCILE_STAGES | frozenset({'implement', 'impl_verified'}) for leaf in _RECONCILE_STAGES},
     **{leaf: _SIMPLIFY_STAGES for leaf in _SIMPLIFY_STAGES},
     'verified': frozenset({'implement', 'verified'}),
+    'module': _MODULE_RESUME_STAGES,
     'implementation_route': _MODULE_RESUME_STAGES,
     'reuse_verified': _MODULE_RESUME_STAGES,
     'fix_code': frozenset({'fix_code', 'fix_verified'}),
-    'fix_verified': frozenset({'fix_code', 'fix_verified'}),
+    'fix_verified': frozenset({'fix_code', 'fix_verified', 'code_review', 'code_receipt'}),
     'code_route': _FIX_RESUME_STAGES,
+    'review_method': _FIX_RESUME_STAGES,
     'fix_method': _FIX_RESUME_STAGES,
-    'code_commit': frozenset({'code_commit', 'verified', 'fix_code', 'fix_verified'}),
-    'code_action': frozenset({'code_action', 'code_commit', 'verified', 'fix_code', 'fix_verified'}),
+    'code_receipt': frozenset({'code_review', 'code_receipt'}),
+    'code_commit': frozenset({'code_commit', 'verified', 'fix_code', 'fix_verified', 'code_review', 'code_receipt'}),
+    'code_action': frozenset({'code_action', 'code_commit', 'verified', 'fix_code', 'fix_verified', 'code_review', 'code_receipt'}),
     'final_scope': _FIX_RESUME_STAGES | frozenset({'final_review'}),
-    'size_modules': frozenset({'size_modules', 'partition'}),
-    'partition': frozenset({'size_modules', 'partition'}),
-    'sizing_base': frozenset({'size_modules', 'partition'}),
+    'plan_route': frozenset({'plan_review', 'plan_receipt', 'plan_commit'}),
+    'plan_method': frozenset({'plan_review', 'plan_receipt'}),
+    'plan_receipt': frozenset({'plan_review', 'plan_receipt'}),
+    **dict.fromkeys(('size_modules', 'partition', 'sizing_base', 'sizing_route', 'sizing_context'),
+                    frozenset({'size_modules', 'partition'})),
 }
 
 _DRIVER_BLOCKER_GATED_LEAVES = frozenset({
-    'impl_verified', 'reuse_impl_verified', 'simplify_route', 'simplify_method', 'simplify_skipped', 'simplify_verified',
-    'verified', 'fix_verified', 'implementation_route', 'reuse_verified',
-    'code_route', 'fix_method', 'final_scope', 'sizing_base', 'partition',
-    'plan_receipt', 'code_receipt',
+    'impl_verified', 'start_reconcile', 'resume_reconcile', 'impl_reconcile_method', 'impl_reconcile_verified', 'impl_done',
+    'reuse_impl_verified', 'simplify_route', 'simplify_method', 'simplify_skipped', 'simplify_verified',
+    'verified', 'fix_verified', 'module', 'implementation_route', 'reuse_verified',
+    'code_route', 'review_method', 'fix_method', 'final_scope', 'sizing_base', 'sizing_route', 'sizing_context', 'partition',
+    'plan_route', 'plan_method', 'plan_receipt', 'code_receipt',
 })
-_AGENT_BLOCKER_LEAVES = frozenset({'simplify', 'implement', 'fix_code', 'size_modules'})
+_AGENT_BLOCKER_LEAVES = frozenset({'plan_review', 'simplify', 'implement', 'impl_reconcile', 'fix_code', 'code_review', 'size_modules'})
 
-_PLAN_RECOVERY_LEAVES = frozenset({'plan_receipt', 'plan_sha', 'plan_method', 'plan_commit'})
-_CODE_RECOVERY_LEAVES = frozenset({
-    'code_receipt', 'code_sha', 'review_method', 'implementation_route',
-    'reuse_verified', 'verified', 'impl_verified', 'code_action', 'code_commit', 'code_route',
-    'fix_sha', 'fix_context', 'resume_fix', 'start_fix', 'fix_method', 'final_scope',
-})
-
-_ACTIVE_STATUSES = frozenset({'running', 'pending', 'queued'})
+_PLAN_RECOVERY_LEAVES = rp.PLAN_RECOVERY_LEAVES
+_CODE_RECOVERY_LEAVES = rp.CODE_RECOVERY_LEAVES
+_ACTIVE_STATUSES = rp.ACTIVE_STATUSES
 _ERROR_MAX_CHARS = 1200
 _SUMMARY_STR_MAX_CHARS = 600
 _SUMMARY_LIST_MAX_ITEMS = 50
@@ -97,21 +104,8 @@ def _as_list(value):
     return value if isinstance(value, list) else []
 
 
-def _leaf_node(node_id):
-    if not isinstance(node_id, str) or not node_id.strip():
-        return None
-    return node_id.rsplit('.', 1)[-1]
-
-
-def _stage_namespace(node_id):
-    if not isinstance(node_id, str) or not node_id.strip():
-        return None
-    if '.' not in node_id:
-        return 'final_review' if node_id == 'final_scope' else None
-    ns = node_id.split('.', 1)[0]
-    if ns == 'continued_module_review':
-        return 'modules'
-    return ns
+_leaf_node = rp.leaf_node
+_stage_namespace = rp.stage_namespace
 
 
 def _nonempty_strings(items, *, max_items=None, max_chars=None):
@@ -162,33 +156,57 @@ def _bound_value(value, *, depth=0):
     return _trim_text(str(value), _SUMMARY_STR_MAX_CHARS)
 
 
-def _read_branch(working_path):
-    """Return (branch_or_None, worktree_missing_bool) without acquiring optional Git locks."""
+def _read_worktree_ref(working_path):
+    """Return (branch_or_None, head_sha_or_None, worktree_missing_bool) without acquiring optional Git locks."""
     if not isinstance(working_path, str) or not working_path.strip():
-        return None, True
+        return None, None, True
     path = Path(working_path)
     if not path.is_absolute():
-        return None, True
+        return None, None, True
     try:
         if path.is_symlink() or not path.is_dir():
-            return None, True
+            return None, None, True
         resolved = path.resolve()
         top = subprocess.run(
             ['git', '--no-optional-locks', '-C', str(resolved), 'rev-parse', '--path-format=absolute', '--show-toplevel'],
             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
         )
         if top.returncode != 0 or Path(top.stdout.rstrip('\n')).resolve() != resolved:
-            return None, True
+            return None, None, True
         res = subprocess.run(
             ['git', '--no-optional-locks', '-C', str(resolved), 'rev-parse', '--abbrev-ref', 'HEAD'],
             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
         )
+        head_res = subprocess.run(
+            ['git', '--no-optional-locks', '-C', str(resolved), 'rev-parse', 'HEAD'],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
+        )
     except (OSError, subprocess.SubprocessError):
-        return None, True
+        return None, None, True
     if res.returncode != 0:
-        return None, True
+        return None, None, True
     branch = res.stdout.strip()
-    return (branch or None), False
+    head_raw = head_res.stdout.strip() if head_res.returncode == 0 else ''
+    head_sha = head_raw if REV_RE.fullmatch(head_raw) else None
+    return (branch or None), head_sha, False
+
+
+def _read_branch(working_path):
+    """Return (branch_or_None, worktree_missing_bool) without acquiring optional Git locks."""
+    branch, _, missing = _read_worktree_ref(working_path)
+    return branch, missing
+
+
+def _artifact_exists(dir_fd, filename):
+    if dir_fd is None:
+        return False
+    try:
+        os.lstat(filename, dir_fd=dir_fd)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 def _open_artifacts_dir_fd(run_id, run, record):
@@ -360,6 +378,16 @@ def recovery_applies(stuck_node, node_error, recovery):
     return _has_recovery_error_marker(node_error)
 
 
+cooccurring_recovery_applies = rp.cooccurring_recovery_applies
+_cooccurring_recovery_applies = rp.cooccurring_recovery_applies
+review_blocker_allows_direct_switch = rp.review_blocker_allows_direct_switch
+_active_rework_fix_applies = rp.active_rework_fix_applies
+_PLAN_RECEIPT_STAGES = rp.PLAN_RECEIPT_STAGES
+_PLAN_REVIEW_STAGES = rp.PLAN_REVIEW_STAGES
+_CODE_RECEIPT_STAGES = rp.CODE_RECEIPT_STAGES
+_CODE_REVIEW_STAGES = rp.CODE_REVIEW_STAGES
+
+
 def stage_blocker_applies(stuck_node, node_error, active, current_scope=None):
     if not isinstance(active, dict):
         return False
@@ -392,6 +420,9 @@ def stage_blocker_applies(stuck_node, node_error, active, current_scope=None):
             if blocker_module in ('partition', 'plan', 'final-plan'):
                 return False
             if isinstance(current_scope, str) and current_scope.strip() and blocker_module != current_scope:
+                return False
+        elif stuck_ns == 'review_plan':
+            if blocker_module != 'plan':
                 return False
 
     # Driver-gated bash nodes always embed diagnostics=<path> or execute-plan-stage-blocker.json
@@ -457,14 +488,22 @@ def _stage_blocker_summary(active):
 
 
 def _attention_recovery_options(run_id, status, attention):
-    kind = attention.get('kind') if isinstance(attention, dict) else None
-    if kind == 'usage_limit':
+    plan = rp.evaluate_attention_plan(status, attention)
+    if plan.kind == 'usage_limit':
+        prefix = (
+            f'first pause or stop the active run (e.g. `archon workflow pause {run_id}` or `archon workflow cancel {run_id}`), then '
+            if plan.switch_eligibility == 'after_pause' else ''
+        )
         return [
-            f'Run `{run_id}` hit a provider usage limit while `{status}`. Check `resumeAt` in `archon workflow attention {run_id}` and wait/resume once quota resets (re-attaching a listener if detached).',
-            f'Or, with explicit human authorization, preview and execute a provider/model switch for remaining work using `switch-context --run {run_id} --provider <provider> --model <model> --effort <effort> --scope remaining` followed by `switch-provider --run {run_id} --context <token> ...` (then attach `watch-run` to the new child run-id).',
+            f'Run `{run_id}` hit a provider usage limit while `{plan.status}`. Check `resumeAt` in `archon workflow attention {run_id}` and wait/resume once quota resets (re-attaching a listener if detached).',
+            (
+                f'Or, with explicit human authorization, {prefix}preview and execute a provider/model switch for remaining work using '
+                f'`switch-context --run {run_id} --provider <provider> --model <model> --effort <effort> --scope remaining` '
+                f'followed by `switch-provider --run {run_id} --context <token> ...` (then attach `watch-run` to the new child run-id).'
+            ),
         ]
     return [
-        f'Run `{run_id}` needs attention (`{kind or "unknown"}`) while `{status}`. Inspect `archon workflow attention {run_id}` / `archon workflow logs {run_id}` and resolve (for example `archon workflow answer {run_id}`, `archon workflow respond {run_id}`, or `archon workflow end-turn {run_id}`) before re-attaching a listener.',
+        f'Run `{run_id}` needs attention (`{plan.kind}`) while `{plan.status}`. Inspect `archon workflow attention {run_id}` / `archon workflow logs {run_id}` and resolve (for example `archon workflow answer {run_id}`, `archon workflow respond {run_id}`, or `archon workflow end-turn {run_id}`) before re-attaching a listener.',
     ]
 
 
@@ -476,121 +515,357 @@ def _is_quota_failure(node_error, *, recovery_active=None, stage_blocker_active=
     )
 
 
-def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
-                              recovery_active, stage_blocker_active, has_decisions):
-    leaf = _leaf_node(stuck_node)
-    is_quota = _is_quota_failure(
-        node_error,
-        recovery_active=recovery_active,
-        stage_blocker_active=stage_blocker_active,
+def _render_switch_followup(plan, switch_cmd, reason_phrase):
+    target = 'plan_review' if plan.kind == 'plan' else 'review'
+    tail = switch_cmd[0].lower() + switch_cmd[1:]
+    if plan.switch_eligibility == 'after_resume_stage':
+        return f'Or, after running `resume-stage --from {target}` to {reason_phrase}, {tail}'
+    if plan.switch_eligibility == 'after_supply_review':
+        return f'Or, after supplying a fresh complete report via `recovery-context` + `supply-review` to {reason_phrase}, {tail}'
+    if plan.switch_eligibility == 'after_supply_and_resume':
+        return (
+            f'Or, after supplying a fresh complete report via `recovery-context` + `supply-review` and running '
+            f'`resume-stage --from {target}` to {reason_phrase}, {tail}'
+        )
+    return None
+
+
+def _render_plan_recovery(run_id, stuck_node, plan, switch_cmd, resume_opt):
+    accept_opt = (
+        'Or, with explicit human authorization to accept the draft and risks, run acceptance-context + accept-plan (do not run `resume-stage` after `accept-plan`).'
+        if plan.accept_plan_allowed else None
     )
-    quota_switch_opt = (
+    accept_clause = ' (or acceptance-context + accept-plan with explicit human authorization)' if plan.accept_plan_allowed else ''
+    if plan.stale_replacement:
+        tail = ' or running acceptance-context' if plan.accept_plan_allowed else ''
+        step = f'The replacement is stale. Capture a new recovery-context token and supply a fresh complete report via supply-review before resuming{tail}.'
+        if plan.has_decisions:
+            step += ' Ask the human the exact pending questions in decisions and record each answer in the plan draft as `Decision: <question> => <chosen behavior>` before repeating the review.'
+        if plan.blocker_needs_resume:
+            step += (
+                ' Then run `resume-stage --from plan_review --note "<decision>"` to clear the pending stage blocker.'
+                if plan.has_decisions else ' Then run `resume-stage --from plan_review` to clear the pending stage blocker.'
+            )
+        opts = [step, resume_opt]
+        if plan.switch_eligibility == 'direct':
+            opts.insert(0, switch_cmd)
+        elif plan.switch_eligibility == 'forbidden_dirty_plan':
+            opts.insert(0, 'The plan worktree has uncommitted plan draft changes; inspect/reconcile the draft before switching provider.')
+        else:
+            phrase = 'clear the pending stage blocker' if plan.blocker_needs_resume else 'resolve the stopped recovery review'
+            followup = _render_switch_followup(plan, switch_cmd, phrase)
+            if followup:
+                opts.insert(-1, followup)
+        return opts
+
+    if plan.has_decisions:
+        if plan.blocker_needs_resume:
+            opts = ['Ask the human the exact pending questions in decisions, record each answer in the plan draft as `Decision: <question> => <chosen behavior>`, run recovery-context + supply-review, then run `resume-stage --from plan_review --note "<decision>"` to clear the pending stage blocker.']
+            if plan.accept_plan_allowed:
+                if plan.has_valid_replacement:
+                    opts.append('Or, after recording each pending answer in the plan draft as `Decision: <question> => <chosen behavior>`, refresh the supplied replacement via recovery-context + supply-review, and with explicit human authorization to accept the draft and risks, run acceptance-context + accept-plan (do not run `resume-stage` after `accept-plan`; workflow resume clears the plan blocker and commits the acceptance).')
+                else:
+                    opts.append('Or, after recording each pending answer in the plan draft as `Decision: <question> => <chosen behavior>` and with explicit human authorization to accept the draft and risks, run acceptance-context + accept-plan (do not run `resume-stage` after `accept-plan`; workflow resume clears the plan blocker and commits the acceptance).')
+            return [*opts, resume_opt]
+        if plan.has_valid_replacement and plan.accept_plan_allowed:
+            return [
+                'Ask the human the exact pending questions in decisions, record each answer in the plan draft as `Decision: <question> => <chosen behavior>`, then run recovery-context + supply-review (and, if accepting the draft and risks with explicit human authorization instead of resuming review, run acceptance-context + accept-plan after refreshing the supplied replacement).',
+                resume_opt,
+            ]
+        return [f'Ask the human the exact pending questions in decisions, record each answer in the plan draft as `Decision: <question> => <chosen behavior>`, then run recovery-context + supply-review{accept_clause}.', resume_opt]
+
+    if plan.blocker_has_instructions or plan.non_receipt_blocker_needs_resume:
+        phrase = 'carry forward the recorded decision and clear the stage blocker' if plan.blocker_has_instructions else 'clear the pending stage blocker'
+        primary = (
+            f'A replacement review is already recorded; run `resume-stage --from plan_review` to {phrase}.'
+            if plan.has_valid_replacement else
+            f'Inspect execute-plan-recovery.json, resolve prerequisites/missing review coverage, run recovery-context + supply-review, then run `resume-stage --from plan_review` to {phrase}.'
+        )
+        opts = [primary] + ([accept_opt] if accept_opt else []) + [resume_opt]
+        if plan.switch_eligibility == 'direct':
+            opts.insert(0, switch_cmd)
+        elif plan.switch_eligibility == 'forbidden_dirty_plan':
+            opts.insert(
+                0,
+                'Provider quota appears exhausted with uncommitted plan draft changes; inspect/reconcile the draft before switching provider (do not discard work or blindly retry the exhausted subscription).',
+            )
+        else:
+            followup = _render_switch_followup(plan, switch_cmd, phrase)
+            if followup:
+                opts.insert(-1, followup)
+        return opts
+
+    if plan.is_quota:
+        if plan.switch_eligibility == 'direct':
+            return [
+                f'Provider quota appears exhausted during blocked plan review at `{stuck_node or "unknown"}`. Do not blindly retry the exhausted subscription or switch models without authorization.',
+                switch_cmd,
+                f'Or once quota resets / alternative review evidence is gathered, inspect execute-plan-recovery.json and run recovery-context + supply-review{accept_clause}.',
+            ]
+        if plan.blocker_dirty:
+            return [
+                f'Provider quota appears exhausted during blocked plan review at `{stuck_node or "unknown"}` with uncommitted plan draft changes. Inspect/reconcile the draft before switching provider (do not discard work or blindly retry the exhausted subscription).',
+                f'Once quota resets / alternative review evidence is gathered, inspect execute-plan-recovery.json and run recovery-context + supply-review{accept_clause}.',
+            ]
+        followup = _render_switch_followup(plan, switch_cmd, 'clear the pending stage blocker')
+        return [
+            f'Provider quota appears exhausted during blocked plan review at `{stuck_node or "unknown"}`. Do not blindly retry the exhausted subscription or switch models without authorization.',
+            f'Once quota resets / alternative review evidence is gathered, inspect execute-plan-recovery.json and run recovery-context + supply-review{accept_clause}.',
+            *([followup] if followup else []),
+        ]
+
+    return [
+        f'Inspect execute-plan-recovery.json, resolve prerequisites/missing review coverage, run recovery-context + supply-review{accept_clause}.',
+        resume_opt,
+    ]
+
+
+def _render_code_recovery(run_id, stuck_node, plan, switch_cmd, resume_opt):
+    clean_prefix = (
+        'The reviewed code worktree is dirty; inspect and clean unexpected edits first (code review must run on a clean checkout).'
+        if plan.blocker_dirty else 'Keep the reviewed code worktree clean/read-only.'
+    )
+    stale_notice = (
+        'The replacement is stale. Capture a new recovery-context token. For the CE adapter run '
+        'fresh-review-artifacts <token>, then recapture the token before review. Otherwise repeat the '
+        'configured review. Use supply-review with the new complete report.'
+    )
+    if plan.has_decisions:
+        if plan.blocker_needs_resume:
+            return [
+                f'{clean_prefix} Ask the human the exact pending questions in decisions, run recovery-context + supply-review to resolve the blocked review receipt, AND run `resume-stage --from review --note "<decision>"` to record the decision and clear the stage blocker.',
+                resume_opt,
+            ]
+        return [
+            f'{clean_prefix} Ask the human the exact pending questions in decisions, record any required code changes as findings in a fresh complete recovery review (never editing code or the approved plan during code review), then run recovery-context + supply-review.',
+            resume_opt,
+        ]
+
+    def _recorded_replacement_msg(phrase):
+        if plan.blocker_verification_failed:
+            return (
+                f'A replacement review is already recorded, but verification failed: restore the environment and run '
+                f'`resume-stage --from review` to {phrase} for transient check failures, or capture '
+                f'`recovery-context` and run `supply-review` with a findings report (then `resume-stage --from review`) '
+                f'so code review routes the defect to fix_code.'
+            )
+        return f'A replacement review is already recorded; run `resume-stage --from review` to {phrase}.'
+
+    if plan.blocker_has_instructions:
+        phrase = 'carry forward the recorded decision and clear the stage blocker'
+        if plan.stale_replacement:
+            primary = f'{clean_prefix} {stale_notice} Then run `resume-stage --from review` to {phrase}.'
+        elif plan.has_valid_replacement:
+            primary = f'{clean_prefix} {_recorded_replacement_msg(phrase)}'
+        else:
+            primary = f'{clean_prefix} Inspect execute-plan-recovery.json, run recovery-context + supply-review, then run `resume-stage --from review` to {phrase}.'
+        if plan.switch_eligibility == 'after_clean_worktree':
+            hdr = (
+                f'Provider quota appears exhausted during blocked review at `{stuck_node or "unknown"}`. '
+                'Do not blindly retry the exhausted subscription or switch models without authorization.'
+            )
+            return [
+                hdr,
+                primary,
+                f'Once the worktree is clean and `resume-stage --from review` has cleared the stage blocker, either resume with `archon workflow resume {run_id}` once quota resets or, with explicit human authorization, switch provider via `switch-context` + `switch-provider`.',
+            ]
+        opts = [primary, resume_opt]
+        if plan.switch_eligibility == 'direct':
+            opts.insert(0, switch_cmd)
+        else:
+            followup = _render_switch_followup(plan, switch_cmd, phrase)
+            if followup:
+                opts.insert(-1, followup)
+        return opts
+
+    if plan.is_quota:
+        hdr = (
+            f'Provider quota appears exhausted during blocked review at `{stuck_node or "unknown"}`. '
+            'Do not blindly retry the exhausted subscription or switch models without authorization.'
+        )
+        if plan.switch_eligibility == 'after_clean_worktree':
+            if plan.stale_replacement:
+                tail = ' Then, once clean, run `resume-stage --from review` to clear the pending stage blocker.' if plan.non_receipt_blocker_needs_resume else ''
+                detail = f'{clean_prefix} {stale_notice}{tail}'
+            else:
+                detail = f'{clean_prefix} Once clean, run `resume-stage --from review` (after `recovery-context` + `supply-review` if no valid replacement exists) before resuming or switching provider.'
+            return [hdr, detail]
+        if plan.switch_eligibility == 'direct':
+            if plan.stale_replacement:
+                fb = f'Or once quota resets / alternative review evidence is gathered: {stale_notice}'
+                if plan.non_receipt_blocker_needs_resume:
+                    fb += ' Then run `resume-stage --from review` to clear the pending stage blocker.'
+            elif plan.non_receipt_blocker_needs_resume:
+                fb = (
+                    f'Or once quota resets, a replacement review is already recorded; run `resume-stage --from review` to clear the pending stage blocker and resume with `archon workflow resume {run_id}`.'
+                    if plan.has_valid_replacement else
+                    'Or once quota resets / alternative review evidence is gathered, inspect execute-plan-recovery.json, run recovery-context + supply-review, then run `resume-stage --from review` to clear the pending stage blocker.'
+                )
+            else:
+                fb = 'Or once quota resets / alternative review evidence is gathered, inspect execute-plan-recovery.json and run recovery-context + supply-review.'
+            return [hdr, switch_cmd, fb]
+        phrase = 'clear the pending stage blocker' if plan.blocker_needs_resume else 'resolve the stopped recovery review'
+        if plan.stale_replacement:
+            primary = f'{stale_notice} Then run `resume-stage --from review` to clear the pending stage blocker.' if plan.blocker_needs_resume else stale_notice
+        elif plan.has_valid_replacement:
+            primary = _recorded_replacement_msg('clear the pending stage blocker before resuming')
+        else:
+            primary = 'Once quota resets or alternative review evidence is gathered, inspect execute-plan-recovery.json, run recovery-context + supply-review, then run `resume-stage --from review` to clear the pending stage blocker.'
+        followup = _render_switch_followup(plan, switch_cmd, phrase)
+        return [hdr, primary, *([followup] if followup else [])]
+
+    if plan.non_receipt_blocker_needs_resume and plan.has_valid_replacement:
+        return [
+            f'{clean_prefix} {_recorded_replacement_msg("clear the pending stage blocker before resuming")}',
+            resume_opt,
+        ]
+    if plan.has_valid_replacement:
+        return [
+            f'{clean_prefix} A replacement review is already recorded; resume the run to apply it.',
+            resume_opt,
+        ]
+
+    if plan.stale_replacement:
+        opts = [stale_notice]
+    elif plan.ce_artifact_action == 'resume_artifacts':
+        opts = [
+            'Resolve prerequisites, then use recovery-context and resume-review-artifacts <token> for CE to verify retained evidence and recover only missing reviewers. Use supply-review only with a complete report.',
+            f'Resume the same run with `archon workflow resume {run_id}` after the replacement passes.',
+        ]
+    elif plan.ce_artifact_action == 'fresh_ce_run':
+        opts = ['Capture the current recovery-context token. Finish the fresh CE review; use record-review-failure for another delivery failure or supply-review for a complete report.']
+    elif plan.ce_artifact_action == 'fresh_artifacts':
+        opts = ['Resolve prerequisites and capture a recovery-context token. For CE run fresh-review-artifacts <token>, then recapture the token before review. Otherwise repeat the configured review. Use supply-review only with a complete report.']
+    else:
+        opts = ['Inspect execute-plan-recovery.json, resolve prerequisites/missing review coverage, run recovery-context + supply-review.', resume_opt]
+
+    if plan.blocker_dirty:
+        opts[0] = f'{clean_prefix} {opts[0]}'
+
+    if plan.non_receipt_blocker_needs_resume:
+        note = 'After `supply-review`, also run `resume-stage --from review` to clear the pending stage blocker before resuming.'
+        if opts[-1].startswith('Resume the same run with `archon workflow resume'):
+            return [*opts[:-1], note, opts[-1]]
+        return [*opts, note]
+    return opts
+
+
+def _render_recovery_plan(run_id, stuck_node, plan):
+    switch_cmd = (
         f'With explicit human authorization, run `switch-context --run {run_id} '
         '--provider <provider> --model <model> --effort <effort> --scope remaining` and '
         f'`switch-provider --run {run_id} --context <token> ...` (then attach `watch-run` to the new child run-id).'
     )
+    resume_opt = f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.'
+    node = stuck_node or 'unknown'
 
-    if recovery_active is not None:
-        kind = recovery_active.get('kind')
-        if kind == 'plan':
-            if has_decisions:
-                return [
-                    'Ask the human the exact pending questions in decisions, record each answer in the plan draft as `Decision: <question> => <chosen behavior>`, then run recovery-context + supply-review (or acceptance-context + accept-plan with explicit human authorization).',
-                    f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+    if plan.pending_commit_state in ('prepared_replay', 'hook_or_drift'):
+        if plan.pending_commit_state == 'prepared_replay':
+            if plan.is_quota:
+                opts = [
+                    f'Provider quota appears exhausted at `{node}` while a prepared commit intent is pending. Preserve the index and journals without cleaning/discarding edits or running `resume-stage` or switching provider (provider switching is forbidden while a commit intent is pending).',
+                    f'Replay the prepared commit directly with `archon workflow resume {run_id}` (and inspect `stage-status` afterwards before considering any provider switch).',
                 ]
-            if is_quota:
-                return [
-                    f'Provider quota appears exhausted during blocked plan review at `{stuck_node or "unknown"}`. Do not blindly retry the exhausted subscription or switch models without authorization.',
-                    quota_switch_opt,
-                    'Or once quota resets / alternative review evidence is gathered, inspect execute-plan-recovery.json and run recovery-context + supply-review (or acceptance-context + accept-plan with explicit human authorization).',
+            else:
+                opts = [
+                    f'A prepared commit intent is pending at `{node}`. Preserve the index and journals without cleaning/discarding edits or running `resume-stage`.',
+                    f'Replay the prepared commit directly with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
                 ]
-            return [
-                'Inspect execute-plan-recovery.json, resolve prerequisites/missing review coverage, run recovery-context + supply-review (or acceptance-context + accept-plan if the human explicitly accepts the draft and risks).',
-                f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
-            ]
-        if has_decisions:
-            return [
-                'Ask the human the exact pending questions in decisions, apply any required changes, then run recovery-context + supply-review.',
-                f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
-            ]
-        if kind == 'code' and not is_quota and 'review inputs changed; repeat recovery review' in node_error:
-            return [
-                'The replacement is stale. Capture a new recovery-context token. For the CE adapter run '
-                'fresh-review-artifacts <token>, then recapture the token before review. Otherwise repeat the '
-                'configured review. Use supply-review with the new complete report.',
-            ]
-        if kind == 'code' and not is_quota and recovery_active.get('ce_artifacts') and not recovery_active.get('patch_repair'):
-            return [
-                'Resolve prerequisites, then use recovery-context and resume-review-artifacts <token> for CE to '
-                'verify retained evidence and recover only missing reviewers. Use supply-review only with a complete report.',
-                f'Resume the same run with `archon workflow resume {run_id}` after the replacement passes.',
-            ]
-        if kind == 'code' and not is_quota:
-            if recovery_active.get('fresh_ce_run'):
-                return [
-                    'Capture the current recovery-context token. Finish the fresh CE review; use '
-                    'record-review-failure for another delivery failure or supply-review for a complete report.',
+        else:
+            if plan.is_quota:
+                opts = [
+                    f'Provider quota appears exhausted at `{node}` while a pending/hook-uncertain or drifted commit intent is present. Preserve the index and journals without cleaning/discarding edits or running `resume-stage` or switching provider (provider switching is forbidden while a commit intent is pending).',
+                    f'Inspect `git status` and `stage-status` and follow the recorded unblock_condition to resolve the pending commit outcome before resuming `{run_id}` or switching provider.',
                 ]
-            report = recovery_active.get('report')
-            if recovery_active.get('patch_repair') or (isinstance(report, dict) and report.get('artifact_failure')):
-                return [
-                    'Resolve prerequisites and capture a recovery-context token. For CE run fresh-review-artifacts '
-                    '<token>, then recapture the token before review. Otherwise repeat the configured review. '
-                    'Use supply-review only with a complete report.',
+            else:
+                opts = [
+                    f'A pending/hook-uncertain or drifted commit intent is present at `{node}`. Preserve the index and journals without cleaning/discarding edits or running `resume-stage`.',
+                    f'Inspect `git status` and `stage-status` and follow the recorded unblock_condition before resuming `{run_id}` with `archon workflow resume {run_id}`.',
                 ]
-        if is_quota:
-            return [
-                f'Provider quota appears exhausted during blocked review at `{stuck_node or "unknown"}`. Do not blindly retry the exhausted subscription or switch models without authorization.',
-                quota_switch_opt,
-                'Or once quota resets / alternative review evidence is gathered, inspect execute-plan-recovery.json and run recovery-context + supply-review.',
-            ]
-        return [
-            'Inspect execute-plan-recovery.json, resolve prerequisites/missing review coverage, run recovery-context + supply-review.',
-            f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
-        ]
+        if plan.has_decisions:
+            opts.append('After resolving the pending commit intent, ask the human the exact pending questions in decisions.')
+        return opts
 
-    if stage_blocker_active is not None:
-        if has_decisions:
+    if plan.mode == 'plan_recovery':
+        return _render_plan_recovery(run_id, stuck_node, plan, switch_cmd, resume_opt)
+    if plan.mode == 'code_recovery':
+        return _render_code_recovery(run_id, stuck_node, plan, switch_cmd, resume_opt)
+    if plan.mode == 'stage_blocker':
+        if plan.has_decisions:
+            if plan.blocker_readonly_dirty:
+                return ['Inspect and clean/restore unexpected edits in the read-only worktree first (via `stage-status`), ask the human the exact questions in decisions, then run `resume-stage --note "<decision>"`.', resume_opt]
+            return ['Inspect the worktree with `stage-status`, ask the human the exact questions in decisions, then run `resume-stage --note "<decision>"`.', resume_opt]
+        if plan.is_quota:
+            if plan.switch_eligibility == 'forbidden_rework':
+                return [
+                    f'Provider quota appears exhausted during an active authorized rework fix at `{node}`. Active rework authorization (`rework_by`) cannot transfer to another run via `switch-context`; finish the fix in this run once quota resets.',
+                    f'Inspect the stopped worktree with `stage-status`, run `resume-stage --from fix` if required, then resume `{run_id}` with `archon workflow resume {run_id}` (do not discard work or blindly retry while quota is exhausted).',
+                ]
+            if plan.switch_eligibility == 'forbidden_dirty_plan':
+                return [
+                    f'Provider quota appears exhausted at `{node}` with uncommitted plan draft changes. Inspect the draft with `stage-status` (do not discard work or blindly retry the exhausted subscription): either clean/reconcile the draft and run `resume-stage --from plan_review` (if required) before switching provider, or with explicit human authorization run `acceptance-context` + `accept-plan` and then resume the parent run once (`archon workflow resume {run_id}`) to commit `accepted_by_human` before switching provider at sizing.',
+                    f'Or once quota resets, inspect with `stage-status`, run `resume-stage --from plan_review`, and resume with `archon workflow resume {run_id}`.',
+                ]
+            if plan.switch_eligibility == 'after_clean_worktree':
+                if plan.resume_target == 'size_modules':
+                    return [
+                        f'Provider quota appears exhausted at `{node}` with a dirty sizing checkout. Inspect and clean/restore unexpected edits in the worktree first (sizing must run on a clean checkout).',
+                        f'Once the worktree is clean, inspect with `stage-status` / run `resume-stage` and either resume with `archon workflow resume {run_id}` or, with explicit human authorization, switch provider via `switch-context` + `switch-provider`.',
+                    ]
+                return [
+                    f'Provider quota appears exhausted at `{node}` with a dirty read-only review checkout. Inspect and clean/restore unexpected edits in the worktree first (code review must run on a clean checkout).',
+                    f'Once the worktree is clean, inspect with `stage-status` / run `resume-stage --from review` (if required) and either resume with `archon workflow resume {run_id}` or, with explicit human authorization, switch provider via `switch-context` + `switch-provider`.',
+                ]
+            if plan.switch_eligibility == 'after_resume_stage':
+                return [
+                    f'Provider quota appears exhausted at `{node}`. Inspect the stopped worktree with `stage-status` and run `resume-stage` before switching provider (do not discard work or blindly retry the exhausted subscription).',
+                    switch_cmd,
+                ]
             return [
-                'Inspect the worktree with `stage-status`, ask the human the exact questions in decisions, then run `resume-stage --note "<decision>"`.',
-                f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
+                f'Provider quota appears exhausted at `{node}`. Inspect the stopped worktree with `stage-status` (and `resume-stage` if dirty/unverified) without discarding work or blindly retrying the exhausted subscription.',
+                switch_cmd,
             ]
-        if is_quota:
-            return [
-                f'Provider quota appears exhausted at `{stuck_node or "unknown"}`. Inspect the stopped worktree with `stage-status` (and `resume-stage` if dirty/unverified) without discarding work or blindly retrying the exhausted subscription.',
-                quota_switch_opt,
-            ]
-        return [
-            'Inspect the stopped worktree with `stage-status`, satisfy the recorded unblock_condition without discarding work, then run `resume-stage`.',
-            f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
-        ]
-
-    if stuck_node == 'review_plan.plan_result' and 'plan review exhausted:' in node_error:
-        return [
-            f'Run `acceptance-context --run {run_id}` and show the draft/risks to the human; if explicitly authorized, run `accept-plan --run {run_id} --context <token> ...`.',
-            f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
-        ]
-
-    is_review_exhaustion = (
-        leaf in ('review_code', 'final_review', 'continued_module_review')
-        and (failure_kind == 'max_iterations' or 'exceeded max iterations' in node_error.lower())
-    )
-    if is_review_exhaustion:
+        if plan.blocker_readonly_dirty:
+            return ['Inspect and clean/restore unexpected edits in the read-only worktree first (this stage requires a clean checkout), satisfy the recorded unblock_condition, then run `resume-stage`.', resume_opt]
+        return ['Inspect the stopped worktree with `stage-status`, satisfy the recorded unblock_condition without discarding work, then run `resume-stage`.', resume_opt]
+    if plan.mode == 'plan_exhausted':
+        return [f'Run `acceptance-context --run {run_id}` and show the draft/risks to the human; if explicitly authorized, run `accept-plan --run {run_id} --context <token> ...`.', resume_opt]
+    if plan.mode == 'review_exhausted':
         return [
             f'Code/final review exhausted its round budget; run `continue-review-context --run {run_id} --add-rounds <N>` and, once explicitly authorized, `continue-review` (then attach a listener to the new child run-id).',
-            f'Or inspect `git status` and the review journal before deciding next steps.',
+            'Or inspect `git status` and the review journal before deciding next steps.',
         ]
+    if plan.mode == 'bare_quota':
+        if plan.switch_eligibility == 'forbidden_rework':
+            return [
+                f'Provider quota appears exhausted during an active authorized rework fix at `{node}`. Active rework authorization (`rework_by`) cannot transfer to another run via `switch-context`; finish the fix in this run once quota resets.',
+                f'Once quota resets, inspect `git status` and resume `{run_id}` with `archon workflow resume {run_id}` (do not discard work or blindly retry while quota is exhausted).',
+            ]
+        return [f'Provider quota appears exhausted at `{node}`. Do not blindly retry the exhausted subscription or switch models without authorization.', switch_cmd]
+    return [f'Inspect `git status` and the failed node error at `{node}`; fix the technical/environment/hook issue without rolling back the draft.', resume_opt]
 
-    if is_quota:
-        return [
-            f'Provider quota appears exhausted at `{stuck_node or "unknown"}`. Do not blindly retry the exhausted subscription or switch models without authorization.',
-            quota_switch_opt,
-        ]
 
-    return [
-        f'Inspect `git status` and the failed node error at `{stuck_node or "unknown"}`; fix the technical/environment/hook issue without rolling back the draft.',
-        f'Resume the same run with `archon workflow resume {run_id}` and re-attach a completion listener if running in the background.',
-    ]
+def _failure_recovery_options(run_id, stuck_node, node_error, failure_kind, *,
+                              recovery_active, stage_blocker_active, has_decisions, decision_source=None,
+                              has_replacement=False, active_rework_fix=False, pending_commit_state=None):
+    plan = rp.evaluate_recovery_plan(rp.RecoveryInputs(
+        stuck_node=stuck_node,
+        node_error=node_error,
+        failure_kind=failure_kind,
+        is_quota=_is_quota_failure(
+            node_error,
+            recovery_active=recovery_active,
+            stage_blocker_active=stage_blocker_active,
+        ),
+        recovery_active=recovery_active,
+        stage_blocker_active=stage_blocker_active,
+        has_decisions=bool(has_decisions),
+        decision_source=decision_source,
+        has_replacement=bool(has_replacement),
+        active_rework_fix=bool(active_rework_fix),
+        pending_commit_state=pending_commit_state,
+    ))
+    return _render_recovery_plan(run_id, stuck_node, plan)
 
 
 def _check_switched_run_routing(run_id, run, switch_doc, *, logs_fn=None, logs_run_fn=None):
@@ -640,8 +915,41 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
     try:
         recovery = _read_artifact_json(dir_fd, 'execute-plan-recovery.json', artifact_errors)
         replacement = _read_artifact_json(dir_fd, 'execute-plan-replacement.json', artifact_errors)
+        replacement_exists = replacement is not None
+        if not replacement_exists and dir_fd is not None:
+            try:
+                os.lstat('execute-plan-replacement.json', dir_fd=dir_fd)
+                replacement_exists = True
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                artifact_errors.append(str(exc))
         stage_blocker_doc = _read_artifact_json(dir_fd, 'execute-plan-stage-blocker.json', artifact_errors)
+        stage_resume_doc = _read_artifact_json(dir_fd, 'execute-plan-stage-resume.json', artifact_errors)
         scope_doc = _read_artifact_json(dir_fd, 'execute-plan-scope.json', artifact_errors)
+        reconcile = {}
+        commit_intents = {}
+        partition_exists = False
+        jump_exists = False
+        acceptance_exists = False
+        acceptance_doc = None
+        if status == 'failed' and dir_fd is not None:
+            partition_exists = _artifact_exists(dir_fd, 'execute-plan-partition.json')
+            jump_exists = _artifact_exists(dir_fd, 'execute-plan-jump.json')
+            for intent_key in lr.COMMIT_INTENT_KEYS:
+                fname = f'execute-plan-{intent_key}.json'
+                exists = _artifact_exists(dir_fd, fname)
+                doc = _read_artifact_json(dir_fd, fname, artifact_errors) if exists else None
+                commit_intents[intent_key] = (exists, doc)
+            acceptance_exists = _artifact_exists(dir_fd, 'execute-plan-acceptance.json')
+            if acceptance_exists:
+                acceptance_doc = _read_artifact_json(dir_fd, 'execute-plan-acceptance.json', artifact_errors)
+            try:
+                os.lstat('execute-plan-impl-verified.json', dir_fd=dir_fd)
+            except FileNotFoundError:
+                reconcile = _as_dict(_read_artifact_json(dir_fd, 'execute-plan-impl-reconcile.json', artifact_errors))
+            except OSError as exc:
+                artifact_errors.append(str(exc))
         switch_doc = _read_artifact_json(dir_fd, 'execute-plan-switch.json', artifact_errors)
     finally:
         if dir_fd is not None:
@@ -657,7 +965,7 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         else None
     )
 
-    branch, worktree_missing = _read_branch(working_path)
+    branch, head_sha, worktree_missing = _read_worktree_ref(working_path)
     base_result = {
         'run_id': run_id,
         'workflow_name': run.get('workflow_name'),
@@ -799,6 +1107,20 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
 
     active_recovery = recovery if recovery_applies(stuck_node, node_error, recovery) else None
     active_blocker = stage_blocker_active if stage_blocker_applies(stuck_node, node_error, stage_blocker_active, current_scope=current_scope) else None
+    if active_recovery is None and _cooccurring_recovery_applies(stuck_node, recovery, active_blocker, current_scope):
+        active_recovery = recovery
+
+    # An interrupted blocker write may leave the decision only in the active reconciliation checkpoint.
+    attempt = _as_dict(reconcile.get('attempt_blocker'))
+    route_blocked = (_leaf_node(stuck_node) == 'implementation_route'
+                     and 'reconciliation blocked; run resume-stage --from impl_reconcile' in node_error)
+    if (not active_blocker and (_leaf_node(stuck_node) in _RECONCILE_STAGES or route_blocked)
+            and _stage_namespace(stuck_node) in (None, 'modules')
+            and current_scope and reconcile.get('scope') == current_scope
+            and scope_doc.get('base') and reconcile.get('base') == scope_doc['base']
+            and attempt.get('category') == 'human_decision_required'):
+        active_blocker = dict(attempt, stage='modules.impl_reconcile', module=current_scope,
+                              decision_questions=attempt.get('questions'))
 
     decisions = []
     decision_source = None
@@ -828,7 +1150,7 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
 
     if active_blocker is not None:
         base_result['technical_details']['stage_blocker'] = _stage_blocker_summary(active_blocker)
-        if not decisions and active_blocker.get('category') == 'human_decision_required':
+        if active_blocker.get('category') == 'human_decision_required':
             blocker_questions = _nonempty_strings(
                 active_blocker.get('decision_questions'),
                 max_items=_DECISION_MAX_ITEMS,
@@ -839,8 +1161,9 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
                 if isinstance(reason, str) and reason.strip():
                     blocker_questions = [_trim_text(reason, _DECISION_MAX_CHARS)]
             if blocker_questions:
-                decisions = blocker_questions
-                decision_source = 'stage_blocker'
+                decisions = list(dict.fromkeys([*decisions, *blocker_questions]))[:_DECISION_MAX_ITEMS]
+                if not decision_source:
+                    decision_source = 'stage_blocker'
 
     if decisions:
         base_result['notification_kind'] = 'human_decision_required'
@@ -850,6 +1173,29 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         base_result['notification_kind'] = 'technical_failure'
         base_result['decisions'] = []
 
+    sb_obs = active_blocker.get('observed_git') if isinstance(active_blocker, dict) else (
+        stage_blocker_active.get('observed_git') if isinstance(stage_blocker_active, dict) else None
+    )
+    sb_head = sb_obs.get('head') if isinstance(sb_obs, dict) and isinstance(sb_obs.get('head'), str) else None
+    effective_head = head_sha if (isinstance(head_sha, str) and REV_RE.fullmatch(head_sha)) else (
+        sb_head if (isinstance(sb_head, str) and REV_RE.fullmatch(sb_head)) else None
+    )
+    prepare_error_drifted = lr.is_prepared_commit_drift_error(node_error)
+    blocker_unknown_state = (
+        (isinstance(active_blocker, dict) and active_blocker.get('resume_from') == 'unknown_state')
+        or prepare_error_drifted
+    )
+    pending_commit_state = lr.classify_pending_commit_intent(
+        commit_intents, effective_head,
+        worktree_missing=worktree_missing,
+        partition_exists=partition_exists,
+        jump_exists=jump_exists,
+        blocker_unknown_state=blocker_unknown_state,
+        acceptance_pending=(acceptance_exists, acceptance_doc) if acceptance_exists else None,
+    )
+    if pending_commit_state is not None:
+        base_result['technical_details']['pending_commit_state'] = pending_commit_state
+
     base_result['recovery_options'] = _failure_recovery_options(
         run_id,
         stuck_node,
@@ -858,6 +1204,12 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
         recovery_active=active_recovery,
         stage_blocker_active=active_blocker,
         has_decisions=bool(decisions),
+        decision_source=decision_source,
+        has_replacement=replacement_exists,
+        active_rework_fix=_active_rework_fix_applies(
+            stuck_node, active_blocker, stage_resume_doc=stage_resume_doc, current_scope=current_scope,
+        ),
+        pending_commit_state=pending_commit_state,
     )
     return base_result
 

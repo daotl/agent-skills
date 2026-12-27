@@ -57,6 +57,46 @@ class AcceptanceContextTest(unittest.TestCase):
             d.init()
             self.assertFalse(d.file_for('plan-round').exists())
             self.assertEqual(d.load('acceptance')['execution'], 'direct-human')
+            # V2R31-1: read-only stage_status / pending_pre_partition_publication / acceptance_context MUST succeed
+            # without INPUTS_STARTUP (operator shell contract), while wrong INPUTS_STARTUP or missing/mismatched
+            # private git-dir startup records fail closed!
+            import review_commits as rc
+            import stage_blockers as sb
+            import stage_diagnostics as sd
+            saved_startup_env = os.environ.pop('INPUTS_STARTUP')
+            try:
+                self.assertEqual(rc.pending_pre_partition_publication(d, sb.observe_git_state(d))[0], 'review_plan.plan_route')
+                st_su = sd.stage_status(d)
+                self.assertEqual(st_su['first_unverified_step'], 'review_plan.plan_route')
+                self.assertTrue(st_su['fix_recovery']['pending_commit_replay'])
+                # Wrong INPUTS_STARTUP env var -> fail closed!
+                with patch.dict(os.environ, {'INPUTS_STARTUP': '0' * 64}):
+                    self.assertEqual(rc.pending_pre_partition_publication(d, sb.observe_git_state(d))[0], 'unknown_state')
+                # Missing/tampered private git-dir startup claim -> fail closed!
+                gitdir = Path(d.git('rev-parse', '--absolute-git-dir'))
+                claim = gitdir / 'execute-plan-startup-run.json'
+                saved_claim = claim.read_bytes()
+                claim.write_bytes(b'{"different":"run"}')
+                try:
+                    self.assertEqual(rc.pending_pre_partition_publication(d, sb.observe_git_state(d))[0], 'unknown_state')
+                finally:
+                    claim.write_bytes(saved_claim)
+                sf = gitdir / 'execute-plan-startup.json'
+                saved_sf = sf.read_bytes()
+                # V2R32-8 (T-V2R32-3): _valid_startup_token digest, plan, and rev binding predicates when INPUTS_STARTUP unset!
+                import plan_acceptance as pa
+                self.assertTrue(pa._valid_startup_token(d, saved_startup_env, self.plan, self.sha))
+                self.assertFalse(pa._valid_startup_token(d, '0' * 64, self.plan, self.sha))
+                self.assertFalse(pa._valid_startup_token(d, saved_startup_env, Path('docs/plans/other.md'), self.sha))
+                self.assertFalse(pa._valid_startup_token(d, saved_startup_env, self.plan, '0' * 40))
+                sf.unlink()
+                try:
+                    self.assertEqual(rc.pending_pre_partition_publication(d, sb.observe_git_state(d))[0], 'unknown_state')
+                finally:
+                    sf.write_bytes(saved_sf)
+                self.assertEqual(rc.pending_pre_partition_publication(d, sb.observe_git_state(d))[0], 'review_plan.plan_route')
+            finally:
+                os.environ['INPUTS_STARTUP'] = saved_startup_env
             self.plan.write_text('changed after intake')
             with self.assertRaises(ValueError):
                 d.plan_route()

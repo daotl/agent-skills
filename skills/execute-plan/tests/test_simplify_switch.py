@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+from fixture_env import finish_code
+
 from provider_switch_fixture import (
     ProviderSwitchTestBase, ROOT_RUN, SWITCH_CHILD_RUN, SECOND_CHILD_RUN, _agy_ready_adapter, d, ps,
 )
@@ -112,7 +114,7 @@ class SimplifySwitchTests(ProviderSwitchTestBase):
             report = d.review_receipt('code', sha, self._report(findings=['issue']))
             d.review_action(sha, report)
             Path('work.txt').write_text('fixed\n')
-            d.finish('code', sha, report, 'fixed')
+            finish_code(d, sha, report, 'fixed')
         self.assertEqual(self.switch('simplify', 'verified')['resume_mode'], 'switch_module_review')
 
         switch_id, child, runtime = self.switched
@@ -122,7 +124,7 @@ class SimplifySwitchTests(ProviderSwitchTestBase):
             report = d.review_receipt('code', sha, self._report(findings=['another issue']))
             d.review_action(sha, report)
             Path('work.txt').write_text('fixed again\n')
-            d.finish('code', sha, report, 'fixed again')
+            finish_code(d, sha, report, 'fixed again')
         # Use the existing offline exhaustion and launch stubs for the switched child.
         helpers = fixtures.ReviewContinuationTest
         exhausted = helpers._archon_run(self, SWITCH_CHILD_RUN, first_node='continued_module_review',

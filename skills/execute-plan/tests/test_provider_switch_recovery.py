@@ -10,6 +10,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from fixture_env import finish_code
 from provider_switch_fixture import (
     JUMP_RUN,
     ROOT_RUN,
@@ -110,7 +111,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             self.assertEqual(saved_fix['pre_switch_switch_id'], sw_id)
             Path('u1.txt').write_text('v1 fixed\n', encoding='utf-8')
             # Must NOT crash with peer-coincidence error when committing pre-switch fix-receipt!
-            self.assertEqual(d.finish('code', c_sha, d.fix_receipt(), 'fixed edge case'), 'again')
+            self.assertEqual(finish_code(d, c_sha, d.fix_receipt(), 'fixed edge case'), 'again')
 
             # Immediately in round 2 (new HEAD), a post-switch review claiming coinciding peer MUST still fail!
             c2 = d.begin('code')
@@ -287,7 +288,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             rf1 = d.review_receipt('code', f1, self._report(findings=['final round 1 finding']))
             self.assertEqual(d.review_action(f1, rf1), 'fix')
             Path('u2.txt').write_text('u2 fixed final r1\n', encoding='utf-8')
-            self.assertEqual(d.finish('code', f1, rf1, 'fixed final r1'), 'again')
+            self.assertEqual(finish_code(d, f1, rf1, 'fixed final r1'), 'again')
             # Store strict peer policy in partial-review for chained switch test (#14)
             d.store('partial-review', {
                 'schema_version': 1, 'kind': 'code', 'scope': 'final-plan',
@@ -718,7 +719,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             r_ex = d.review_receipt('code', c_ex, self._report(findings=['round 20 finding']))
             self.assertEqual(d.review_action(c_ex, r_ex), 'fix')
             Path('u1.txt').write_text('u1 r20\n', encoding='utf-8')
-            self.assertEqual(d.finish('code', c_ex, r_ex, 'fixed r20'), 'again')
+            self.assertEqual(finish_code(d, c_ex, r_ex, 'fixed r20'), 'again')
         runs[SWITCH_CHILD_RUN] = {
             **self._archon_run(
                 SWITCH_CHILD_RUN, artifacts=child1_art, home=sw1_rt, status='failed',
@@ -768,7 +769,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             rf1 = d.review_receipt('code', f1, self._report(findings=['final r1']))
             self.assertEqual(d.review_action(f1, rf1), 'fix')
             Path('u2.txt').write_text('u2 f1\n', encoding='utf-8')
-            self.assertEqual(d.finish('code', f1, rf1, 'fixed f1'), 'again')
+            self.assertEqual(finish_code(d, f1, rf1, 'fixed f1'), 'again')
         runs[SWITCH_CHILD_RUN] = self._archon_run(
             SWITCH_CHILD_RUN, artifacts=child1_art, home=sw1_rt, status='failed',
             first_node='final_review.code_receipt', error='insufficient_quota', switch=sw1_id,
@@ -803,7 +804,7 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             rf2 = d.review_receipt('code', f2, self._report(findings=['final r20']))
             self.assertEqual(d.review_action(f2, rf2), 'fix')
             Path('u2.txt').write_text('u2 f20\n', encoding='utf-8')
-            self.assertEqual(d.finish('code', f2, rf2, 'fixed f20'), 'again')
+            self.assertEqual(finish_code(d, f2, rf2, 'fixed f20'), 'again')
         runs[SECOND_CHILD_RUN] = {
             **self._archon_run(
                 SECOND_CHILD_RUN, artifacts=child2_art, home=sw2_rt, status='failed',

@@ -18,6 +18,7 @@ from provider_routing import (
     stop_archon_run,
     summarize_route_events,
 )
+import recovery_policy as rp
 import run_watch as rw
 import workflow_config as wc
 
@@ -111,6 +112,8 @@ def diagnose_stop(run, record, artifacts):
             if rw.stage_blocker_applies(first_node, node_error, stage_blocker_blocked, current_scope=current_scope)
             else None
         )
+        if recovery is None and rp.cooccurring_recovery_applies(first_node, recovery_raw, stage_blocker, current_scope):
+            recovery = recovery_raw
     else:
         recovery = None
         stage_blocker = None

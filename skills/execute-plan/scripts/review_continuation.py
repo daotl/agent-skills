@@ -22,7 +22,12 @@ import implement_context as ic
 from journal_commit import verify_committed_intent
 import linked_run as lr
 from plan_acceptance import run_identity, validate_git
-from provider_inspect import read_simplify_evidence, seed_simplify, simplify_fields
+from provider_checkpoint import (
+    read_simplify_evidence,
+    resolve_final_findings_verification,
+    seed_simplify,
+    simplify_fields,
+)
 import workflow_config as wc
 
 
@@ -314,17 +319,11 @@ def inspect_run(d, run_id, add_rounds):
     elif target_kind == 'final':
         implemented = None
 
-    verification = lr.read_artifact(artifacts, 'verification', required=False)
-    if verification is not None:
-        require(isinstance(verification, dict)
-                and verification.get('scope') == scope_name
-                and verification.get('base') == base_sha
-                and verification.get('sha') == head,
-                'parent verification artifact disagrees with verified HEAD')
-        if 'verification' in code_commit:
-            expected_v = {'scope': scope_name, 'base': base_sha, 'sha': head, **code_commit['verification']}
-            require(verification == expected_v,
-                    'parent verification artifact disagrees with last committed findings verification')
+    verification = resolve_final_findings_verification(
+        artifacts, scope_name, base_sha, head,
+        lr.read_artifact(artifacts, 'verification', required=False),
+        code_commit=code_commit,
+    )
 
     if stored_parent is not None and stored_parent.get('_kind') == 'continuation':
         same_continued_scope = (
@@ -544,36 +543,43 @@ def seed_continuation(d, plan, rev, cont_id):
 
     # Never carry over clean, recovery, replacement, or code-commit artifacts from the parent run.
     if not d.file_for('continuation').exists():
-        d.store('partition', record['partition'])
-        d.store('completed', record['completed'])
+        pre_writes = [('completed', record['completed'])]
         if record.get('skipped'):
-            d.store('skipped', record['skipped'])
-        d.store('scope', record['scope_ctx'])
+            pre_writes.append(('skipped', record['skipped']))
+        pre_writes.append(('scope', record['scope_ctx']))
         if record.get('implemented') is not None:
-            d.store('implemented', record['implemented'])
+            pre_writes.append(('implemented', record['implemented']))
         if record.get('verification') is not None:
-            d.store('verification', record['verification'])
-        seed_simplify(d, record)
-        d.store('verified', record['verified'])
+            pre_writes.append(('verification', record['verification']))
+        post_writes = [('verified', record['verified'])]
         if record.get('has_modules_state') and record.get('modules_state') is not None:
-            d.store('modules-state', record['modules_state'])
-        d.store('continuation', {
-            'continuation_id': record['continuation_id'],
-            'parent_run_id': record['parent_run_id'],
-            'root_run_id': record['root_run_id'],
-            'authorization': record['authorization'],
-            'target_kind': record['target_kind'],
-            'scope': record['scope'],
-            'base': record['base'],
-            'head': record['head'],
-            'prior_limit': record['prior_limit'],
-            'used_rounds': record['used_rounds'],
-            'additional_rounds': record['additional_rounds'],
-            'new_total_budget': record['new_total_budget'],
-            'original_limits': record['original_limits'],
-            'has_modules_state': record['has_modules_state'],
-            **lr.inherited_route_fields(record),
-        })
+            post_writes.append(('modules-state', record['modules_state']))
+        lr.publish_seeded_child(
+            d,
+            pre_partition_writes=pre_writes,
+            prepare_fn=lambda: seed_simplify(d, record),
+            post_prepare_writes=post_writes,
+            partition=record['partition'],
+            terminal_key='continuation',
+            terminal_doc={
+                'continuation_id': record['continuation_id'],
+                'parent_run_id': record['parent_run_id'],
+                'root_run_id': record['root_run_id'],
+                'authorization': record['authorization'],
+                'target_kind': record['target_kind'],
+                'scope': record['scope'],
+                'base': record['base'],
+                'head': record['head'],
+                'prior_limit': record['prior_limit'],
+                'used_rounds': record['used_rounds'],
+                'additional_rounds': record['additional_rounds'],
+                'new_total_budget': record['new_total_budget'],
+                'original_limits': record['original_limits'],
+                'has_modules_state': record['has_modules_state'],
+                'has_verification': record.get('verification') is not None,
+                **lr.inherited_route_fields(record),
+            },
+        )
     return str(plan)
 
 

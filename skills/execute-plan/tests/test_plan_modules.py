@@ -4,6 +4,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from fixture_env import finish_code
+
 import test_execute_plan as fixture
 
 d = fixture.d
@@ -71,7 +73,7 @@ class PlanModulesTest(unittest.TestCase):
         first_sha = d.begin('code')
         Path('u1.txt').write_text('v2\n')
         self.assertEqual(
-            d.finish('code', first_sha, self.report(findings=['fix edge case']), 'fixed edge case; pytest test_u1.py: 6 passed'),
+            finish_code(d, first_sha, self.report(findings=['fix edge case']), 'fixed edge case; pytest test_u1.py: 6 passed'),
             'again',
         )
         self.assertEqual(self.modules_file.read_text(), doc)
@@ -117,12 +119,18 @@ class PlanModulesTest(unittest.TestCase):
         # Whole-plan integration review: findings round keeps whole-plan acceptance Pending.
         self.assertEqual(d.final_scope(), 'required')
         final_first = d.begin('code')
+        modules = d.load('modules-state')
+        d.file_for('modules-state').unlink()
+        with self.assertRaisesRegex(ValueError, 'restore.*modules-state'):
+            d.workflow_stage('code_review')
+        d.store('modules-state', modules)
+        self.assertIn('synthetic Git fixture files', d.workflow_stage('code_review'))
         patch_text = (self.out / 'execute-plan-review.diff').read_text()
         self.assertNotIn('feature-code-review.md', patch_text)
         self.assertNotIn('feature-plan-modules.md', patch_text)
         Path('u4.txt').write_text('U4 integrated\n')
         self.assertEqual(
-            d.finish('code', final_first, self.report(findings=['align U4']), 'aligned U4; full integration suite green'),
+            finish_code(d, final_first, self.report(findings=['align U4']), 'aligned U4; full integration suite green'),
             'again',
         )
         self.assertIn('- Whole-plan acceptance: Pending', self.modules_file.read_text())

@@ -97,12 +97,26 @@ def absolute(value):
     return Path(value).resolve()
 
 
+def _is_plan_blocker_stop(error, artifacts):
+    blocker_path = artifacts / 'execute-plan-stage-blocker.json'
+    plan_commit_path = artifacts / 'execute-plan-plan-commit.json'
+    if plan_commit_path.exists() or not blocker_path.is_file() or blocker_path.is_symlink():
+        return False
+    if 'diagnostics=' not in error and 'diagnostics: ' not in error:
+        return False
+    try:
+        blocker = json.loads(blocker_path.read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(blocker, dict) and str(blocker.get('stage') or '').startswith('review_plan.')
+
+
 def stopped(run, record, artifacts, max_plan_rounds=None):
     failed = [n for n in record['nodes'] if n['state'] == 'failed']
     first = record['first_failed_node']
     eligible = 'not stopped at an eligible plan-review failure or confirmed final findings round'
     require(first in ('review_plan.plan_review', 'review_plan.plan_receipt', 'review_plan.plan_sha',
-                      'review_plan.plan_result'), eligible)
+                      'review_plan.plan_result', 'review_plan.plan_route', 'review_plan.plan_method'), eligible)
     nodes = {n['node_id']: n for n in failed}
     require(len(failed) == 2 and set(nodes) == {'review_plan', first} and
             nodes['review_plan']['failure_kind'] == 'child_failed', 'ambiguous stopped review node')
@@ -112,9 +126,25 @@ def stopped(run, record, artifacts, max_plan_rounds=None):
     reason = 'plan review failed'
     if first == 'review_plan.plan_receipt':
         # A stale recovery file must not mask a later unrelated Git/hook failure at the same node.
-        require('; recovery: ' in error and 'execute-plan-recovery.json; inspect the receipt' in error and
-                recovery.is_file(), 'not a semantic review-receipt stop')
-        reason = 'semantic review-receipt stop'
+        semantic_recovery = ('; recovery: ' in error
+                             and 'execute-plan-recovery.json; inspect the receipt' in error
+                             and recovery.is_file())
+        blocker_stop = _is_plan_blocker_stop(error, artifacts)
+        require(semantic_recovery or blocker_stop, 'not a semantic review-receipt stop')
+        reason = 'semantic review-receipt stop' if semantic_recovery else 'blocked plan review receipt'
+    elif first in ('review_plan.plan_route', 'review_plan.plan_method'):
+        if _is_plan_blocker_stop(error, artifacts):
+            reason = 'blocked plan review stage'
+        elif (not (artifacts / 'execute-plan-plan-commit.json').exists()
+              and recovery.is_file() and not recovery.is_symlink()):
+            if 'review inputs changed; repeat recovery review' in error and (artifacts / 'execute-plan-replacement.json').is_file():
+                reason = 'stale replacement review'
+            elif first == 'review_plan.plan_method' and 'blocked review: inspect recovery artifact and supply a fresh review' in error:
+                reason = 'missing replacement review'
+            else:
+                raise ValueError(eligible)
+        else:
+            raise ValueError(eligible)
     elif first == 'review_plan.plan_sha':
         message = error.rstrip().removeprefix("Bash node 'plan_sha' failed [exit 1]: ")
         require(recovery.is_file() and not recovery.is_symlink(), eligible)
@@ -205,10 +235,20 @@ def resolve_run(run_id, *, allowed_statuses=('failed',), status_message=None,
         require(artifacts.is_dir(), 'run artifact root mismatch or missing')
     marker = artifacts / 'execute-plan-run.json'
     require(marker.is_file() and not marker.is_symlink(), missing_marker_message)
-    identity = json.loads(marker.read_text(encoding='utf-8'))
-    require(identity['run_id'] == run_id and absolute(identity['artifacts_dir']) == artifacts and
-            absolute(identity['workspace']) == cwd and absolute(identity['git_dir']) == gitdir and
-            identity['rev'] == inputs['rev'] and identity['plan'] == inputs['plan'], 'run intake binding mismatch')
+    import artifact_store as astore
+    identity = astore.load_typed(artifacts, 'run', required=True)
+    art_dir_val = identity.get('artifacts_dir')
+    ws_val = identity.get('workspace')
+    git_dir_val = identity.get('git_dir')
+    require(
+        identity.get('run_id') == run_id
+        and isinstance(art_dir_val, str) and absolute(art_dir_val) == artifacts
+        and isinstance(ws_val, str) and absolute(ws_val) == cwd
+        and isinstance(git_dir_val, str) and absolute(git_dir_val) == gitdir
+        and identity.get('rev') == inputs['rev']
+        and identity.get('plan') == inputs['plan'],
+        'run intake binding mismatch',
+    )
     return run, record, cwd, gitdir, common, projects[0]['id'], artifacts, inputs, runtime_info
 
 

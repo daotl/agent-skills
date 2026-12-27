@@ -15,8 +15,9 @@ SCRIPTS = TESTS.parent / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(TESTS))
 import execute_plan as d  # noqa: E402
+import provider_inspect  # noqa: E402
 import provider_switch as ps  # noqa: E402
-from fixture_env import isolate_fixture_env  # noqa: E402
+from fixture_env import finish_code, isolate_fixture_env  # noqa: E402
 
 
 def git(*args, cwd=None):
@@ -166,6 +167,26 @@ class ReviewPatchContextTest(unittest.TestCase):
                 errors = [line.strip() for line in combined.splitlines() if 'ERROR [' in line]
                 self.assertTrue(errors and all(line.startswith('ERROR [provider]') for line in errors), combined)
 
+    def test_review_patch_and_switch_digest_include_only_changed_gitlinks(self):
+        d.init()
+        git('config', '-f', '.gitmodules', 'submodule.vendor.path', 'vendor')
+        git('config', 'submodule.vendor.ignore', 'all')
+        git('add', '.gitmodules')
+        git('update-index', '--add', '--cacheinfo', f'160000,{self.rev},vendor')
+        git('commit', '-qm', 'initial vendor')
+        base = d.head()
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                Path('u1.txt').write_text(f'change {changed}\n')
+                git('add', 'u1.txt')
+                if changed:
+                    git('update-index', '--cacheinfo', f'160000,{base},vendor')
+                git('commit', '-qm', 'implementation')
+                digest = d.review_patch(base, d.head(), write=True)
+                patch_text = d.review_patch_path().read_text()
+                self.assertEqual('diff --git a/vendor b/vendor' in patch_text, changed)
+                self.assertEqual(digest, provider_inspect.compute_authoritative_patch_digest(d, base, d.head()))
+
     def test_single_module_includes_plan_token_and_clears_patch_meta_on_transitions(self):
         ctx = self._prepare_module_and_commit(
             modules=[{'refs': ['U1', 'U2'], 'reason': 'single pass', 'acceptance': 'all works'}],
@@ -184,7 +205,7 @@ class ReviewPatchContextTest(unittest.TestCase):
         self.assertTrue(d.file_for('review-patch').exists())
 
         Path('u1.txt').write_text('u1 fixed\n', encoding='utf-8')
-        self.assertEqual(d.finish('code', reviewed, rep, 'fixed'), 'again')
+        self.assertEqual(finish_code(d, reviewed, rep, 'fixed'), 'again')
         self.assertFalse(d.file_for('review-patch').exists())
         self.assertNotIn('Authoritative code-review patch', d.workflow_stage('code_review'))
         r2 = d.begin('code')
@@ -225,7 +246,7 @@ class ReviewPatchContextTest(unittest.TestCase):
         self.assertEqual(d.review_receipt('code', reviewed, supplied)['_recovery_token'], token)
         self.assertEqual(d.review_action(reviewed, rec_rep), 'fix')
         Path('u1.txt').write_text('u1 fixed after recovery\n', encoding='utf-8')
-        self.assertEqual(d.finish('code', reviewed, rec_rep, 'fixed'), 'again')
+        self.assertEqual(finish_code(d, reviewed, rec_rep, 'fixed'), 'again')
         self.assertFalse(d.file_for('review-patch').exists())
 
     def test_tampering_symlinks_receipt_recovery_and_repair_patch_fail_closed(self):

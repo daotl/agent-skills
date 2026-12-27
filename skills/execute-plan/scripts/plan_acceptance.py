@@ -7,11 +7,13 @@ import os
 from pathlib import Path
 import subprocess
 
+import artifact_store as astore
 from provider_route import PEER_POLICY_REJECTION_REASONS
+import recovery_policy as rp
 
 
 PENDING = ('run', 'plan', 'startup', 'plan-round', 'plan-attempt', 'plan-start', 'recovery', 'replacement', 'plan-commit')
-DOWNSTREAM = ('partition-commit', 'partition', 'modules-state', 'scope', 'completed', 'skipped', 'jump', 'jump-commit', 'switch', 'impl-verified', 'impl-handoff', 'simplify-screen', 'simplify', 'implemented', 'verified', 'verification', 'clean', 'code-commit')
+DOWNSTREAM = ('partition-commit', 'partition', 'modules-state', 'scope', 'completed', 'skipped', 'jump', 'jump-commit', 'switch', 'impl-reconcile', 'impl-verified', 'impl-handoff', 'simplify-screen', 'simplify', 'implemented', 'verified', 'verification', 'fix-evidence', 'clean', 'code-commit')
 
 
 def has_downstream_artifacts(d, *, include_acceptance_commit=False):
@@ -106,6 +108,34 @@ def validate_git(d):
     d.require(all(not row or row.startswith(b'H ') for row in flags), 'hidden or conflicted index entries')
 
 
+def _valid_startup_token(d, token, plan, rev):
+    """Validate a startup acceptance token against private git-dir records (and INPUTS_STARTUP when set)."""
+    if not isinstance(token, str) or not token:
+        return False
+    if 'INPUTS_STARTUP' in os.environ and token != os.environ['INPUTS_STARTUP']:
+        return False
+    try:
+        root = Path(d.git('--no-optional-locks', 'rev-parse', '--absolute-git-dir'))
+        startup_file = root / 'execute-plan-startup.json'
+        claim_file = root / 'execute-plan-startup-run.json'
+        run_file = d.file_for('run')
+        if (startup_file.is_symlink() or not startup_file.is_file()
+                or claim_file.is_symlink() or not claim_file.is_file()
+                or run_file.is_symlink() or not run_file.is_file()):
+            return False
+        data = startup_file.read_bytes()
+        req = json.loads(data)
+        return (
+            hashlib.sha256(data).hexdigest() == token
+            and isinstance(req, dict)
+            and req.get('plan') == str(plan)
+            and req.get('rev') == rev
+            and claim_file.read_bytes() == run_file.read_bytes()
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def draft_diff(before, after, source, target):
     lines = difflib.unified_diff(before.splitlines(True), after.splitlines(True),
                                  fromfile=source, tofile=target)
@@ -117,12 +147,17 @@ def context(d, failure=None):
     validate_git(d)
     d.require(not has_downstream_artifacts(d, include_acceptance_commit=True), 'plan review is no longer active')
     artifacts, hashes = {}, {}
-    for key in PENDING:
+    for key in (*PENDING, 'stage-blocker'):
         p = d.file_for(key)
         d.require(not p.is_symlink() and (not p.exists() or p.is_file()), 'unsafe review artifact: ' + key)
         if p.is_file():
             data = p.read_bytes()
-            artifacts[key], hashes[key] = json.loads(data), digest(data)
+            parsed = astore.validate_artifact(key, json.loads(data))
+            if key == 'stage-blocker':
+                if not (parsed.get('module') in (None, 'plan')
+                        or str(parsed.get('stage') or '').startswith('review_plan.')):
+                    continue
+            artifacts[key], hashes[key] = parsed, digest(data)
     identity = run_identity(d)
     d.require(artifacts.get('run') == identity and artifacts['plan'] == os.environ.get('INPUTS_PLAN', artifacts['plan']),
               'not the original new plan review run/worktree')
@@ -131,7 +166,7 @@ def context(d, failure=None):
     d.git('merge-base', '--is-ancestor', identity['rev'], head)
     plan = d.plan_path(identity['plan'])
     path = str(plan)
-    staged_paths = d.git_paths('--no-optional-locks', 'diff', '--cached', '--no-renames', '--name-only', '-z')
+    staged_paths = d.git_paths('--no-optional-locks', *d.STAGED_DIFF_PATHS)
     changes = staged_paths | d.inspected_changes()
     d.require(changes <= {path}, 'workspace changed outside the plan')
     round_ = artifacts.get('plan-round')
@@ -139,7 +174,7 @@ def context(d, failure=None):
     limit = None if startup else d.plan_max_iterations()
     if startup:
         d.require(set(artifacts) == {'run', 'plan', 'startup'} and not failure and not changes and
-                  head == identity['rev'] and artifacts['startup'] == os.environ.get('INPUTS_STARTUP'),
+                  head == identity['rev'] and _valid_startup_token(d, artifacts['startup'], plan, head),
                   'startup acceptance requires the untouched approved checkout before review')
         d.check_startup_plan(plan, head)
     else:
@@ -149,7 +184,8 @@ def context(d, failure=None):
     node = (failure or {}).get('node_id')
     if node == 'review_plan.plan_result':
         d.require(intent is not None, 'missing final plan commit')
-    if node == 'review_plan.plan_sha':
+    if node in ('review_plan.plan_sha', 'review_plan.plan_method', 'review_plan.plan_route') and (failure or {}).get('reason') in (
+            'interrupted plan draft', 'stale replacement review', 'missing replacement review'):
         d.require(recovery is not None, 'missing interrupted review checkpoint')
         if failure.get('reason') == 'stale replacement review':
             d.require('replacement' in artifacts, 'supply a fresh replacement review')
@@ -181,13 +217,16 @@ def context(d, failure=None):
         # semantic stop owns the risk report; keep both in the audit evidence.
         interrupted = isinstance(recovery, dict) and recovery.get('reason') == d.INTERRUPTED_PLAN
         if start.get('report') is not None and (recovery is None or interrupted):
-            replay = node in ('review_plan.plan_review', 'review_plan.plan_sha') and 'replacement' in artifacts
+            replay = (node in ('review_plan.plan_review', 'review_plan.plan_sha',
+                               'review_plan.plan_method', 'review_plan.plan_route')
+                      and 'replacement' in artifacts)
             original = {**start, 'kind': 'plan', 'scope': 'plan', 'reason': d.INTERRUPTED_PLAN}
             # A fresh review may differ from the interrupted receipt. Its own
             # token is checked by recovered_report below; keep both reports.
             replayed = (replay and interrupted and recovery.get('sha') == head and
                         recovery.get('kind') == recovery.get('scope') == 'plan')
-            d.require((node in (None, 'review_plan.plan_sha') or replay) and (recovery == original or replayed),
+            d.require((node in (None, 'review_plan.plan_sha', 'review_plan.plan_route', 'review_plan.plan_method') or replay)
+                      and (recovery == original or replayed),
                       'plan receipt already complete; inspect the pending commit')
             report = start['report']
             semantic_report(d, report)
@@ -243,7 +282,7 @@ def context(d, failure=None):
     for _ in range(committed_rounds):
         parent, subject = d.git('show', '--no-show-signature', '-s', '--format=%P%n%s', rev).split('\n', 1)
         d.require(len(parent.split()) == 1 and subject == 'plan review (plan): apply findings' and
-                  d.git_paths('diff', '--no-renames', '--name-only', '-z', parent, rev) == {path, journal_path},
+                  d.git_paths(*d.TREE_PATHS, parent, rev) == {path, journal_path},
                   'unexpected commit in plan review history')
         rev = parent
     d.require(rev == identity['rev'], 'review history does not start at the approved revision')
@@ -266,6 +305,26 @@ def context(d, failure=None):
         for question in (earlier.get('report') or {}).get('decisions', []):
             questions[question] = earlier['snapshot']
     questions.update(dict.fromkeys((report or {}).get('decisions', []), snapshot))
+    plan_blocker = artifacts.get('stage-blocker')
+    if isinstance(plan_blocker, dict) and plan_blocker.get('category') == 'human_decision_required':
+        b_questions = [q for q in (plan_blocker.get('decision_questions') or []) if isinstance(q, str) and q.strip()]
+        if not b_questions and isinstance(plan_blocker.get('reason'), str) and plan_blocker['reason'].strip():
+            b_questions = [plan_blocker['reason'].strip()]
+        head_baseline = dict(raw_sha256=digest(old), decision_lines=decision_lines(d, old.decode()))
+        plan_snap = plan_blocker.get('plan_snapshot')
+        has_plan_snap = isinstance(plan_snap, dict) and 'decision_lines' in plan_snap and 'raw_sha256' in plan_snap
+        blocker_baseline = (
+            plan_snap if has_plan_snap
+            else (
+                snapshot if isinstance(snapshot, dict) and 'decision_lines' in snapshot and 'raw_sha256' in snapshot
+                else head_baseline
+            )
+        )
+        for question in b_questions:
+            if has_plan_snap:
+                questions[question] = plan_snap
+            else:
+                questions.setdefault(question, blocker_baseline)
     current = decision_answers(decision_lines(d, text), questions)
     for question, baseline in questions.items():
         answers = current[question]
@@ -301,7 +360,7 @@ def decide(d, token, reason, authorized_by, executed_by, failure=None, revalidat
               'direct-human' not in (authorized_by.strip(), executed_by.strip())), 'ambiguous execution identity')
     evidence = context(d, failure)
     d.require(token == evidence['token'], 'acceptance context changed; inspect the current draft')
-    d.require(not (evidence['review']['report'] or {}).get('prerequisites'),
+    d.require(not rp.plan_accept_prerequisites_block(evidence['review']['report']),
               'resolve review prerequisites through normal recovery; execution faults cannot be accepted')
     d.require(all(evidence['decisions'].values()), 'unresolved decisions: add each explicit answer to the plan')
     d.plan_units(Path(evidence['plan']).read_text())
