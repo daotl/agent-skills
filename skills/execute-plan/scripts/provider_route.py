@@ -357,9 +357,11 @@ def assess_peer_eligibility(
         if not isinstance(ext, dict) and isinstance(recovery.get('report'), dict):
             ext = recovery['report'].get('external_review')
         if isinstance(ext, dict):
-            ext_id = _valid_route_id(ext.get('provider')) or _valid_route_id(ext.get('route'))
-            if ext_id:
-                peer_provider = ext_id
+            ext_prov = _valid_route_id(ext.get('provider'))
+            ext_route = _valid_route_id(ext.get('route'))
+            if ext_prov or ext_route:
+                peer_provider = ext_prov or ext_route
+                peer_model = ext_route if ext_prov and ext_route and ext_route != ext_prov else None
                 source = source or 'recovery_external_review'
 
     if not peer_provider and not peer_model:
@@ -389,19 +391,22 @@ def assess_peer_eligibility(
             'alternatives_needed': False,
         }
 
-    status = 'blocked_independent_required' if require_independent else 'reassess_required'
+    status, opaque_router, guidance = _coinciding_peer_guidance(require_independent, peer_desc)
+    lead = (
+        f"configured external review peer ({peer_provider or peer_model}) is an opaque generic router "
+        '(pi/custom without underlying vendor/model)'
+        if opaque_router
+        else f"new primary route ({new_route.get('provider')}/{new_route.get('model')}) coincides with configured "
+        f"independent review peer ({peer_provider or peer_model})"
+    )
+    reason = f'{lead}; {guidance}'
     return {
         'configured_peer': peer_desc,
         'require_independent_peer': require_independent,
         'independent': False,
         'coincides_with_primary': True,
         'status': status,
-        'reason': (
-            f"new primary route ({new_route.get('provider')}/{new_route.get('model')}) coincides with configured "
-            f"independent review peer ({peer_provider or peer_model}); CE must select a genuinely independent "
-            'alternative peer or record an authorized local_fallback/blocked state — never count same-model '
-            'review as independent cross-model coverage'
-        ),
+        'reason': reason,
         'alternatives_needed': True,
     }
 
@@ -710,6 +715,7 @@ def preserved_pre_switch_fix_route_context(d, reviewed, report):
     return review_route, review_peer_elig, require_peer_id
 
 
+SAME_FAMILY_PEER_NOTE = '外审与主审同家，不算独立外审'
 PEER_POLICY_STRICT_REQUIRED = (
     'independent cross-model coverage is mandatory; external_review must complete with an independent peer '
     '(omitted, not_run, and local_fallback cannot satisfy strict peer policy)'
@@ -721,16 +727,52 @@ PEER_POLICY_GENERIC_ROUTER = (
     'completed external_review using generic router (pi/custom) must identify the underlying vendor '
     'or model in route to verify independence'
 )
-PEER_POLICY_COINCIDES = (
+_LEGACY_PEER_POLICY_COINCIDES = (
     'external review cannot be marked completed when peer coincides with active execution route; '
     'use a genuinely independent peer or record local_fallback/failed'
+)
+PEER_POLICY_COINCIDES = (
+    'external review cannot be marked completed when peer coincides with active execution route '
+    'under strict peer policy; use a genuinely independent peer or stop/fail'
 )
 PEER_POLICY_REJECTION_REASONS = (
     PEER_POLICY_STRICT_REQUIRED,
     PEER_POLICY_MISSING_ID,
     PEER_POLICY_GENERIC_ROUTER,
     PEER_POLICY_COINCIDES,
+    _LEGACY_PEER_POLICY_COINCIDES,
 )
+
+
+def _is_strict_peer_policy(peer_elig):
+    configured = _read_ce_peer_config() or {}
+    return bool(
+        configured.get('require_independent_peer')
+        or (isinstance(peer_elig, dict) and peer_elig.get('require_independent_peer'))
+    )
+
+
+def external_review_coincides(d, ext, *, route_context=None):
+    """Return True when a completed external_review coincides with the review's primary execution route."""
+    if not isinstance(ext, dict) or ext.get('status') != 'completed' or ext.get('usable_receipt') is not True:
+        return False
+    if route_context is None:
+        active_route, _, _ = active_route_context(d)
+        if active_route is None:
+            try:
+                pinned = wc.read_pinned_route(d.WORKFLOWS)
+                if pinned.get('provider') or pinned.get('model'):
+                    active_route = pinned
+            except (ValueError, OSError):
+                active_route = None
+    else:
+        active_route = route_context[0]
+    if not isinstance(active_route, dict):
+        return False
+    peer_desc = {'provider': ext.get('provider'), 'route': ext.get('route')}
+    if not any(_route_fingerprints(peer_desc)) or is_underspecified_generic_router(peer_desc):
+        return False
+    return routes_coincide(active_route, peer_desc)
 
 
 def validate_switched_external_review(d, ext, *, route_context=None):
@@ -741,8 +783,7 @@ def validate_switched_external_review(d, ext, *, route_context=None):
     else:
         active_route, peer_elig, require_peer_id = route_context
     # A checkout can require a peer before any switch, and can strengthen inherited policy.
-    configured = _read_ce_peer_config() or {}
-    strict = configured.get('require_independent_peer') or peer_elig.get('require_independent_peer')
+    strict = _is_strict_peer_policy(peer_elig)
     if active_route is None and not strict:
         return
     if strict:
@@ -763,17 +804,48 @@ def validate_switched_external_review(d, ext, *, route_context=None):
         if has_peer_id:
             peer_desc = {'provider': ext.get('provider'), 'route': ext.get('route')}
             _require(not is_underspecified_generic_router(peer_desc), PEER_POLICY_GENERIC_ROUTER)
-            if isinstance(active_route, dict):
+            if strict and isinstance(active_route, dict):
                 _require(not routes_coincide(active_route, peer_desc), PEER_POLICY_COINCIDES)
 
 
-def _peer_independence_alert():
+def _coinciding_peer_guidance(strict, peer_desc):
+    """Classify a coinciding peer into (status, opaque_router, guidance_clause)."""
+    if strict:
+        return (
+            'blocked_independent_required',
+            False,
+            'never count a same-family peer as independent cross-model coverage; '
+            'independent cross-model coverage is mandatory, so select a genuinely independent '
+            'alternative peer or stop/fail',
+        )
+    if is_underspecified_generic_router(peer_desc):
+        return (
+            'reassess_required',
+            True,
+            'opaque generic-router receipts remain rejected even when require_independent_peer is not set; '
+            'identify the underlying vendor/model in external_review.route or select a non-generic peer '
+            f'(identified same-family receipts will be recorded as non-independent: {SAME_FAMILY_PEER_NOTE})',
+        )
     return (
-        'Peer independence alert: the new primary execution route coincides with the previously configured '
-        'external review peer. Never count a second invocation of the same model/provider as independent '
-        'cross-model coverage; select a genuinely independent peer, or record an authorized local_fallback '
-        '(or stop/fail if independent coverage is mandatory).'
+        'reassess_required',
+        False,
+        'same-family external review is allowed when require_independent_peer is not set; '
+        'select an independent alternative peer if desired, or proceed knowing same-family peer '
+        f'receipts will be recorded as non-independent ({SAME_FAMILY_PEER_NOTE}) rather than '
+        'independent cross-model coverage',
     )
+
+
+def _peer_independence_alert(peer_elig):
+    configured_peer = peer_elig.get('configured_peer') if isinstance(peer_elig, dict) else None
+    _, opaque_router, guidance = _coinciding_peer_guidance(_is_strict_peer_policy(peer_elig), configured_peer)
+    lead = (
+        'the previously configured external review peer is an opaque generic router '
+        '(pi/custom without underlying vendor/model)'
+        if opaque_router
+        else 'the new primary execution route coincides with the previously configured external review peer'
+    )
+    return f'Peer independence alert: {lead}. {guidance[0].upper()}{guidance[1:]}.'
 
 
 def stage_switch_note(d, stage_name):
@@ -819,7 +891,7 @@ def stage_switch_note(d, stage_name):
                 )
             peer = sw.get('peer_eligibility') or {}
             if peer.get('coincides_with_primary'):
-                parts.append(_peer_independence_alert())
+                parts.append(_peer_independence_alert(peer))
         return ' '.join(parts)
 
     res, peer_elig, lineage = active_route_context(d)
@@ -835,5 +907,5 @@ def stage_switch_note(d, stage_name):
         'Do not silently switch models or change the stage method.'
     ]
     if stage_name in ('code_review', 'plan_review') and isinstance(peer_elig, dict) and peer_elig.get('coincides_with_primary'):
-        parts.append(_peer_independence_alert())
+        parts.append(_peer_independence_alert(peer_elig))
     return ' '.join(parts)

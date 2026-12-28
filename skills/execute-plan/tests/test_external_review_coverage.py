@@ -658,6 +658,308 @@ class ExternalReviewCoverageTest(unittest.TestCase):
         plan_journal = self.plan.with_name(self.plan.stem + '-review.md').read_text()
         self.assertNotIn('External review:', plan_journal)
 
+    def test_switched_same_family_peer_allowed_and_annotated_unless_strict(self):
+        d.store('switch', {
+            'switch_id': '1' * 24,
+            'resolved_route': {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+            'peer_eligibility': {'require_independent_peer': False},
+        })
+        same_family = self.report(external_review={
+            'status': 'completed',
+            'usable_receipt': True,
+            'provider': 'antigravity',
+            'route': 'antigravity',
+        })
+        # Missing ID, generic router, failed, and unusable receipts remain rejected even without strict policy.
+        for bad_ext, pattern in (
+            ({'status': 'completed', 'usable_receipt': True}, 'must identify peer'),
+            ({'status': 'completed', 'usable_receipt': True, 'provider': 'pi'}, 'generic router'),
+            ({'status': 'completed', 'usable_receipt': True, 'provider': 'custom'}, 'generic router'),
+            ({'status': 'completed', 'usable_receipt': False, 'provider': 'antigravity'}, 'without a usable receipt'),
+            ({'status': 'failed', 'usable_receipt': False, 'provider': 'antigravity', 'failure_reason': 'down'}, 'external review failed'),
+        ):
+            with self.subTest(bad_ext=bad_ext), self.assertRaisesRegex(ValueError, pattern):
+                d.validate_report(self.report(external_review=bad_ext))
+
+        # Without require_independent_peer, same-family completed peer passes and records the non-independent note.
+        sha = d.begin('plan')
+        effective = d.review_receipt('plan', sha, same_family)
+        self.assertEqual(d.finish('plan', sha, effective), 'clean')
+        plan_journal = self.plan.with_name(self.plan.stem + '-review.md').read_text()
+        self.assertIn(
+            f'External review: {d.SAME_FAMILY_PEER_NOTE} (status=completed; provider=antigravity; route=antigravity; usable_receipt=true)',
+            plan_journal,
+        )
+
+        # Enabling require_independent_peer in CE config rejects the same coinciding receipt
+        # and does not advise local_fallback under strict policy.
+        Path(d.CE_CONFIG).write_text('docs_root: docs/dev\nrequire_independent_peer: true\n')
+        with self.assertRaises(ValueError) as ctx:
+            d.validate_report(same_family)
+        self.assertIn('coincides with active execution route', str(ctx.exception))
+        self.assertIn('genuinely independent peer or stop/fail', str(ctx.exception))
+        self.assertNotIn('local_fallback', str(ctx.exception))
+
+    def test_external_review_coincides_pinned_route_fallback_and_generic_router_guard(self):
+        pinned = {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'}
+        same_ext = {'status': 'completed', 'usable_receipt': True, 'provider': 'antigravity', 'route': 'antigravity'}
+        indep_ext = {'status': 'completed', 'usable_receipt': True, 'provider': 'claude', 'route': 'claude/claude-opus-4'}
+
+        with patch.object(d.pr.wc, 'read_pinned_route', return_value=pinned):
+            # Positive: unswitched run with pinned workflow route flags same-family completed receipt.
+            self.assertTrue(d.pr.external_review_coincides(d, same_ext))
+            same_line = d.format_external_review(self.report(external_review=same_ext))
+            self.assertIn(f'External review: {d.SAME_FAMILY_PEER_NOTE} (status=completed;', same_line)
+
+            # Negative: independent peer, opaque generic routers, unidentified peer, and non-completed/unusable receipts do not trigger the same-family label.
+            for ext in (
+                indep_ext,
+                {'status': 'completed', 'usable_receipt': True, 'provider': 'pi', 'route': None},
+                {'status': 'completed', 'usable_receipt': True, 'provider': 'custom', 'route': None},
+                {'status': 'completed', 'usable_receipt': True, 'provider': None, 'route': None},
+                {'status': 'completed', 'usable_receipt': False, 'provider': 'antigravity', 'route': 'antigravity'},
+                {'status': 'failed', 'usable_receipt': False, 'provider': 'antigravity', 'route': 'antigravity'},
+            ):
+                with self.subTest(ext=ext):
+                    self.assertFalse(d.pr.external_review_coincides(d, ext))
+                    line = d.format_external_review(self.report(external_review=ext))
+                    self.assertNotIn(d.SAME_FAMILY_PEER_NOTE, line)
+
+            # Negative: explicit unknown historical route_context does not fall back to read_pinned_route.
+            self.assertFalse(d.pr.external_review_coincides(d, same_ext, route_context=(None, {}, False)))
+
+        # Unreadable or empty pinned route falls back cleanly to False without raising.
+        for side_effect in (({'provider': None, 'model': None},), (OSError('missing'),), (ValueError('bad yaml'),)):
+            with self.subTest(side_effect=side_effect):
+                if isinstance(side_effect[0], dict):
+                    ctx_patch = patch.object(d.pr.wc, 'read_pinned_route', return_value=side_effect[0])
+                else:
+                    ctx_patch = patch.object(d.pr.wc, 'read_pinned_route', side_effect=side_effect[0])
+                with ctx_patch:
+                    self.assertFalse(d.pr.external_review_coincides(d, same_ext))
+                    line = d.format_external_review(self.report(external_review=same_ext))
+                    self.assertTrue(line.startswith('External review: completed ('))
+                    self.assertNotIn(d.SAME_FAMILY_PEER_NOTE, line)
+
+    def test_stage_switch_note_respects_strengthened_ce_peer_policy(self):
+        # 1. Active switch artifact: non-strict initially, then strengthened via .compound-engineering/config.yaml.
+        d.store('switch', {
+            'switch_id': '1' * 24,
+            'resolved_route': {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+            'old_route': {'provider': 'pi', 'model': 'openai/gpt-6.3-astra'},
+            'peer_eligibility': {'coincides_with_primary': True, 'require_independent_peer': False},
+        })
+        permissive_note = d.pr.stage_switch_note(d, 'code_review')
+        self.assertIn('Same-family external review is allowed', permissive_note)
+        self.assertIn(d.SAME_FAMILY_PEER_NOTE, permissive_note)
+
+        Path(d.CE_CONFIG).write_text('docs_root: docs/dev\nrequire_independent_peer: true\n')
+        strict_note = d.pr.stage_switch_note(d, 'code_review')
+        self.assertIn('independent cross-model coverage is mandatory', strict_note)
+        self.assertNotIn('Same-family external review is allowed', strict_note)
+
+        # 2. Inherited continuation artifact (without switch artifact): also honors CE config strengthening.
+        d.file_for('switch').unlink()
+        Path(d.CE_CONFIG).write_text('docs_root: docs/dev\n')
+        d.store('continuation', {
+            'inherited_route': {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+            'inherited_peer_eligibility': {'coincides_with_primary': True, 'require_independent_peer': False},
+            'inherited_route_lineage': {'switch_id': '2' * 24},
+        })
+        inh_permissive = d.pr.stage_switch_note(d, 'plan_review')
+        self.assertIn('Same-family external review is allowed', inh_permissive)
+        self.assertIn(d.SAME_FAMILY_PEER_NOTE, inh_permissive)
+
+        Path(d.CE_CONFIG).write_text('docs_root: docs/dev\nrequire_independent_peer: true\n')
+        inh_strict = d.pr.stage_switch_note(d, 'plan_review')
+        self.assertIn('independent cross-model coverage is mandatory', inh_strict)
+        self.assertNotIn('Same-family external review is allowed', inh_strict)
+
+    def test_opaque_generic_router_guidance_aligns_with_validator_and_identifies_same_family_router(self):
+        # Shared constant single source of truth across provider_route and execute_plan.
+        self.assertIs(d.SAME_FAMILY_PEER_NOTE, d.pr.SAME_FAMILY_PEER_NOTE)
+
+        new_route = {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'}
+
+        # Positive: opaque generic routers (pi/custom without underlying vendor/model) must not be told to proceed
+        # as allowed same-family receipts; guidance must align with validate_switched_external_review's rejection.
+        for opaque_peer in (
+            {'provider': 'pi', 'model': None},
+            {'provider': None, 'model': 'custom'},
+        ):
+            with self.subTest(opaque_peer=opaque_peer):
+                elig = d.pr.assess_peer_eligibility(
+                    new_route, ce_peer={**opaque_peer, 'require_independent_peer': False},
+                )
+                self.assertEqual(elig['status'], 'reassess_required')
+                self.assertTrue(elig['coincides_with_primary'])
+                self.assertIn('opaque generic-router receipts remain rejected', elig['reason'])
+                self.assertIn('external_review.route', elig['reason'])
+                self.assertIn(d.SAME_FAMILY_PEER_NOTE, elig['reason'])
+                self.assertNotIn('or proceed knowing', elig['reason'])
+
+                # Active switch prompt note mirrors the opaque generic-router rejection guidance.
+                d.store('switch', {
+                    'switch_id': '3' * 24,
+                    'resolved_route': new_route,
+                    'old_route': {'provider': 'pi', 'model': 'openai/gpt-6.3-astra'},
+                    'peer_eligibility': elig,
+                })
+                sw_note = d.pr.stage_switch_note(d, 'code_review')
+                self.assertIn('Opaque generic-router receipts remain rejected', sw_note)
+                self.assertIn('external_review.route', sw_note)
+                self.assertIn(d.SAME_FAMILY_PEER_NOTE, sw_note)
+                self.assertNotIn('Same-family external review is allowed', sw_note)
+                with self.assertRaisesRegex(ValueError, 'generic router'):
+                    d.validate_report(self.report(external_review={
+                        'status': 'completed',
+                        'usable_receipt': True,
+                        'provider': opaque_peer['provider'] or opaque_peer['model'],
+                        'route': None,
+                    }))
+
+                # Inherited continuation prompt note also emits opaque generic-router guidance.
+                d.file_for('switch').unlink()
+                d.store('continuation', {
+                    'inherited_route': new_route,
+                    'inherited_peer_eligibility': elig,
+                    'inherited_route_lineage': {'switch_id': '4' * 24},
+                })
+                cont_note = d.pr.stage_switch_note(d, 'plan_review')
+                self.assertIn('Opaque generic-router receipts remain rejected', cont_note)
+                self.assertIn('external_review.route', cont_note)
+                self.assertNotIn('Same-family external review is allowed', cont_note)
+
+                # Enabling strict policy upgrades the opaque generic-router alert to mandatory independence.
+                Path(d.CE_CONFIG).write_text('docs_root: docs/dev\nrequire_independent_peer: true\n')
+                strict_cont_note = d.pr.stage_switch_note(d, 'plan_review')
+                self.assertIn('independent cross-model coverage is mandatory', strict_cont_note)
+                self.assertNotIn('Opaque generic-router receipts remain rejected', strict_cont_note)
+                Path(d.CE_CONFIG).write_text('docs_root: docs/dev\n')
+                d.file_for('continuation').unlink()
+
+        # Negative: identified same-family generic router (pi + google/gemini-2.5-pro) and non-generic same-family
+        # peer keep the permissive same-family guidance and pass validation with the non-independent journal label.
+        for identified_peer in (
+            {'provider': 'pi', 'model': 'google/gemini-2.5-pro'},
+            {'provider': 'antigravity', 'model': None},
+        ):
+            with self.subTest(identified_peer=identified_peer):
+                elig = d.pr.assess_peer_eligibility(
+                    new_route, ce_peer={**identified_peer, 'require_independent_peer': False},
+                )
+                self.assertEqual(elig['status'], 'reassess_required')
+                self.assertIn('or proceed knowing same-family peer receipts will be recorded as non-independent', elig['reason'])
+                self.assertNotIn('opaque generic-router receipts remain rejected', elig['reason'])
+                d.store('switch', {
+                    'switch_id': '5' * 24,
+                    'resolved_route': new_route,
+                    'old_route': {'provider': 'pi', 'model': 'openai/gpt-6.3-astra'},
+                    'peer_eligibility': elig,
+                })
+                note = d.pr.stage_switch_note(d, 'code_review')
+                self.assertIn('Same-family external review is allowed', note)
+                self.assertIn(d.SAME_FAMILY_PEER_NOTE, note)
+                self.assertNotIn('Opaque generic-router receipts remain rejected', note)
+
+        # End-to-end check: generic router disclosing a same-family underlying route is accepted and annotated.
+        d.store('switch', {
+            'switch_id': '6' * 24,
+            'resolved_route': new_route,
+            'peer_eligibility': {'require_independent_peer': False},
+        })
+        disclosed_same = self.report(external_review={
+            'status': 'completed',
+            'usable_receipt': True,
+            'provider': 'pi',
+            'route': 'google/gemini-2.5-pro',
+        })
+        d.validate_report(disclosed_same)
+        line = d.format_external_review(disclosed_same)
+        self.assertIn(f'External review: {d.SAME_FAMILY_PEER_NOTE} (status=completed; provider=pi; route=google/gemini-2.5-pro;', line)
+
+    def test_recovery_external_review_preserves_generic_router_route_for_peer_eligibility(self):
+        new_route = {'provider': 'agy', 'model': 'gemini-4-neon-high', 'effort': 'high'}
+
+        # 1. Identified same-family generic router in recovery -> coinciding non-opaque with permissive guidance.
+        same_elig = d.pr.assess_peer_eligibility(
+            new_route,
+            ce_peer={},
+            recovery={'external_review': {'provider': 'pi', 'route': 'google/gemini-2.5-pro'}},
+        )
+        self.assertEqual(same_elig['status'], 'reassess_required')
+        self.assertTrue(same_elig['coincides_with_primary'])
+        self.assertFalse(same_elig['independent'])
+        self.assertEqual(
+            same_elig['configured_peer'],
+            {'provider': 'pi', 'model': 'google/gemini-2.5-pro', 'source': 'recovery_external_review'},
+        )
+        self.assertIn(d.SAME_FAMILY_PEER_NOTE, same_elig['reason'])
+        self.assertNotIn('opaque generic-router receipts remain rejected', same_elig['reason'])
+        d.store('switch', {
+            'switch_id': '7' * 24,
+            'resolved_route': new_route,
+            'old_route': {'provider': 'pi', 'model': 'openai/gpt-6.3-astra'},
+            'peer_eligibility': same_elig,
+        })
+        same_note = d.pr.stage_switch_note(d, 'code_review')
+        self.assertIn('Same-family external review is allowed', same_note)
+        self.assertIn(d.SAME_FAMILY_PEER_NOTE, same_note)
+        self.assertNotIn('Opaque generic-router receipts remain rejected', same_note)
+
+        # 2. Identified independent generic router in recovery -> independent, not coinciding/opaque.
+        indep_elig = d.pr.assess_peer_eligibility(
+            new_route,
+            ce_peer={},
+            recovery={'external_review': {'provider': 'pi', 'route': 'anthropic/claude-opus-4'}},
+        )
+        self.assertEqual(indep_elig['status'], 'independent')
+        self.assertFalse(indep_elig['coincides_with_primary'])
+        self.assertTrue(indep_elig['independent'])
+        self.assertFalse(indep_elig['alternatives_needed'])
+        self.assertEqual(
+            indep_elig['configured_peer'],
+            {'provider': 'pi', 'model': 'anthropic/claude-opus-4', 'source': 'recovery_external_review'},
+        )
+
+        # 3. Opaque generic router in recovery (route=None) -> still coincides with opaque-router rejection guidance.
+        opaque_elig = d.pr.assess_peer_eligibility(
+            new_route,
+            ce_peer={},
+            recovery={'external_review': {'provider': 'pi', 'route': None}},
+        )
+        self.assertEqual(opaque_elig['status'], 'reassess_required')
+        self.assertTrue(opaque_elig['coincides_with_primary'])
+        self.assertFalse(opaque_elig['independent'])
+        self.assertEqual(
+            opaque_elig['configured_peer'],
+            {'provider': 'pi', 'model': None, 'source': 'recovery_external_review'},
+        )
+        self.assertIn('opaque generic-router receipts remain rejected', opaque_elig['reason'])
+        d.store('switch', {
+            'switch_id': '8' * 24,
+            'resolved_route': new_route,
+            'old_route': {'provider': 'pi', 'model': 'openai/gpt-6.3-astra'},
+            'peer_eligibility': opaque_elig,
+        })
+        opaque_note = d.pr.stage_switch_note(d, 'code_review')
+        self.assertIn('Opaque generic-router receipts remain rejected', opaque_note)
+        self.assertNotIn('Same-family external review is allowed', opaque_note)
+
+        # 4. Route-only recovery (provider=None) preserves existing route-only behavior.
+        route_only_elig = d.pr.assess_peer_eligibility(
+            new_route,
+            ce_peer={},
+            recovery={'external_review': {'provider': None, 'route': 'claude/claude-opus-4'}},
+        )
+        self.assertEqual(route_only_elig['status'], 'independent')
+        self.assertFalse(route_only_elig['coincides_with_primary'])
+        self.assertTrue(route_only_elig['independent'])
+        self.assertEqual(
+            route_only_elig['configured_peer'],
+            {'provider': 'claude/claude-opus-4', 'model': None, 'source': 'recovery_external_review'},
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
