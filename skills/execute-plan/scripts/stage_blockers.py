@@ -745,10 +745,13 @@ def _next_attempt(d, stage, module):
     return number
 
 
+def evidence_filename(stage, module, attempt):
+    return f'execute-plan-stage-evidence-{_safe_slug(stage)}-{_safe_slug(module)}-attempt-{attempt}.json'
+
+
 def _evidence_path(stage, module, attempt):
     artifacts = Path(os.environ['ARTIFACTS_DIR'])
-    name = f'execute-plan-stage-evidence-{_safe_slug(stage)}-{_safe_slug(module)}-attempt-{attempt}.json'
-    return artifacts / name
+    return artifacts / evidence_filename(stage, module, attempt)
 
 
 def _write_evidence_file(path, payload):

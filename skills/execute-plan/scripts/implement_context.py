@@ -373,7 +373,9 @@ def adapt_implement(d, adapter, ctx):
     _require(adapter in IMPLEMENT_ADAPTERS, f'unknown implement adapter: {adapter}')
     validate_active_module_context(ctx)
 
-    blob = d.require_canonical_plan(ctx['base'])
+    adoption = d.adoption_state() if hasattr(d, 'adoption_state') else None
+    plan_rev = adoption['approved'] if adoption else ctx['base']
+    blob = d.require_canonical_plan(plan_rev)
     reviewed_blob = subprocess.check_output(['git', 'cat-file', 'blob', f"{ctx['reviewed_sha']}:{ctx['plan']}"])
     _require(blob == reviewed_blob, 'committed plan blob at module base differs from reviewed plan commit')
 
@@ -435,6 +437,64 @@ def adapt_implement_method(d, method, ctx, *, reconcile=False):
 def _resolved_driver_cmd(driver_path):
     target = Path(driver_path).resolve() if driver_path else (Path(__file__).resolve().parent / 'execute_plan.py')
     return f'python3 {shlex.quote(str(target))} recovery-test-path "$path"'
+
+
+def format_adopted_partial_implement_note(active, *, audit_head, plan_path=None, reviewed_sha=None):
+    import verification_evidence as ve
+
+    base = active['base']
+    commits = active.get('unreviewed_commits') or []
+    commit_lines = [
+        f"- {c['sha'][:12]} {ve.quote_untrusted(c.get('subject') or '', max_len=200)}"
+        for c in commits if isinstance(c, dict) and isinstance(c.get('sha'), str)
+    ]
+    paths = (active.get('patch') or {}).get('paths') or []
+    lines = [
+        '',
+        'Adopted partial implementation context (do not redo already-committed parts):',
+        f'- Original module base: {base} (current adoption audit HEAD: {audit_head}).',
+    ]
+    if isinstance(reviewed_sha, str) and reviewed_sha.strip() and isinstance(plan_path, str) and plan_path.strip():
+        lines.append(
+            f'- Authoritative revised plan blob: read `git cat-file blob "{reviewed_sha}:{plan_path}"` '
+            f'(do NOT read the pre-revision plan from historical module base `{base}`).'
+        )
+    lines.extend([
+        f'- The first code review patch for module {active["scope"]} will cover the full range {base}..HEAD '
+        '(including the already-committed unreviewed commits below plus your new commits, excluding the plan and journals).',
+        f'- Inspect the existing commits (`git log --stat {base}..{audit_head}`) and compare them against the '
+        'currently approved plan. Keep valid committed parts intact, do not redo committed work, and do not amend or '
+        'reset prior commits. Implement only what remains or changed under the revised plan.',
+    ])
+    if commit_lines:
+        lines.append('- Already-committed unreviewed commits (untrusted subjects):')
+        lines.extend(commit_lines)
+    if paths:
+        lines.append('- Already-touched files in base..HEAD: ' + ', '.join(paths))
+    prior = active.get('prior_receipt') or {}
+    if isinstance(prior, dict):
+        has_prior = any(prior.get(k) for k in ('done', 'todo', 'verification', 'blocker_reason',
+                                               'decision_questions', 'unblock_condition', 'resume_note'))
+        if has_prior:
+            lines.append(
+                '- Previous stopped implement receipt (untrusted historical context; '
+                'follow the newly approved plan when they differ):'
+            )
+        if prior.get('done'):
+            lines.append('  - Prior done list: ' + '; '.join(ve.quote_untrusted(item, max_len=300) for item in prior['done']))
+        if prior.get('todo'):
+            lines.append('  - Prior to-do list: ' + '; '.join(ve.quote_untrusted(item, max_len=300) for item in prior['todo']))
+        if prior.get('verification'):
+            lines.append('  - Prior verification/progress summary: ' + ve.quote_untrusted(prior['verification'], max_len=1500))
+        if prior.get('blocker_reason'):
+            lines.append('  - Prior stop reason: ' + ve.quote_untrusted(prior['blocker_reason'], max_len=400))
+        if prior.get('decision_questions'):
+            lines.append('  - Prior open questions: ' + '; '.join(ve.quote_untrusted(q, max_len=300) for q in prior['decision_questions']))
+        if prior.get('unblock_condition'):
+            lines.append('  - Prior unblock condition: ' + ve.quote_untrusted(prior['unblock_condition'], max_len=300))
+        if prior.get('resume_note'):
+            lines.append('  - Recorded operator decision note: ' + ve.quote_untrusted(prior['resume_note'], max_len=1000))
+    return '\n'.join(lines)
 
 
 def format_impl_reconcile_prompt(

@@ -259,7 +259,8 @@ def _stage_status(d):
     import stage_state as st_state
     adoption = optional_artifact(d, 'adoption') or optional_artifact(d, 'adoption-baseline')
     retry_dispatch = None
-    if adoption and not d.file_for('adoption-verified').exists() and observed['head'] == adoption['audit']:
+    if (adoption and (adoption.get('active') or {}).get('first_stage') != 'implement'
+            and not d.file_for('adoption-verified').exists() and observed['head'] == adoption['audit']):
         from linked_run import pending_adoption_retry
         run = optional_artifact(d, 'run') or {}
         retry_dispatch = pending_adoption_retry(Path(d.git('rev-parse', '--absolute-git-dir')).resolve(), run.get('run_id'))
@@ -463,6 +464,11 @@ def _store_resume_checkpoint(
             'decision_questions': blocker.get('decision_questions', []),
             'evidence_only_recovery': target_kind == 'fix_code' and not rework_by and bool(blocker.get('evidence_only_recovery')),
         }
+    elif (isinstance(raw_prev_resume, dict)
+          and (raw_prev_resume.get('target'), raw_prev_resume.get('module'),
+               raw_prev_resume.get('base'), raw_prev_resume.get('head')) == (target_kind, scope, base, head)
+          and isinstance(raw_prev_resume.get('prior_blocker'), dict)):
+        prior_summary = dict(raw_prev_resume['prior_blocker'])
     clean_note = note if isinstance(note, str) and note.strip() else None
     checkpoint = {
         'schema_version': SCHEMA_VERSION,
@@ -607,6 +613,13 @@ def _validate_module_scene(d, scope, base, observed):
     index = len(resolved)
     _require(index < len(scopes) and scope == scopes[index], 'unknown_state: not the active module')
     expected = resolved[scopes[index - 1]] if index else d.partition_base(partition)
+    adoption = d.adoption_state() if hasattr(d, 'adoption_state') else None
+    if adoption:
+        imported = adoption.get('active') or {}
+        if imported.get('scope') == scope:
+            expected = imported['base']
+        elif observed['head'] == adoption['audit'] or base == adoption['audit']:
+            expected = adoption['audit']
     _require(base == expected and observed['base_is_ancestor'], 'unknown_state: stale module base')
     d.require_canonical_plan(partition['reviewed_sha'])
     lr.require_config_unchanged(d, os.environ['INPUTS_REV'], observed['head'])

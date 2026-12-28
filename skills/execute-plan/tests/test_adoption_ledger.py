@@ -136,3 +136,70 @@ class AdoptionLedgerTest(unittest.TestCase):
         ctx = self.preview('U2:review')
         self.assertNotEqual(ctx.get('next_stage'), 'U2:review')
         self.assertFalse(ctx.get('final_clean'))
+
+    def test_partial_u3_implement_with_revised_plan_keeps_original_base_and_lists_commits(self):
+        # U1 and U5 skipped, U2 clean at u2_clean, U3 has two partial commits on u2_clean,
+        # and destination adds a plan-only commit modifying U3.
+        log, _ = ledger.wc.plan_journal_paths(self.plan)
+        log.write_text('clean review for U2\n')
+        u2_clean = self.commit('code review (U2): no findings')
+        u2_ver = dict(scope='U2', base=self.base, sha=self.verified, driver=['git diff --check'])
+        Path('u3_part1.py').write_text('part = 1\n')
+        c1 = self.commit('U3 part 1')
+        Path('u3_part2.py').write_text('part = 2\n')
+        c2 = self.commit('U3 part 2')
+        self.plan.write_text(self.plan.read_text().replace('Three.', 'Three, revised after human decision.'))
+        dest = self.commit('revise U3 in plan')
+        receipt = {
+            'status': 'blocked',
+            'verification': 'Done: u3_part1.py and u3_part2.py. To-do: u3_part3.py.',
+            'done': ['Implemented u3_part1.py and u3_part2.py'],
+            'todo': ['Implement u3_part3.py per revised plan'],
+            'blocker_category': 'human_decision_required',
+            'blocker_reason': 'Need format decision',
+            'decision_questions': ['Return JSON or YAML?'],
+            'unblock_condition': 'Clarify output format',
+            'verification_evidence': [],
+            'resume_note': 'Use JSON',
+        }
+        source = dict(
+            id='src-u3', version='0.11.3', head=c2, rev=self.base, review_policy={},
+            plan_result=dict(head=self.base, outcome='accepted_by_human'),
+            partition=self.part,
+            completed={'U2': u2_clean},
+            skipped=self.skip,
+            scope={'scope': 'U3', 'base': u2_clean},
+            artifacts={},
+            reviews=[dict(
+                scope='U2', outcome='clean', round=1, base=self.base, reviewed=self.verified, commit=u2_clean,
+                patch_sha256=ledger.patch_summary(driver, self.base, self.verified, ledger.journal_paths(self.plan))['sha256'],
+                verification=u2_ver,
+                report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+            )],
+            partial_implementation=dict(scope='U3', base=u2_clean, head=c2, receipt=receipt),
+            human_decision_blocker=dict(
+                category='human_decision_required', stage='modules.implement', module='U3',
+                reason='Need format decision', questions=['Return JSON or YAML?'],
+            ),
+        )
+        ctx = ledger.select_prefix(driver, self.plan, dest, [source], 'U3:implement')
+        self.assertTrue(ctx['available'])
+        self.assertEqual(ctx['next_stage'], 'U3:implement')
+        self.assertEqual(ctx['completed'], {'U2': u2_clean})
+        self.assertEqual(set(ctx['skipped']), {'U1', 'U5'})
+        self.assertEqual(ctx['active']['scope'], 'U3')
+        self.assertEqual(ctx['active']['base'], u2_clean)
+        self.assertEqual(ctx['active']['first_stage'], 'implement')
+        self.assertEqual([c['sha'] for c in ctx['active']['unreviewed_commits']], [c1, c2])
+        self.assertEqual(ctx['active']['prior_receipt']['done'], ['Implemented u3_part1.py and u3_part2.py'])
+        self.assertEqual(ctx['active']['prior_receipt']['todo'], ['Implement u3_part3.py per revised plan'])
+        self.assertEqual(ctx['open_questions'], ['Return JSON or YAML?'])
+        self.assertIn('plan_revision_changed', ctx['authorization_reasons'])
+        self.assertIn('imported_commits', ctx['authorization_reasons'])
+        self.assertTrue(any('Return JSON or YAML?' in r for r in ctx['authorization_reasons']))
+
+        # Extra unattributed non-plan code commit above source HEAD is still rejected.
+        Path('sneaky.py').write_text('x = 9\n')
+        dest2 = self.commit('unattributed code after partial source')
+        ctx2 = ledger.select_prefix(driver, self.plan, dest2, [source], 'U3:implement')
+        self.assertFalse(ctx2['available'])

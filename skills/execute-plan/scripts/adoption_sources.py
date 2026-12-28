@@ -17,6 +17,7 @@ from journal_commit import require_safe_file
 import linked_run as lr
 import plan_modules as pm
 from plan_markdown import extract_unit_ids
+import stage_blockers as sb
 import workflow_config as wc
 
 
@@ -34,6 +35,34 @@ VERIFY_NODES = {
     '0.11.3': ('simplify_verified', 'simplify_skipped', 'reuse_verified'),
 }
 STOPPED = ('failed', 'paused', 'cancelled', 'completed')
+_HARD_BLOCKER_CATEGORIES = frozenset({
+    'safety_refusal', 'git_failure', 'protected_path', 'git_hook_failure',
+    'verification_failed', 'unknown_state',
+})
+_RESUME_RESOLUTIONS = {
+    'plan_review': 'resumed_plan_review',
+    'size_modules': 'resumed_size_modules',
+    'implement': 'resumed_implement',
+    'impl_reconcile': 'resumed_impl_reconcile',
+    'simplify': 'resumed_simplify',
+    'code_review': 'resumed_review',
+    'fix_code': 'resumed_fix_code',
+}
+_RESUME_FROM_TARGETS = {
+    'plan_review': frozenset({'review_plan.plan_review'}),
+    'size_modules': frozenset({'size_modules'}),
+    'implement': frozenset({'modules.implement'}),
+    'impl_reconcile': frozenset({'modules.impl_reconcile'}),
+    'simplify': frozenset({'modules.simplify'}),
+    'code_review': frozenset({'modules.review_code', 'final_review.code_review'}),
+    'fix_code': frozenset({'modules.fix_code', 'final_review.fix_code'}),
+}
+_RESUME_RETIRED_ARTIFACTS = {
+    'implement': frozenset({'execute-plan-impl-reconcile.json', 'execute-plan-impl-handoff.json'}),
+    'impl_reconcile': frozenset({'execute-plan-impl-handoff.json'}),
+    'simplify': frozenset({'execute-plan-simplify-screen.json', 'execute-plan-simplify.json'}),
+    'fix_code': frozenset({'execute-plan-fix-evidence.json'}),
+}
 
 
 def _digest(data):
@@ -516,6 +545,20 @@ def _patch_metadata(git, plan, head, scope, root, artifacts, digests, *, adopted
     return meta
 
 
+def _unexcluded_scope_changes(git, plan, scope, base, rev, adopted):
+    code, journal = wc.plan_journal_paths(plan)
+    controls = scope.get('allowed_scope') or {}
+    specs = controls.get('protected_paths', [])
+    exclusions = {str(code), str(journal)}
+    adoption_active = ((adopted or {}).get('context') or {}).get('active') or {}
+    if adopted and (adoption_active.get('scope') == scope['scope'] or scope['scope'] == 'final-plan'):
+        allowed_metadata = {str(plan), str(plan.with_name(plan.stem + '-review.md'))}
+        exclusions |= allowed_metadata - git.paths(adopted['rev'], rev)
+    changes = git.paths(base, rev) - exclusions
+    has_protected = any(wc.is_protected_path(pathname, str(plan.parent), specs) for pathname in changes)
+    return changes, has_protected
+
+
 def _gate_artifacts(git, head, plan, scope, path, nodes, version, artifacts, reviews, inherited=None, adopted=None):
     """Only expose implementation/fix artifacts when a deterministic gate corroborates them."""
     for key in ('verified', 'impl-verified'):
@@ -530,18 +573,9 @@ def _gate_artifacts(git, head, plan, scope, path, nodes, version, artifacts, rev
         _, base, checked = receipt
         git.ancestor(base, checked)
         git.ancestor(checked, head)
-        code, journal = wc.plan_journal_paths(plan)
-        controls = scope.get('allowed_scope') or {}
-        specs = controls.get('protected_paths', [])
-        exclusions = {str(code), str(journal)}
-        adoption_active = ((adopted or {}).get('context') or {}).get('active') or {}
-        if adoption_active.get('scope') == scope['scope'] or scope['scope'] == 'final-plan' and adopted:
-            allowed_metadata = {str(plan), str(plan.with_name(plan.stem + '-review.md'))}
-            exclusions |= allowed_metadata - git.paths(adopted['rev'], checked)
-        changes = git.paths(base, checked) - exclusions
+        changes, has_protected = _unexcluded_scope_changes(git, plan, scope, base, checked, adopted)
         require(changes or scope['scope'] == 'final-plan', 'source verification records empty implementation')
-        require(not any(wc.is_protected_path(pathname, str(plan.parent), specs) for pathname in changes),
-                'source verification changed a protected path')
+        require(not has_protected, 'source verification changed a protected path')
         names = VERIFY_NODES[version] if key == 'verified' else ('impl_verified', 'reuse_impl_verified',
                                                                   'impl_reconcile_verified')
         allowed = path is not None and nodes.checked_tree(git, {f'modules.{n}' for n in names}, path, checked)
@@ -685,8 +719,101 @@ def _reviews(git, plan, head, scope, module_path, nodes, artifacts, meta, *, ado
     return reviews, None
 
 
-def _implementation_delivery(git, plan, head, scope, path, nodes, artifacts):
-    if path is None or 'verified' in artifacts or 'impl-verified' in artifacts:
+def _resume_target_matches_stage(target, stage):
+    return sb._instruction_target_matches_stage(target, stage) or (
+        target == 'implement' and stage in ('modules.impl_reconcile', 'modules.impl_reconcile_verified')
+    )
+
+
+def _validate_archived_blocker(root, record, artifacts, digests, head, *, required=False):
+    if 'stage-blocker' in artifacts:
+        return None
+    history = artifacts.get('stage-blocker-history')
+    resume = artifacts.get('stage-resume')
+    must_validate = required or (isinstance(resume, dict) and resume.get('prior_blocker') is not None)
+    if not must_validate and (history is None or resume is None):
+        return None
+    try:
+        return _check_archived_blocker(root, record, artifacts, digests, head, history, resume)
+    except ValueError:
+        if must_validate:
+            raise
+        return None
+
+
+def _check_archived_blocker(root, record, artifacts, digests, head, history, resume):
+    if not (isinstance(history, list) and history and isinstance(history[-1], dict) and isinstance(resume, dict)):
+        raise ValueError('missing source artifact from Archon terminal record: execute-plan-stage-blocker.json')
+    archived = history[-1]
+    require(archived.get('status') == 'blocked', 'archived stage blocker has invalid status')
+    target = resume.get('target')
+    require(isinstance(target, str) and target in _RESUME_RESOLUTIONS,
+            'archived stage blocker has invalid stage-resume target')
+    require(archived.get('resolution') == _RESUME_RESOLUTIONS[target],
+            'archived stage blocker resolution does not match stage-resume target')
+    require(resume.get('resume_from') in _RESUME_FROM_TARGETS[target],
+            'archived stage blocker stage-resume target does not match resume_from')
+    stage = archived.get('stage')
+    module = archived.get('module')
+    attempt = archived.get('attempt')
+    require(isinstance(stage, str) and bool(stage.strip()) and _resume_target_matches_stage(target, stage),
+            'archived stage blocker stage does not match stage-resume target')
+    require(isinstance(module, str) and bool(module.strip()) and resume.get('module') == module,
+            'archived stage blocker module does not match stage-resume')
+    require(type(attempt) is int and attempt >= 1, 'archived stage blocker has invalid attempt number')
+    obs = _object(archived.get('observed_git'), 'archived stage blocker observed_git')
+    require(obs.get('head') == head and resume.get('head') == head,
+            'archived stage blocker or stage-resume HEAD does not match source HEAD')
+    require(obs.get('base') == resume.get('base') and resume.get('dirty') is False,
+            'archived stage blocker or stage-resume base/worktree mismatch')
+    prior = _object(resume.get('prior_blocker'), 'stage-resume prior_blocker')
+    archived_qs = archived.get('decision_questions') or []
+    require(isinstance(archived_qs, list) and all(isinstance(q, str) and q.strip() for q in archived_qs),
+            'archived stage blocker has invalid decision_questions')
+    require(prior.get('category') == archived.get('category')
+            and prior.get('reason') == archived.get('reason')
+            and prior.get('attempt') == attempt
+            and (prior.get('decision_questions') or []) == archived_qs,
+            'archived stage blocker disagrees with stage-resume prior_blocker')
+    ev_raw = archived.get('evidence_file')
+    require(isinstance(ev_raw, str) and bool(ev_raw.strip()),
+            'archived stage blocker is missing evidence_file')
+    ev_path = _absolute(ev_raw)
+    expected_ev_name = sb.evidence_filename(stage, module, attempt)
+    require(ev_path.parent == root and ev_path.name == expected_ev_name and ev_path.name in digests,
+            'archived stage blocker evidence file is missing or belongs to another run/stage')
+    terminal_evidence = {
+        item['path'] for item in (record or {}).get('artifacts', {}).get('files', [])
+        if isinstance(item, dict) and isinstance(item.get('path'), str)
+        and item['path'].startswith('execute-plan-stage-evidence-') and '/' not in item['path']
+    }
+    if terminal_evidence:
+        require(ev_path.name in terminal_evidence,
+                'archived stage blocker evidence file is absent from Archon terminal record')
+    evidence = _object(artifacts.get(ev_path.stem.removeprefix('execute-plan-')), 'archived stage evidence')
+    require(evidence.get('stage') == stage and evidence.get('module') == module
+            and evidence.get('attempt') == attempt
+            and evidence.get('observed_git') == obs
+            and evidence.get('raw_receipt') == archived.get('raw_receipt'),
+            'archived stage blocker disagrees with immutable stage evidence')
+    ev_cat, ev_reason = evidence.get('category'), evidence.get('reason')
+    cat_matches = (archived.get('category') == ev_cat and archived.get('reason') == ev_reason) or (
+        archived.get('category') == 'human_decision_required' and archived.get('reason') == f'{ev_cat}: {ev_reason}'
+    )
+    require(cat_matches, 'archived stage blocker category or reason disagrees with immutable stage evidence')
+    require(set(sb.receipt_questions(evidence.get('raw_receipt'))) <= set(archived_qs),
+            'archived stage blocker omitted decision questions from immutable receipt evidence')
+    if archived.get('category') == 'human_decision_required':
+        resume_qs = resume.get('decision_questions') or []
+        require(resume.get('answers_decision') is True
+                and isinstance(resume.get('note'), str) and bool(resume['note'].strip())
+                and isinstance(resume_qs, list) and set(archived_qs) <= set(resume_qs),
+                'archived human_decision_required blocker lacks a valid recorded decision in stage-resume')
+    return {'archived': archived, 'evidence_file': ev_path.name, 'evidence_category': ev_cat, 'resume': resume}
+
+
+def _latest_implement_receipt(path, nodes):
+    if path is None:
         return None, None
     agents = [n for p, n in nodes.archived if p == path and n['node_id'] == 'modules.implement'
               and n['state'] == 'completed' and type(n['order']) is int]
@@ -694,18 +821,33 @@ def _implementation_delivery(git, plan, head, scope, path, nodes, artifacts):
         return None, None
     latest = max(agents, key=lambda n: n['order'])
     receipt = _decode(latest.get('output'))
+    return (latest, receipt) if isinstance(receipt, dict) else (latest, None)
+
+
+def _implementation_delivery(git, plan, head, scope, path, nodes, artifacts, *,
+                             resumed_blocker=None, latest_impl=None):
+    if path is None or 'verified' in artifacts or 'impl-verified' in artifacts:
+        return None, None
+    latest, receipt = _latest_implement_receipt(path, nodes) if latest_impl is None else latest_impl
     if not isinstance(receipt, dict):
         return None, None
+    resumed_hd = bool(
+        resumed_blocker
+        and resumed_blocker['archived'].get('category') == 'human_decision_required'
+        and scope is not None and resumed_blocker['archived'].get('module') == scope['scope']
+    )
     blocker = receipt.get('blocker')
-    if isinstance(blocker, dict) and blocker.get('category') in ('human_decision_required', 'safety_refusal'):
+    if isinstance(blocker, dict) and blocker.get('category') in _HARD_BLOCKER_CATEGORIES:
         return None, blocker['category']
+    if isinstance(blocker, dict) and blocker.get('category') == 'human_decision_required':
+        return None, None if resumed_hd else 'human_decision_required'
     if (receipt.get('status') != 'complete' or receipt.get('not_published') is not True or blocker is not None
             or not isinstance(receipt.get('verification'), str) or not receipt['verification'].strip()):
         return None, None
     handoff = receipt.get('handoff') or {}
     if isinstance(handoff, dict) and any(isinstance(c, dict) and c.get('routing') == 'blocker'
                                         for c in handoff.get('settled_decision_conflicts', [])):
-        return None, 'source implementation has unresolved human decisions'
+        return None, None if resumed_hd else 'human_decision_required'
     gate = [n for p, n in nodes.archived if p == path and n['node_id'] in ('modules.verified', 'modules.impl_verified')
             and type(n['order']) is int and n['order'] > latest['order']]
     if not gate:
@@ -734,29 +876,178 @@ def _implementation_delivery(git, plan, head, scope, path, nodes, artifacts):
     return {'scope': scope['scope'], 'base': base, 'head': checked, 'attempt': latest['attempt']}, None
 
 
-def _blocked(record, artifacts):
-    blocker = artifacts.get('stage-blocker')
-    if isinstance(blocker, dict) and blocker.get('status') == 'blocked' and blocker.get('category') in (
-            'human_decision_required', 'safety_refusal', 'git_failure', 'protected_path', 'git_hook_failure'):
+def _string_list(value):
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    if isinstance(value, list):
+        return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _partial_receipt_summary(raw_receipt, source_blocker, stage_resume):
+    receipt = raw_receipt if isinstance(raw_receipt, dict) else {}
+    blocker = receipt.get('blocker') if isinstance(receipt.get('blocker'), dict) else {}
+    sb_doc = source_blocker if isinstance(source_blocker, dict) else {}
+    sr_doc = stage_resume if isinstance(stage_resume, dict) else {}
+    verification = receipt.get('verification')
+    if not (isinstance(verification, str) and verification.strip()):
+        verification = None
+    elif len(verification) > 4000:
+        verification = verification[:4000] + '...'
+    done = _string_list(receipt.get('done'))
+    todo = _string_list(receipt.get('todo')) or _string_list(receipt.get('to_do')) or _string_list(receipt.get('remaining'))
+    questions = list(dict.fromkeys([
+        *_string_list(sb_doc.get('decision_questions')),
+        *sb.receipt_questions(receipt),
+    ]))
+    ev = receipt.get('verification_evidence')
+    verification_evidence = ev[:8] if isinstance(ev, list) and ev else []
+    note = sr_doc.get('note') if isinstance(sr_doc.get('note'), str) and sr_doc['note'].strip() else None
+    summary = {
+        'status': receipt.get('status'),
+        'verification': verification,
+        'done': done,
+        'todo': todo,
+        'blocker_category': blocker.get('category') or sb_doc.get('category'),
+        'blocker_reason': blocker.get('reason') or sb_doc.get('reason'),
+        'decision_questions': questions,
+        'unblock_condition': blocker.get('unblock_condition') or sb_doc.get('unblock_condition'),
+        'verification_evidence': verification_evidence,
+        'resume_note': note,
+    }
+    return summary
+
+
+def _partial_implementation(git, plan, head, scope, path, nodes, artifacts, adopted, resumed_blocker,
+                            *, latest_impl=None):
+    if (scope is None or scope.get('scope') == 'final-plan'
+            or 'verified' in artifacts or 'impl-verified' in artifacts):
+        return None, None
+    base = scope['base']
+    if base == head:
+        return None, None
+    active_adopted = bool(adopted and (adopted.get('active') or {}).get('scope') == scope['scope'])
+    protected_start = adopted['audit'] if active_adopted else base
+    specs = (scope.get('allowed_scope') or {}).get('protected_paths', [])
+    if any(wc.is_protected_path(pathname, str(plan.parent), specs) for pathname in git.paths(protected_start, head)):
+        return None, 'protected_path'
+    changed, has_protected = _unexcluded_scope_changes(git, plan, scope, base, head, adopted)
+    if not changed or has_protected:
+        return None, None
+    source_blocker = None
+    stage_resume = None
+    active_blocker = artifacts.get('stage-blocker')
+    if (isinstance(active_blocker, dict) and active_blocker.get('module') == scope['scope']
+            and str(active_blocker.get('stage') or '').startswith(('modules.impl', 'modules.verified'))):
+        source_blocker = active_blocker
+    elif (resumed_blocker and resumed_blocker['archived'].get('module') == scope['scope']
+          and str(resumed_blocker['archived'].get('stage') or '').startswith(('modules.impl', 'modules.verified'))):
+        source_blocker = resumed_blocker['archived']
+        stage_resume = resumed_blocker['resume']
+    raw_receipt = source_blocker.get('raw_receipt') if isinstance(source_blocker, dict) else None
+    if not isinstance(raw_receipt, dict):
+        _, raw_receipt = _latest_implement_receipt(path, nodes) if latest_impl is None else latest_impl
+    return {
+        'scope': scope['scope'],
+        'base': base,
+        'head': head,
+        'receipt': _partial_receipt_summary(raw_receipt, source_blocker, stage_resume),
+    }, None
+
+
+def _blocker_hard_category(blocker, artifacts, *, evidence_category=None):
+    if not isinstance(blocker, dict) or blocker.get('status') != 'blocked':
+        return None
+    if blocker.get('category') in _HARD_BLOCKER_CATEGORIES:
         return blocker['category']
-    for node in (record or {}).get('nodes', []):
-        if node.get('state') != 'failed':
-            continue
-        error = str(node.get('error') or '')
+    if evidence_category in _HARD_BLOCKER_CATEGORIES:
+        return evidence_category
+    ev_raw = blocker.get('evidence_file')
+    if isinstance(ev_raw, str) and ev_raw.strip():
+        ev_key = Path(ev_raw).stem.removeprefix('execute-plan-')
+        ev = artifacts.get(ev_key)
+        if isinstance(ev, dict) and ev.get('category') in _HARD_BLOCKER_CATEGORIES:
+            return ev['category']
+    raw = blocker.get('raw_receipt')
+    raw_blocker = raw.get('blocker') if isinstance(raw, dict) else None
+    if isinstance(raw_blocker, dict) and raw_blocker.get('category') in _HARD_BLOCKER_CATEGORIES:
+        return raw_blocker['category']
+    obs = blocker.get('observed_git')
+    if isinstance(obs, dict) and obs.get('protected_paths'):
+        return 'protected_path'
+    return None
+
+
+def _blocked(record, artifacts, *, resumed_blocker=None):
+    blocker = artifacts.get('stage-blocker')
+    hard = _blocker_hard_category(blocker, artifacts)
+    if hard:
+        return hard
+    if resumed_blocker is not None:
+        hard = _blocker_hard_category(
+            resumed_blocker['archived'], artifacts,
+            evidence_category=resumed_blocker.get('evidence_category'),
+        )
+        if hard:
+            return hard
+    failed_errors = [
+        str(node.get('error') or '')
+        for node in (record or {}).get('nodes', [])
+        if node.get('state') == 'failed'
+    ]
+    for error in failed_errors:
         if re.search(r'git hook stopped|git hook failed|pre-commit hook failed|protected path\(s\) modified|modified protected workflow', error, re.I):
             return 'source Git hook or protected path blocker'
-        if re.search(r'\bsafety[_ ]refusal\b|\bhuman_decision_required\b', error, re.I):
-            return 'source safety refusal or unresolved human decision'
+        if re.search(r'\bsafety[_ ]refusal\b', error, re.I):
+            return 'safety_refusal'
     recovery = artifacts.get('recovery')
-    if isinstance(recovery, dict):
-        report = recovery.get('report')
-        if isinstance(report, dict):
-            external = report.get('external_review')
-            if report.get('decisions'):
-                return 'source review has unresolved human decisions'
-            if isinstance(external, dict) and external.get('failure_class') == 'safety_refusal':
-                return 'source review recorded a safety refusal'
+    report = recovery.get('report') if isinstance(recovery, dict) else None
+    report = report if isinstance(report, dict) else None
+    external = report.get('external_review') if report is not None else None
+    if isinstance(external, dict) and external.get('failure_class') == 'safety_refusal':
+        return 'source review recorded a safety refusal'
+    if isinstance(blocker, dict) and blocker.get('status') == 'blocked' and blocker.get('category') == 'human_decision_required':
+        return 'human_decision_required'
+    if report is not None and report.get('decisions'):
+        return 'source review has unresolved human decisions'
+    resumed_hd = bool(resumed_blocker and resumed_blocker['archived'].get('category') == 'human_decision_required')
+    if not resumed_hd and any(re.search(r'\bhuman_decision_required\b', err, re.I) for err in failed_errors):
+        return 'human_decision_required'
     return None
+
+
+def _human_decision_blocker(record, artifacts, path, nodes, blocked, *, latest_impl=None):
+    if blocked != 'human_decision_required':
+        return None
+    blocker = artifacts.get('stage-blocker')
+    questions = []
+    stage = module = reason = None
+    if isinstance(blocker, dict) and blocker.get('status') == 'blocked' and blocker.get('category') == 'human_decision_required':
+        stage = blocker.get('stage')
+        module = blocker.get('module')
+        reason = blocker.get('reason')
+        questions.extend(_string_list(blocker.get('decision_questions')))
+        questions.extend(sb.receipt_questions(blocker.get('raw_receipt')))
+    _, receipt = _latest_implement_receipt(path, nodes) if latest_impl is None else latest_impl
+    if isinstance(receipt, dict):
+        questions.extend(sb.receipt_questions(receipt))
+        if reason is None and isinstance(receipt.get('blocker'), dict):
+            reason = receipt['blocker'].get('reason')
+    if not questions and isinstance(reason, str) and reason.strip():
+        questions.append(reason.strip())
+    if not questions:
+        for node in (record or {}).get('nodes', []):
+            if node.get('state') == 'failed' and re.search(r'\bhuman_decision_required\b', str(node.get('error') or ''), re.I):
+                questions.append(str(node['error']).strip())
+                stage = stage or node.get('node_id')
+                break
+    return {
+        'category': 'human_decision_required',
+        'stage': stage,
+        'module': module,
+        'reason': reason,
+        'questions': list(dict.fromkeys(questions)),
+    }
 
 
 def _load_source(run_id, plan, common, call, ancestors=()):
@@ -826,10 +1117,25 @@ def _load_source(run_id, plan, common, call, ancestors=()):
         digests[path.name] = _digest(data)
         if path.suffix == '.json':
             artifacts[path.stem.removeprefix('execute-plan-')] = json.loads(data)
+    all_retirable = {'execute-plan-stage-blocker.json'}.union(*_RESUME_RETIRED_ARTIFACTS.values())
+    missing_artifacts = set()
     for item in (record or {}).get('artifacts', {}).get('files', []):
         name = item['path']
-        if name.startswith('execute-plan-') and '/' not in name:
-            require(name in digests, f'missing source artifact from Archon terminal record: {name}')
+        if name.startswith('execute-plan-') and '/' not in name and name not in digests:
+            require(name in all_retirable, f'missing source artifact from Archon terminal record: {name}')
+            missing_artifacts.add(name)
+    resumed_blocker = _validate_archived_blocker(
+        root, record, artifacts, digests, head, required=bool(missing_artifacts),
+    )
+    if missing_artifacts:
+        require(resumed_blocker is not None,
+                f'missing source artifact from Archon terminal record: {sorted(missing_artifacts)[0]}')
+        allowed_missing = {'execute-plan-stage-blocker.json'} | _RESUME_RETIRED_ARTIFACTS.get(
+            resumed_blocker['resume']['target'], frozenset(),
+        )
+        unexpected = sorted(missing_artifacts - allowed_missing)
+        if unexpected:
+            raise ValueError(f'missing source artifact from Archon terminal record: {unexpected[0]}')
     marker = _object(artifacts.get('run'), 'run (missing source intake artifact)')
     expected = dict(run_id=run_id, workspace=str(cwd), git_dir=str(gitdir), artifacts_dir=str(root),
                     branch=branch, rev=rev, plan=str(plan))
@@ -852,6 +1158,18 @@ def _load_source(run_id, plan, common, call, ancestors=()):
     partition, completed, skipped, state, scopes, resolved = _partition(
         git, plan, rev, head, run_id, kind, nodes, artifacts, call, adopted)
     scope, module_path = _scope(git, plan, rev, head, partition, scopes, resolved, artifacts, nodes, version, adopted)
+    if resumed_blocker is not None:
+        archived = resumed_blocker['archived']
+        stage_name = archived['stage']
+        if stage_name.startswith(('modules.', 'final_review.', 'continued_module_review.')):
+            require(scope is not None and archived['module'] == scope['scope']
+                    and archived['observed_git'].get('base') == scope['base'],
+                    'archived stage blocker does not match active source module or base')
+        elif stage_name.startswith('review_plan.'):
+            require(archived['module'] == 'plan' and archived['observed_git'].get('base') == rev,
+                    'archived plan stage blocker does not match source plan revision')
+        elif stage_name in ('size_modules', 'partition'):
+            require(archived['module'] == 'partition', 'archived sizing stage blocker has unexpected module')
     plan_result, plan_blocked = _plan_result(git, plan, head, nodes, artifacts, digests)
     sizing_base = nodes.output((), 'sizing_base')
     proposal = _decode(nodes.output((('sizing', 1),), 'sizing.size_modules') or nodes.output((), 'size_modules'))
@@ -913,7 +1231,18 @@ def _load_source(run_id, plan, common, call, ancestors=()):
                 require(review['verification'] == verification, 'review verification disagrees with module journal')
             review['verification'] = {**verification, 'scope': review['scope'],
                                       'base': review['base'], 'sha': review['reviewed']}
-    implementation, delivery_blocked = _implementation_delivery(git, plan, head, scope, module_path, nodes, artifacts)
+    latest_impl = _latest_implement_receipt(module_path, nodes)
+    implementation, delivery_blocked = _implementation_delivery(
+        git, plan, head, scope, module_path, nodes, artifacts,
+        resumed_blocker=resumed_blocker, latest_impl=latest_impl,
+    )
+    partial_implementation, partial_blocked = (
+        (None, None) if implementation is not None
+        else _partial_implementation(
+            git, plan, head, scope, module_path, nodes, artifacts, adopted, resumed_blocker,
+            latest_impl=latest_impl,
+        )
+    )
     parent_proof = None
     def inherited(key, receipt):
         nonlocal parent_proof
@@ -931,17 +1260,27 @@ def _load_source(run_id, plan, common, call, ancestors=()):
                     'adopted acceptance plan disagrees with its source')
             plan_result = {'outcome':'accepted_by_human', 'head':retained['head'],
                            'attribution':retained.get('attribution')}
+        elif adopted.get('authorization') and 'plan_revision_changed' in (adopted['context'].get('authorization_reasons') or []):
+            plan_result = {'outcome': 'accepted_by_human', 'head': adopted['rev'],
+                           'attribution': adopted['authorization']}
     require(git.git('rev-parse', '--verify', 'HEAD^{commit}') == head
             and not git.git('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'),
             'source checkout changed while reading evidence')
+    stage_blocked = _blocked(record, artifacts, resumed_blocker=resumed_blocker)
+    candidates = [b for b in (plan_blocked, code_blocked, delivery_blocked, partial_blocked, stage_blocked) if b]
+    hard = next((b for b in candidates if b != 'human_decision_required'), None)
+    blocked = hard or (candidates[0] if candidates else None)
+    human_decision = _human_decision_blocker(
+        record, artifacts, module_path, nodes, blocked, latest_impl=latest_impl,
+    )
     return dict(id=run_id, version=version, head=head, rev=rev, project_id=run['codebase_id'],
                 cwd=str(cwd), gitdir=str(gitdir), runtime=str(home), binding={
                     'runtime': runtime_digest, 'run': _json_digest(run), 'attempts': _json_digest(nodes.archived),
                     'artifacts': digests, 'lineage': _json_digest(lineage), 'branch': branch, 'head': head},
                 partition=partition, modules_state=state, completed=completed, skipped=skipped, scope=scope,
                 artifacts=artifacts, lineage=lineage, plan_result=plan_result, sizing=sizing, reviews=reviews,
-                implementation=implementation, blocked=plan_blocked or code_blocked or delivery_blocked
-                or _blocked(record, artifacts))
+                implementation=implementation, partial_implementation=partial_implementation,
+                resumed_blocker=resumed_blocker, human_decision_blocker=human_decision, blocked=blocked)
 
 
 def load_source(d, run_id, plan, common, *, archon_fn=None):

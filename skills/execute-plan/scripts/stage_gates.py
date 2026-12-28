@@ -73,6 +73,15 @@ def _run_verify_with_diagnostics(d, paths, *, stage, module, base, raw_receipt=N
         raise ValueError(sb.format_blocker_error(rec, d.file_for('stage-blocker'), prefix=prefix)) from exc
 
 
+def _protected_hits(d, scope, rev, paths):
+    hits = set(sb.protected_paths_for(d, paths))
+    adoption = d.adoption_state() if hasattr(d, 'adoption_state') else None
+    if adoption and (adoption.get('active') or {}).get('scope') == scope:
+        post_audit = d.git_paths(*d.TREE_PATHS, adoption['audit'], rev)
+        hits |= set(sb.protected_paths_for(d, post_audit))
+    return sorted(hits)
+
+
 def _check_module_commit(d, scope, base, rev, *, stage, raw_receipt, process, run_checks=True, recovery_paths=(), saved_checks=None, record_blocker=True):
     """Apply checkout guards even when reusing an unchanged commit's checks."""
     def stop(reason, category='unknown_state', prefix=None, *, drop_handoff=False):
@@ -132,9 +141,9 @@ def _check_module_commit(d, scope, base, rev, *, stage, raw_receipt, process, ru
              prefix='implementation blocked', drop_handoff=True)
     try:
         paths = d.cumulative()
+        protected_hits = _protected_hits(d, scope, rev, paths)
     except (OSError, subprocess.CalledProcessError) as exc:
         stop(f'cannot enumerate committed paths: {exc}', 'environment_unavailable')
-    protected_hits = sb.protected_paths_for(d, paths)
     if not paths or protected_hits:
         reason = ('empty implementation: no net changes committed beyond module base'
                   if not paths else f'modified protected workflow/plan artifacts: {", ".join(protected_hits)}')
@@ -177,7 +186,8 @@ def _check_module_commit(d, scope, base, rev, *, stage, raw_receipt, process, ru
         d.require_branch()
         if d.head() != rev or d.dirty():
             raise ValueError('verification changed the implementation')
-        d.require_canonical_plan(rev)
+        adoption = d.adoption_state() if hasattr(d, 'adoption_state') else None
+        d.require_canonical_plan(adoption['approved'] if adoption else rev)
     except (OSError, subprocess.CalledProcessError) as exc:
         stop(str(exc), 'environment_unavailable')
     except ValueError as exc:
@@ -1468,7 +1478,7 @@ def check_receipt_readonly(d, *argv, receipt_text=None):
         if anc.returncode != 0:
             issues.append('HEAD is not descended from module base')
         paths = d.cumulative()
-        protected_hits = sb.protected_paths_for(d, paths)
+        protected_hits = _protected_hits(d, scope, rev, paths)
         if not paths:
             issues.append('empty implementation: no net changes committed beyond module base')
         if protected_hits:

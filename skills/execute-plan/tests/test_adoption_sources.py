@@ -83,23 +83,24 @@ class AdoptionSourceTest(unittest.TestCase):
     def load(self, common=None):
         return load_source(None, RUN, Path(PLAN), common or self.common, archon_fn=self.archon)
 
-    def record_partition(self, groups=None):
+    def record_partition(self, groups=None, reviewed_sha=None):
         groups = groups or [{'refs': ['U1'], 'reason': 'one unit', 'acceptance': 'test it'}]
-        state = pm.initial_state(PLAN, RUN, self.rev, self.rev, 'example-code-review.md', groups, b'')
+        rev_sha = reviewed_sha or self.rev
+        state = pm.initial_state(PLAN, RUN, self.rev, rev_sha, 'example-code-review.md', groups, b'')
         path = self.cwd / 'docs/example-plan-modules.md'
         path.write_text(pm.render_run(state))
         self.git(self.cwd, 'add', '.')
         self.git(self.cwd, 'commit', '-qm', pm.PARTITION_SUBJECT)
-        partition = {'reviewed_sha': self.rev, 'partition_sha': self.git(self.cwd, 'rev-parse', 'HEAD'),
+        partition = {'reviewed_sha': rev_sha, 'partition_sha': self.git(self.cwd, 'rev-parse', 'HEAD'),
                      'modules': groups}
         self.put('partition', partition)
         self.put('modules-state', state)
         self.record['nodes'].append({'node_id': 'partition', 'state': 'completed'})
         return partition
 
-    def module_scope(self, base):
+    def module_scope(self, base, reviewed_sha=None):
         return dict(scope='U1', base=base, plan=PLAN, review_plan=PLAN, reason='one unit', acceptance='test it',
-                    approved_sha=self.rev, reviewed_sha=self.rev, refs=['U1'], module_index=1, module_count=1,
+                    approved_sha=self.rev, reviewed_sha=reviewed_sha or self.rev, refs=['U1'], module_index=1, module_count=1,
                     is_whole_plan=True, other_modules=[], allowed_scope={
                         'editable': 'Repository files needed to implement and test only the active module, excluding protected paths.',
                         'protected_paths': wc.protected_path_specs('docs'), 'excluded_modules': [],
@@ -375,3 +376,482 @@ class AdoptionSourceTest(unittest.TestCase):
         self.put('completed', {'U1': partition['partition_sha']})
         with self.assertRaisesRegex(ValueError, 'complet|review'):
             self.load()
+
+    def _write_blocker_state(self, base, head, scope, category='human_decision_required', *, questions=None, receipt=None):
+        import stage_blockers as sb
+        qs = list(questions) if questions is not None else (['Use option A or B?'] if category == 'human_decision_required' else [])
+        raw_receipt = receipt if receipt is not None else {
+            'status': 'blocked',
+            'not_published': True,
+            'behavior_change': False,
+            'verification': 'Done: part1.py and part2.py committed. To-do: wire option A/B in part3.py.',
+            'done': ['Committed part1.py and part2.py'],
+            'todo': ['Wire chosen option in part3.py'],
+            'verification_evidence': [],
+            'skills': [],
+            'blocker': {
+                'category': category,
+                'reason': 'Need product choice' if category == 'human_decision_required' else f'{category} failure',
+                'questions': qs,
+                'unblock_condition': 'Answer question',
+                'retryable': False,
+            },
+            'handoff': None,
+        }
+        observed = {'head': head, 'base': base, 'dirty': False, 'commits_ahead': 2,
+                    'changed_paths': ['part1.py', 'part2.py'], 'protected_paths': []}
+        ev_name = f"execute-plan-stage-evidence-{sb._safe_slug('modules.implement')}-{sb._safe_slug('U1')}-attempt-1.json"
+        ev_path = self.artifacts / ev_name
+        evidence = {
+            'schema_version': 1,
+            'stage': 'modules.implement',
+            'module': 'U1',
+            'attempt': 1,
+            'category': category,
+            'reason': raw_receipt['blocker']['reason'],
+            'raw_receipt': raw_receipt,
+            'raw_output': None,
+            'process': None,
+            'observed_git': observed,
+        }
+        ev_path.write_text(json.dumps(evidence))
+        blocker = {
+            'schema_version': 1,
+            'status': 'blocked',
+            'category': category,
+            'stage': 'modules.implement',
+            'module': 'U1',
+            'attempt': 1,
+            'reason': raw_receipt['blocker']['reason'],
+            'decision_questions': qs,
+            'unblock_condition': 'Answer question',
+            'resume_from': 'modules.implement',
+            'retry_policy': {'safe_to_retry': False, 'max_retries': 0, 'retry_reason': 'blocked'},
+            'observed_git': observed,
+            'raw_receipt': raw_receipt,
+            'raw_output': None,
+            'process': None,
+            'evidence_file': str(ev_path),
+            'history': [],
+        }
+        self.path('stage-blocker-history').unlink(missing_ok=True)
+        self.path('stage-resume').unlink(missing_ok=True)
+        self.put('stage-blocker', blocker)
+        self.record['artifacts']['files'] = [
+            {'path': 'execute-plan-stage-blocker.json'},
+            {'path': ev_name},
+        ]
+        self.record['nodes'] = [
+            {'node_id': 'intake', 'state': 'completed'},
+            {'node_id': 'partition', 'state': 'completed'},
+            {'node_id': 'modules.impl_verified', 'state': 'failed',
+             'error': f'implementation blocked [{category}]: {raw_receipt["blocker"]["reason"]}'},
+        ]
+        loop = [{'groupId': 'modules', 'iteration': 1}]
+        self.run['loop_rounds'] = [
+            r for r in self.run['loop_rounds'] if r.get('loop_group_path') != loop
+        ] + [{'loop_group_path': loop, 'nodes': [
+            {'node_id': 'modules.module', 'state': 'completed', 'output': json.dumps(scope)},
+            {'node_id': 'modules.implement', 'state': 'completed', 'output': json.dumps(raw_receipt)},
+            {'node_id': 'modules.impl_verified', 'state': 'failed'},
+        ]}]
+        self.events = [{'event_type': 'node_completed', 'step_name': 'modules.implement', 'id': 'ev1',
+                        'workflow_run_id': RUN, 'event_order': 1,
+                        'data': {'node_output': json.dumps(raw_receipt), 'invocation': {'loopPath': loop},
+                                 'attempt': {'id': 'att1', 'checkoutStart': None}}}]
+        return blocker, ev_path
+
+    def _setup_blocked_u1(self, category='human_decision_required', *, questions=None, receipt=None, reviewed_sha=None):
+        self.version('0.11.3')
+        partition = self.record_partition(reviewed_sha=reviewed_sha)
+        base = partition['partition_sha']
+        scope = self.module_scope(base, reviewed_sha=reviewed_sha)
+        self.put('scope', scope)
+        (self.cwd / 'part1.py').write_text('a = 1\n')
+        self.git(self.cwd, 'add', '.')
+        self.git(self.cwd, 'commit', '-qm', 'U1 part 1')
+        (self.cwd / 'part2.py').write_text('b = 2\n')
+        self.git(self.cwd, 'add', '.')
+        self.git(self.cwd, 'commit', '-qm', 'U1 part 2')
+        head = self.git(self.cwd, 'rev-parse', 'HEAD')
+        blocker, ev_path = self._write_blocker_state(base, head, scope, category, questions=questions, receipt=receipt)
+        return base, head, blocker, ev_path
+
+    def _archive_with_resume(self, base, head, blocker, *, target='implement', resume_from='modules.implement',
+                             module='U1', resume_head=None, resolution='resumed_implement',
+                             note='Use option A', answers_decision=True):
+        archived = {k: v for k, v in blocker.items() if k != 'history'}
+        archived['resolution'] = resolution
+        self.put('stage-blocker-history', [archived])
+        self.path('stage-blocker').unlink()
+        resume = {
+            'schema_version': 1,
+            'target': target,
+            'resume_from': resume_from,
+            'module': module,
+            'base': base,
+            'head': resume_head or head,
+            'worktree_digest': '0' * 64,
+            'dirty': False,
+            'commits_ahead': 2,
+            'changed_paths': ['part1.py', 'part2.py'],
+            'prior_blocker': {
+                'category': blocker['category'],
+                'reason': blocker['reason'],
+                'attempt': blocker['attempt'],
+                'decision_questions': blocker['decision_questions'],
+                'evidence_only_recovery': False,
+            },
+            'note': note,
+        }
+        if answers_decision:
+            resume['answers_decision'] = True
+            resume['decision_questions'] = list(blocker['decision_questions'])
+        self.put('stage-resume', resume)
+        return archived, resume
+
+    def test_accepts_blocker_archived_by_legitimate_resume_stage_and_binds_evidence(self):
+        base, head, blocker, ev_path = self._setup_blocked_u1('human_decision_required')
+        self._archive_with_resume(base, head, blocker)
+        data = self.load()
+        self.assertIsNone(data['blocked'])
+        self.assertIn('execute-plan-stage-blocker-history.json', data['binding']['artifacts'])
+        self.assertIn('execute-plan-stage-resume.json', data['binding']['artifacts'])
+        self.assertIn(ev_path.name, data['binding']['artifacts'])
+        self.assertEqual(data['partial_implementation']['base'], base)
+        self.assertEqual(data['partial_implementation']['head'], head)
+        self.assertEqual(data['partial_implementation']['receipt']['done'], ['Committed part1.py and part2.py'])
+        self.assertEqual(data['partial_implementation']['receipt']['todo'], ['Wire chosen option in part3.py'])
+        self.assertEqual(data['partial_implementation']['receipt']['resume_note'], 'Use option A')
+
+    def test_rejects_deleted_altered_or_mismatched_archived_blocker(self):
+        # 1) Blocker deleted by hand (no history / no resume)
+        base, head, blocker, ev_path = self._setup_blocked_u1('human_decision_required')
+        self.path('stage-blocker').unlink()
+        with self.assertRaisesRegex(ValueError, 'missing source artifact.*stage-blocker'):
+            self.load()
+
+        # 2) Archive altered: (a) disagrees with stage-resume prior_blocker, (b) disagrees with immutable evidence file
+        self.put('stage-blocker', blocker)
+        archived, resume = self._archive_with_resume(base, head, blocker)
+        archived['reason'] = 'tampered reason'
+        self.put('stage-blocker-history', [archived])
+        with self.assertRaisesRegex(ValueError, 'prior_blocker'):
+            self.load()
+        resume['prior_blocker']['reason'] = 'tampered reason'
+        self.put('stage-resume', resume)
+        with self.assertRaisesRegex(ValueError, 'immutable stage evidence'):
+            self.load()
+
+        # 3) Resume record for another stage
+        self.put('stage-blocker', blocker)
+        self._archive_with_resume(base, head, blocker, target='simplify', resume_from='modules.simplify',
+                                  resolution='resumed_simplify')
+        with self.assertRaisesRegex(ValueError, 'archived|blocker|stage'):
+            self.load()
+
+        # 4) Resume record for another HEAD
+        self.put('stage-blocker', blocker)
+        self._archive_with_resume(base, head, blocker, resume_head=base)
+        with self.assertRaisesRegex(ValueError, 'archived|blocker|HEAD'):
+            self.load()
+
+        # 5) Resume record for another module
+        self.put('stage-blocker', blocker)
+        self._archive_with_resume(base, head, blocker, module='U2')
+        with self.assertRaisesRegex(ValueError, 'archived|blocker|module'):
+            self.load()
+
+        # 6) Negative decision-answer / evidence / base checks on archived human_decision_required
+        self.put('stage-blocker', blocker)
+        self._archive_with_resume(base, head, blocker, answers_decision=False)
+        with self.assertRaisesRegex(ValueError, 'recorded decision'):
+            self.load()
+
+        self.put('stage-blocker', blocker)
+        self._archive_with_resume(base, head, blocker, note='   ')
+        with self.assertRaisesRegex(ValueError, 'recorded decision'):
+            self.load()
+
+        self.put('stage-blocker', blocker)
+        _, bad_qs_resume = self._archive_with_resume(base, head, blocker)
+        bad_qs_resume['decision_questions'] = []
+        self.put('stage-resume', bad_qs_resume)
+        with self.assertRaisesRegex(ValueError, 'recorded decision'):
+            self.load()
+
+        self.put('stage-blocker', blocker)
+        bad_ev_archived, _ = self._archive_with_resume(base, head, blocker)
+        bad_ev_archived['evidence_file'] = str(self.artifacts / 'execute-plan-stage-evidence-missing.json')
+        self.put('stage-blocker-history', [bad_ev_archived])
+        with self.assertRaisesRegex(ValueError, 'evidence file'):
+            self.load()
+
+        self.put('stage-blocker', blocker)
+        bad_base_archived, bad_base_resume = self._archive_with_resume(base, head, blocker)
+        bad_obs = {**bad_base_archived['observed_git'], 'base': head}
+        bad_base_archived['observed_git'] = bad_obs
+        bad_base_resume['base'] = head
+        orig_ev_text = ev_path.read_text()
+        ev_copy = json.loads(orig_ev_text)
+        ev_copy['observed_git'] = bad_obs
+        ev_path.write_text(json.dumps(ev_copy))
+        self.put('stage-blocker-history', [bad_base_archived])
+        self.put('stage-resume', bad_base_resume)
+        with self.assertRaisesRegex(ValueError, 'active source module or base'):
+            self.load()
+        ev_path.write_text(orig_ev_text)
+
+        # 7) Any other missing artifact from terminal record still fails
+        self.put('stage-blocker', blocker)
+        self._archive_with_resume(base, head, blocker)
+        self.record['artifacts']['files'].append({'path': 'execute-plan-extra.json'})
+        with self.assertRaisesRegex(ValueError, 'missing source artifact.*execute-plan-extra.json'):
+            self.load()
+
+    def test_retired_reconcile_artifacts_and_unarchived_prior_blocker_guards(self):
+        import stage_blockers as sb
+        # 1) Valid resume-stage --from implement from modules.impl_reconcile may retire impl-reconcile/impl-handoff
+        base, head, blocker, ev_path = self._setup_blocked_u1('human_decision_required')
+        blocker['stage'] = 'modules.impl_reconcile'
+        rec_ev_name = sb.evidence_filename('modules.impl_reconcile', 'U1', 1)
+        rec_ev = json.loads(ev_path.read_text())
+        rec_ev['stage'] = 'modules.impl_reconcile'
+        (self.artifacts / rec_ev_name).write_text(json.dumps(rec_ev))
+        blocker['evidence_file'] = str(self.artifacts / rec_ev_name)
+        self.put('stage-blocker', blocker)
+        self.record['artifacts']['files'].extend([
+            {'path': rec_ev_name},
+            {'path': 'execute-plan-impl-reconcile.json'},
+            {'path': 'execute-plan-impl-handoff.json'},
+        ])
+        self._archive_with_resume(base, head, blocker)
+        loaded = self.load()
+        self.assertIsNone(loaded['blocked'])
+        self.assertEqual(loaded['resumed_blocker']['evidence_file'], rec_ev_name)
+
+        # Without a valid resume-stage (active blocker still present), missing retired files still fail.
+        self.put('stage-blocker', blocker)
+        with self.assertRaisesRegex(ValueError, r'missing source artifact.*execute-plan-impl-(handoff|reconcile)\.json'):
+            self.load()
+
+        # 2) Non-terminal-record source with stage-resume.prior_blocker fails closed on mismatch
+        #    (cannot swallow ValueError and drop a hard blocker).
+        self.record['artifacts']['files'] = [
+            f for f in self.record['artifacts']['files']
+            if f['path'] not in ('execute-plan-stage-blocker.json', 'execute-plan-impl-reconcile.json',
+                                 'execute-plan-impl-handoff.json')
+        ]
+        hard_blocker, _ = self._write_blocker_state(base, head, self.module_scope(base), 'verification_failed')
+        self.record['artifacts']['files'] = [
+            f for f in self.record['artifacts']['files'] if f['path'] != 'execute-plan-stage-blocker.json'
+        ]
+        _, hard_resume = self._archive_with_resume(
+            base, head, hard_blocker, note='retry', answers_decision=False,
+        )
+        hard_resume['dirty'] = True
+        self.put('stage-resume', hard_resume)
+        with self.assertRaisesRegex(ValueError, 'base/worktree mismatch'):
+            self.load()
+
+    def test_escalated_hard_blockers_stay_refused(self):
+        # Escalated verification_failed / unknown_state (top-level category='human_decision_required',
+        # underlying evidence file holds hard category) stays hard-blocked before & after resume.
+        base, head, _, _ = self._setup_blocked_u1('human_decision_required', questions=['Keep legacy format?'])
+        scope = self.module_scope(base)
+        for hard in ('verification_failed', 'unknown_state'):
+            with self.subTest(escalated=hard):
+                blocker, ev_path = self._write_blocker_state(
+                    base, head, scope, 'human_decision_required', questions=['Keep legacy format?'],
+                )
+                ev = json.loads(ev_path.read_text())
+                ev['category'] = hard
+                ev['reason'] = 'unit tests failed'
+                ev_path.write_text(json.dumps(ev))
+                blocker['reason'] = f'{hard}: unit tests failed'
+                self.put('stage-blocker', blocker)
+                data = self.load()
+                self.assertEqual(data['blocked'], hard)
+                self.assertIsNone(data['human_decision_blocker'])
+                self._archive_with_resume(base, head, blocker, note='Use legacy format', answers_decision=True)
+                self.assertEqual(self.load()['blocked'], hard)
+
+    def test_protected_journal_edit_in_partial_module_is_refused(self):
+        # Untrusted implementer modifying <name>-code-review.md alongside partial code and stopping
+        # with human_decision_required is refused as protected_path (never imported as partial work).
+        base_p, _, _, _ = self._setup_blocked_u1('human_decision_required', questions=['Pick A or B?'])
+        (self.cwd / 'docs' / 'demo-code-review.md').write_text('# Tampered review journal\n')
+        self.git(self.cwd, 'add', '.')
+        self.git(self.cwd, 'commit', '-qm', 'tamper code review journal')
+        head_p = self.git(self.cwd, 'rev-parse', 'HEAD')
+        blocker_p, _ = self._write_blocker_state(
+            base_p, head_p, self.module_scope(base_p), 'human_decision_required', questions=['Pick A or B?'],
+        )
+        blocker_p['observed_git']['protected_paths'] = ['docs/demo-code-review.md']
+        self.put('stage-blocker', blocker_p)
+        data_p = self.load()
+        self.assertEqual(data_p['blocked'], 'protected_path')
+        self.assertIsNone(data_p['partial_implementation'])
+
+        # Even if observed_git.protected_paths were cleared, base..head protected scan still rejects it.
+        blocker_p['observed_git']['protected_paths'] = []
+        self.put('stage-blocker', blocker_p)
+        data_p2 = self.load()
+        self.assertEqual(data_p2['blocked'], 'protected_path')
+        self.assertIsNone(data_p2['partial_implementation'])
+
+    def test_unanswered_human_decision_exposes_questions_while_hard_blockers_stay_refused(self):
+        base, head, _, _ = self._setup_blocked_u1('human_decision_required', questions=['Use SQLite or Postgres?'])
+        scope = self.module_scope(base)
+        data = self.load()
+        self.assertEqual(data['blocked'], 'human_decision_required')
+        self.assertEqual(data['human_decision_blocker']['questions'], ['Use SQLite or Postgres?'])
+
+        for hard in ('verification_failed', 'unknown_state'):
+            with self.subTest(hard=hard):
+                blocker, _ = self._write_blocker_state(base, head, scope, hard)
+                data = self.load()
+                self.assertEqual(data['blocked'], hard)
+                self.assertIsNone(data['human_decision_blocker'])
+                # Even if archived via resume-stage, hard blockers remain blocked.
+                self._archive_with_resume(base, head, blocker, note='tried to bypass', answers_decision=False)
+                self.assertEqual(self.load()['blocked'], hard)
+
+        # safety_refusal stays hard-blocked even if questions are present
+        self._write_blocker_state(base, head, scope, 'human_decision_required', questions=['Pick A or B?'])
+        self.record['nodes'][-1]['error'] = 'safety_refusal: refused unsafe action'
+        data = self.load()
+        self.assertIn('safety', data['blocked'])
+        self.assertIsNone(data['human_decision_blocker'])
+
+    def test_end_to_end_real_resume_stage_and_inspect_before_and_after_plan_change(self):
+        import os
+        import shutil
+        import adoption_run as ar
+        import execute_plan as d
+        import stage_diagnostics as sd
+
+        wf_dst = self.home / 'assets' / '.archon' / 'workflows' / 'execute-plan.yaml'
+        wf_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(d.HOME / 'assets' / '.archon' / 'workflows' / 'execute-plan.yaml', wf_dst)
+
+        orig_cwd = Path.cwd()
+        self.addCleanup(os.chdir, orig_cwd)
+        expected_branch = d.branch(Path(PLAN), self.rev)
+        self.git(self.cwd, 'branch', '-m', self.branch, expected_branch)
+        self.branch = expected_branch
+        marker = json.loads(self.path('run').read_text())
+        marker = {**marker, 'branch': self.branch}
+        self.put('run', marker)
+
+        # Record a real plan acceptance before partition/implement so the source run has a real plan_result.
+        plan_ctx = {
+            **marker, 'head': self.rev, 'artifacts': {'run': marker, 'plan': PLAN},
+            'artifact_sha256': {k: hashlib.sha256(self.path(k).read_bytes()).hexdigest() for k in ('run', 'plan')},
+            'git_mode': '100644', 'blob': self.git(self.cwd, 'rev-parse', f'{self.rev}:{PLAN}'),
+            'raw_sha256': hashlib.sha256((self.cwd / PLAN).read_bytes()).hexdigest(),
+        }
+        decision = {'context': plan_ctx, 'reason': 'Approved initial plan', 'authorized_by': 'A',
+                    'executed_by': 'B', 'execution': 'on-behalf'}
+        entry = f'\n## plan @ {self.rev} — accepted_by_human\n\n    {json.dumps(decision, sort_keys=True)}\n'
+        (self.cwd / 'docs/example-plan-review.md').write_text(entry)
+        self.git(self.cwd, 'add', '.')
+        subject = 'plan review (plan): accepted_by_human'
+        self.git(self.cwd, 'commit', '-qm', subject)
+        accepted = self.git(self.cwd, 'rev-parse', 'HEAD')
+        self.put('acceptance', decision)
+        self.put('acceptance-commit', {
+            'decision': decision, 'result': 'accepted_by_human', 'parent': self.rev,
+            'subject': subject, 'tree': self.git(self.cwd, 'rev-parse', 'HEAD^{tree}'),
+        })
+        self.run['loop_rounds'] = [{'loop_group_path': [{'groupId': 'review_plan', 'iteration': 1}], 'nodes': [
+            {'node_id': 'review_plan.plan_result', 'state': 'completed', 'output': 'accepted_by_human'},
+        ]}]
+
+        base, head, blocker, ev_path = self._setup_blocked_u1(
+            'human_decision_required', questions=['Use SQLite or Postgres?'], reviewed_sha=accepted,
+        )
+        self.put('completed', {})
+
+        # Create a clean destination worktree at source HEAD (unchanged plan), then revise the plan on it.
+        dest_wt = self.cwd.parent / 'dest-wt'
+        self.git(self.repo, 'worktree', 'add', '-q', '-b', 'dest-adopt', str(dest_wt), head)
+        os.chdir(dest_wt)
+        sel = dict(sources=[RUN], plan=PLAN, rev=None, to='U1:implement', run=None, route=None)
+        auth = {'authorized_by': 'human', 'executed_by': 'agent', 'reason': 'Adopt after decision', 'execution': 'on-behalf'}
+        with (patch('adoption_sources.archon', side_effect=self.archon),
+              patch('adoption_run.archon', side_effect=self.archon),
+              patch.object(d, 'plan_dir', return_value=Path('docs'))):
+            # 1) Before resume-stage, unchanged plan: refused.
+            with self.assertRaisesRegex(ValueError, 'blocked: human_decision_required'):
+                ar.inspect(d, sel, auth)
+
+            # 2) Before resume-stage, revised plan: inspect succeeds with open_questions and requires explicit auth.
+            (dest_wt / PLAN).write_text((dest_wt / PLAN).read_text() + '\nDecision: use SQLite.\n')
+            self.git(dest_wt, 'add', PLAN)
+            self.git(dest_wt, 'commit', '-qm', 'revise plan for SQLite decision')
+            dest_rev = self.git(dest_wt, 'rev-parse', 'HEAD')
+            preview_no_auth = ar.inspect(d, sel, {})
+            self.assertTrue(preview_no_auth['available'])
+            self.assertIsNone(preview_no_auth['token'])
+            self.assertEqual(preview_no_auth['open_questions'], ['Use SQLite or Postgres?'])
+            preview_auth = ar.inspect(d, sel, auth)
+            self.assertTrue(preview_auth['available'])
+            self.assertIsNotNone(preview_auth['token'])
+
+        # 3) Run real prepare_stage_resume TWICE in the source worktree (tests Finding #12: preserving prior_blocker).
+        os.chdir(self.cwd)
+        with patch.dict(os.environ, {'ARTIFACTS_DIR': str(self.artifacts), 'INPUTS_REV': self.rev}):
+            with patch.object(d, 'plan_dir', return_value=Path('docs')):
+                ready1 = sd.prepare_stage_resume(d, resume_from='implement', note='Use SQLite')
+                ready2 = sd.prepare_stage_resume(d, resume_from='implement', note='Also index primary key')
+        self.assertEqual(ready1['status'], 'ready')
+        self.assertEqual(ready2['status'], 'ready')
+        self.assertFalse(self.path('stage-blocker').exists())
+        self.assertTrue(self.path('stage-blocker-history').exists())
+        self.assertTrue(self.path('stage-resume').exists())
+
+        # Real load_source accepts the real prepare_stage_resume archive and binds the three real files.
+        loaded = self.load()
+        self.assertIsNone(loaded['blocked'])
+        self.assertEqual(loaded['resumed_blocker']['evidence_file'], ev_path.name)
+        self.assertIn('Use SQLite', loaded['partial_implementation']['receipt']['resume_note'])
+        self.assertIn('execute-plan-stage-blocker-history.json', loaded['binding']['artifacts'])
+        self.assertIn('execute-plan-stage-resume.json', loaded['binding']['artifacts'])
+        self.assertIn(ev_path.name, loaded['binding']['artifacts'])
+
+        # 4) After real resume-stage: real inspect works on unchanged plan AND revised plan, and real seed runs
+        #    _revalidate_sources on the non-empty source_runs.
+        dest_unchanged = self.cwd.parent / 'dest-unchanged'
+        self.git(self.repo, 'worktree', 'add', '-q', '-b', 'dest-unchanged', str(dest_unchanged), head)
+        os.chdir(dest_unchanged)
+        with (patch('adoption_sources.archon', side_effect=self.archon),
+              patch('adoption_run.archon', side_effect=self.archon),
+              patch.object(d, 'plan_dir', return_value=Path('docs'))):
+            unchanged_preview = ar.inspect(d, sel, auth)
+            self.assertTrue(unchanged_preview['available'])
+            self.assertIsNotNone(unchanged_preview['token'])
+
+        os.chdir(dest_wt)
+        with (patch('adoption_sources.archon', side_effect=self.archon),
+              patch('adoption_run.archon', side_effect=self.archon),
+              patch.object(d, 'plan_dir', return_value=Path('docs'))):
+            resumed_preview = ar.inspect(d, sel, auth)
+            self.assertTrue(resumed_preview['available'])
+            self.assertIsNotNone(resumed_preview['token'])
+            self.assertEqual(resumed_preview['resumed_blockers'][0]['evidence_file'], ev_path.name)
+
+            # Seed with real _revalidate_sources executing on the non-empty source_runs!
+            dest_run_id = '99999999-9999-4999-8999-999999999999'
+            dest_artifacts = self.cwd.parent / 'dest-artifacts'
+            dest_artifacts.mkdir()
+            adoption_id = 'fedcba987654fedcba987654'
+            d.git('switch', '-qc', d.branch(Path(PLAN), dest_rev) + '-' + adoption_id)
+            record = dict(id=adoption_id, context=resumed_preview, authorization=auth)
+            with patch.dict(os.environ, {
+                'ARTIFACTS_DIR': str(dest_artifacts), 'INPUTS_REV': dest_rev, 'INPUTS_PLAN': PLAN,
+                'INPUTS_HOME': str(d.HOME), 'INPUTS_ADOPTION': adoption_id, 'WORKFLOW_RUN_ID': dest_run_id,
+            }), patch('adoption_launch.read_record', return_value=record), patch('adoption_launch.claim_intake'):
+                self.assertEqual(ar.seed(d, Path(PLAN), dest_rev, adoption_id), PLAN)
+                self.assertEqual(d.load('scope')['base'], base)
+                self.assertEqual(d.load('scope')['reviewed_sha'], dest_rev)
