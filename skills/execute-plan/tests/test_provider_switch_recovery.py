@@ -110,18 +110,45 @@ class ProviderSwitchRecoveryTests(ProviderSwitchTestBase):
             self.assertTrue(saved_fix['pre_switch_review'])
             self.assertEqual(saved_fix['pre_switch_switch_id'], sw_id)
             Path('u1.txt').write_text('v1 fixed\n', encoding='utf-8')
-            # Must NOT crash with peer-coincidence error when committing pre-switch fix-receipt!
+            # Must NOT crash with peer-coincidence error or falsely mark pre-switch independent review as same-family!
             self.assertEqual(finish_code(d, c_sha, d.fix_receipt(), 'fixed edge case'), 'again')
+            journal_r1 = d.code_journal().read_text(encoding='utf-8')
+            self.assertIn('External review: completed (provider=antigravity; route=agy/gemini-4-neon-high; usable_receipt=true)', journal_r1)
+            self.assertNotIn(d.SAME_FAMILY_PEER_NOTE, journal_r1)
 
-            # Immediately in round 2 (new HEAD), a post-switch review claiming coinciding peer MUST still fail!
+            # In round 2 (new HEAD, post-switch), unidentified/generic peer routes still fail,
+            # while a same-family completed peer passes when require_independent_peer is not set
+            # and records the non-independent note in the committed journal.
             c2 = d.begin('code')
-            with self.assertRaisesRegex(ValueError, 'coincides with active execution route'):
+            with self.assertRaisesRegex(ValueError, 'generic router'):
                 d.review_receipt('code', c2, self._report(external_review={
                     'status': 'completed',
                     'usable_receipt': True,
-                    'provider': 'antigravity',
-                    'route': 'agy/gemini-4-neon-high',
+                    'provider': 'pi',
+                    'route': None,
                 }))
+            d.file_for('recovery').unlink()
+
+            coinciding_report = self._report(external_review={
+                'status': 'completed',
+                'usable_receipt': True,
+                'provider': 'antigravity',
+                'route': 'agy/gemini-4-neon-high',
+            })
+            r2 = d.review_receipt('code', c2, coinciding_report)
+            self.assertEqual(d.review_action(c2, r2), 'clean')
+            journal_r2 = d.code_journal().read_text(encoding='utf-8')
+            self.assertIn(
+                f'External review: {d.SAME_FAMILY_PEER_NOTE} (status=completed; provider=antigravity; route=agy/gemini-4-neon-high; usable_receipt=true)',
+                journal_r2,
+            )
+
+            # When require_independent_peer: true is enabled, the same post-switch coinciding peer MUST be rejected!
+            sw_doc = d.load('switch')
+            sw_doc['peer_eligibility']['require_independent_peer'] = True
+            d.store('switch', sw_doc)
+            with self.assertRaisesRegex(ValueError, 'coincides with active execution route'):
+                d.validate_report(coinciding_report)
 
     def test_yaml_injection_blocked_and_probe_runs_only_after_token_verification(self):
         # 1. Forged token with YAML newline injection in provider/model/effort is rejected in decode_token (#3)

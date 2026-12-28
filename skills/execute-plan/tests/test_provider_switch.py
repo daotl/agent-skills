@@ -507,8 +507,9 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
         self.assertEqual(located['child_run_id'], SWITCH_CHILD_RUN)
 
     def test_primary_peer_coincidence_enforces_independence_or_fallback_never_fabricated_receipt(self):
-        # Case A: optional independent peer -> coincidence flagged; fabricated completed receipt rejected;
-        # genuinely independent peer accepted; authorized local_fallback accepted with explicit label.
+        # Case A: optional independent peer -> coincidence flagged; same-family completed peer is allowed
+        # and recorded as non-independent, while missing/generic peer routes, failed reviews, and unusable
+        # receipts remain rejected; genuinely independent peer and authorized local_fallback remain accepted.
         fx = self._setup_agentgateway_u5_round16(require_independent_peer=False, configured_peer_provider='antigravity')
         runs = {JUMP_RUN: fx['jump_run_doc']}
         ctx, _ = ps.inspect_switch(
@@ -546,18 +547,33 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
         with patch.dict(os.environ, env_child), patch.object(d, 'HOME', sw_runtime):
             d.init()
             c_sha = d.begin('code')
-            # Fabricated same-model/same-provider "completed" external receipt is REJECTED!
-            fake_ext = {
+            # Unidentified route, generic router, failed review, and unusable receipt MUST still be rejected.
+            for bad_ext, pattern in (
+                ({'status': 'completed', 'usable_receipt': True, 'provider': None, 'route': None}, 'must identify peer'),
+                ({'status': 'completed', 'usable_receipt': True, 'provider': 'pi', 'route': None}, 'generic router'),
+                ({'status': 'completed', 'usable_receipt': False, 'provider': 'antigravity', 'route': 'antigravity'}, 'without a usable receipt'),
+                ({'status': 'failed', 'usable_receipt': False, 'provider': 'antigravity', 'failure_reason': 'offline'}, 'external review failed'),
+            ):
+                with self.subTest(bad_ext=bad_ext):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        d.review_receipt('code', c_sha, self._report(external_review=bad_ext))
+                    d.file_for('recovery').unlink()
+
+            # Same-family completed peer IS allowed when require_independent_peer is not set,
+            # and its journal formatting explicitly notes it is non-independent.
+            same_family_ext = {
                 'status': 'completed',
                 'usable_receipt': True,
                 'provider': 'antigravity',
                 'route': 'antigravity',
             }
-            with self.assertRaisesRegex(ValueError, 'coincides with active execution route'):
-                d.review_receipt('code', c_sha, self._report(external_review=fake_ext))
-            d.file_for('recovery').unlink()
+            valid_same = d.review_receipt('code', c_sha, self._report(external_review=same_family_ext))
+            self.assertEqual(valid_same['external_review']['provider'], 'antigravity')
+            same_line = d.format_external_review(valid_same)
+            self.assertIn(f'External review: {d.SAME_FAMILY_PEER_NOTE}', same_line)
+            self.assertIn('status=completed', same_line)
 
-            # Genuinely independent peer (claude) IS accepted!
+            # Genuinely independent peer (claude) IS accepted without the same-family note.
             indep_ext = {
                 'status': 'completed',
                 'usable_receipt': True,
@@ -566,8 +582,11 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
             }
             valid_indep = d.review_receipt('code', c_sha, self._report(external_review=indep_ext))
             self.assertEqual(valid_indep['external_review']['provider'], 'claude')
+            indep_line = d.format_external_review(valid_indep)
+            self.assertTrue(indep_line.startswith('External review: completed ('))
+            self.assertNotIn(d.SAME_FAMILY_PEER_NOTE, indep_line)
 
-            # Authorized local_fallback is also accepted and records explicit fallback label
+            # Authorized local_fallback is also accepted and records explicit fallback label.
             fallback_ext = {
                 'status': 'local_fallback',
                 'usable_receipt': False,
@@ -580,10 +599,12 @@ class ProviderSwitchAcceptanceTests(ProviderSwitchTestBase):
             self.assertEqual(d.review_action(c_sha, valid_fb), 'clean')
             self.assertIn(d.LOCAL_FALLBACK_NOTE, d.code_journal().read_text(encoding='utf-8'))
 
-            # Case B: when strict independent peer is mandatory, local_fallback MUST block!
+            # Case B: when strict independent peer is mandatory, BOTH coinciding peer and local_fallback MUST block!
             sw_doc = d.load('switch')
             sw_doc['peer_eligibility']['require_independent_peer'] = True
             d.store('switch', sw_doc)
+            with self.assertRaisesRegex(ValueError, 'coincides with active execution route'):
+                d.validate_report(self._report(external_review=same_family_ext))
             with self.assertRaisesRegex(ValueError, 'independent cross-model coverage is mandatory'):
                 d.validate_report(self._report(external_review=fallback_ext))
 

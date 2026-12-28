@@ -177,7 +177,7 @@ def _require_expected_implemented(ctx):
                 'mismatched implemented artifact for verified module; restore checkpoint or inspect stage-status before code review')
 
 
-def versions(kind, scope, report, evidence=None):
+def versions(kind, scope, report, evidence=None, *, route_context=None):
     lines = [f'Versions: execute-plan {version()}', 'Review skills: ' + ('; '.join(used(report)) or 'none reported')]
     if kind == 'code':
         if file_for('implemented').exists() and load('implemented')[0] == scope:
@@ -192,7 +192,7 @@ def versions(kind, scope, report, evidence=None):
     role_line = format_role_routes(report)
     if role_line:
         lines.append(role_line)
-    ext_line = format_external_review(report)
+    ext_line = format_external_review(report, route_context=route_context)
     if ext_line:
         lines.append(ext_line)
     return '\n'.join(lines) + '\n\n'
@@ -209,6 +209,7 @@ EXTERNAL_REVIEW_FAILURE_CLASSES = (
     'timeout', 'auth_failed', 'quota_exhausted', 'transport_unavailable', 'preflight_unavailable', 'other',
 )
 LOCAL_FALLBACK_NOTE = '本地替代，未获独立跨模型回执'
+SAME_FAMILY_PEER_NOTE = pr.SAME_FAMILY_PEER_NOTE
 
 
 def canonical_report(report):
@@ -305,15 +306,21 @@ def validate_external_review_shape(ext):
     return ext
 
 
-def format_external_review(report):
+def format_external_review(report, *, route_context=None):
     ext = report.get('external_review') if isinstance(report, dict) else None
     if not isinstance(ext, dict) or not isinstance(ext.get('status'), str):
         return None
     status = ext['status']
-    label = LOCAL_FALLBACK_NOTE if status == 'local_fallback' else status
-    details = []
+    same_family = pr.external_review_coincides(sys.modules[__name__], ext, route_context=route_context)
     if status == 'local_fallback':
-        details.append('status=local_fallback')
+        label = LOCAL_FALLBACK_NOTE
+    elif same_family:
+        label = SAME_FAMILY_PEER_NOTE
+    else:
+        label = status
+    details = []
+    if status == 'local_fallback' or same_family:
+        details.append(f'status={status}')
     for key in ('provider', 'route'):
         val = ext.get(key)
         if isinstance(val, str) and val.strip():
@@ -2988,7 +2995,7 @@ def _finish(kind, reviewed, report, evidence=None, *, sealed_retry=False):
     token = f'{scope} @ {reviewed}'
     history = path.read_text() if path.exists() else ''
     require('\n## ' + token + '\n' not in history, 'already recorded this review')
-    entry = f'\n## {token}\n\n{summary}\n\n' + versions(kind, scope, report, prior_ev)
+    entry = f'\n## {token}\n\n{summary}\n\n' + versions(kind, scope, report, prior_ev, route_context=route_ctx)
     if partial:
         entry += audit_entry
     if evidence:
