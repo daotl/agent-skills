@@ -2814,7 +2814,8 @@ class AdoptionSourceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'review verification disagrees with module journal'):
             load_with_proof({**base_proof, 'verification': partial_binding})
 
-        # Negative 2b: tampered superseded evidence value OR tampered truncated observation commands_run in clean commit is refused.
+        # Negative 2b: tampered superseded evidence value, tampered truncated observation commands_run,
+        # OR truncated clean-commit commands_run vs untruncated 238-240 char audit commands_run is refused.
         for mutate in (
             lambda v: v['evidence']['superseded'][0]['entry']['commands_run'][0].__setitem__('outcome', '999 passed'),
             lambda v: v['evidence']['observation_history'][1][0]['commands_run'][0].__setitem__('status', 'passed'),
@@ -2864,6 +2865,21 @@ class AdoptionSourceTest(unittest.TestCase):
                                'modules': adopted_groups})
         self.put('modules-state', adopted_state)
         self.put('completed', {'U1': u1_clean})
+
+        # Negative 2b-boundary: untruncated 239-char expected_cmds must NOT match a truncated 240-char commands_run sharing its first 237 chars.
+        import verification_evidence as ve
+        base_cmd = {'command': 'pytest -q tests/test_boundary.py', 'outcome': 'x' * 150, 'status': 'passed'}
+        while len(ve._visible_text([base_cmd])) < 239:
+            base_cmd['outcome'] += 'x'
+        self.assertEqual(len(ve._visible_text([base_cmd])), 239)
+        longer_cmds = [base_cmd, {'command': 'pytest -q extra', 'outcome': 'failed', 'status': 'failed'}]
+        truncated_line = f"- Verification: Driver checks passed (`git diff --check`); evidence: Prior untrusted observation (not current proof): commands_run={ve.quote_untrusted(longer_cmds)}"
+        expected_line = f"- Verification: Driver checks passed (`git diff --check`); evidence: Prior untrusted observation (not current proof): commands_run={ve.quote_untrusted([base_cmd])}"
+        ev_239 = {'observation_history': [[{'commands_run': [base_cmd]}]]}
+        self.assertNotEqual(
+            ve.canonicalize_summary_line(truncated_line, evidence=ev_239),
+            ve.canonicalize_summary_line(expected_line, evidence=ev_239),
+        )
 
         # Negative 2c: missing verification section in adoption audit commit is still refused.
         self.git(self.cwd, 'checkout', '-q', '-b', 'missing-audit-ver', u1_clean)

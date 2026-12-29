@@ -1508,7 +1508,8 @@ def _sort_nested_dicts(obj):
 
 def _truncated_commands_match(val, expected_cmds):
     if not (isinstance(val, str) and len(val) == MAX_FIELD_LEN and val.endswith('...')
-            and isinstance(expected_cmds, list) and expected_cmds):
+            and isinstance(expected_cmds, list) and expected_cmds
+            and len(_visible_text(expected_cmds)) > MAX_FIELD_LEN):
         return False
     prefix = val[:-3]
     if not prefix.startswith('['):
@@ -1543,6 +1544,12 @@ def _truncated_commands_match(val, expected_cmds):
 
 def canonicalize_summary_line(line, *, evidence=None):
     """Canonicalize dict-key ordering in historical/observation summary segments without relaxing values."""
+    ev_marker = '; evidence: '
+    if ev_marker in line:
+        prefix_part, body = line.split(ev_marker, 1)
+        prefix_part += ev_marker
+    else:
+        prefix_part, body = '', line
     sup_cmds = []
     obs_cmds = []
     if isinstance(evidence, dict):
@@ -1553,11 +1560,11 @@ def canonicalize_summary_line(line, *, evidence=None):
             for obs in (observations if isinstance(observations, list) else [observations]):
                 obs_cmds.append(obs.get('commands_run') if isinstance(obs, dict) else None)
     decoder = json.JSONDecoder()
-    out = []
+    out = [prefix_part]
     pos = 0
     sup_idx = 0
     obs_idx = 0
-    for match in _KV_SEGMENT_RE.finditer(line):
+    for match in _KV_SEGMENT_RE.finditer(body):
         if match.start() < pos:
             continue
         seg = match.group(0)
@@ -1567,22 +1574,22 @@ def canonicalize_summary_line(line, *, evidence=None):
         else:
             expected_cmds = obs_cmds[obs_idx] if obs_idx < len(obs_cmds) else None
             obs_idx += 1
-        out.append(line[pos:match.end()])
+        out.append(body[pos:match.end()])
         cursor = match.end()
         pairs = []
-        while cursor < len(line):
-            key_match = _KV_KEY_RE.match(line, cursor)
+        while cursor < len(body):
+            key_match = _KV_KEY_RE.match(body, cursor)
             if not key_match:
                 break
             val_start = key_match.end()
-            if val_start >= len(line) or line[val_start] != '"':
+            if val_start >= len(body) or body[val_start] != '"':
                 break
             try:
-                val, val_end = decoder.raw_decode(line, val_start)
+                val, val_end = decoder.raw_decode(body, val_start)
             except json.JSONDecodeError:
                 break
             key = key_match.group(1)
-            raw_val = line[val_start:val_end]
+            raw_val = body[val_start:val_end]
             if isinstance(val, str) and val[:1] in ('[', '{'):
                 try:
                     parsed = ast.literal_eval(val)
@@ -1594,9 +1601,9 @@ def canonicalize_summary_line(line, *, evidence=None):
                         raw_val = json.dumps(str(_sort_nested_dicts(parsed)), ensure_ascii=False)
             pairs.append((key, raw_val))
             cursor = val_end
-            if line.startswith(', ', cursor):
-                next_key = _KV_KEY_RE.match(line, cursor + 2)
-                if next_key and next_key.end() < len(line) and line[next_key.end()] == '"':
+            if body.startswith(', ', cursor):
+                next_key = _KV_KEY_RE.match(body, cursor + 2)
+                if next_key and next_key.end() < len(body) and body[next_key.end()] == '"':
                     cursor += 2
                     continue
             break
@@ -1605,7 +1612,7 @@ def canonicalize_summary_line(line, *, evidence=None):
             pos = cursor
         else:
             pos = match.end()
-    out.append(line[pos:])
+    out.append(body[pos:])
     return ''.join(out)
 
 

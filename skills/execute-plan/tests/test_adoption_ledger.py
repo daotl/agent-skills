@@ -763,13 +763,17 @@ class AdoptionLedgerTest(unittest.TestCase):
         self.assertFalse(bad_unattr['available'])
         self.assertEqual(bad_unattr['completed'], {})
 
-        # Negative 2: misleading substring (U30) or multi-module (U2,U3) / (U2, U3) / (U2/U3) attribution is refused.
+        # Negative 2: misleading substring (U30), multi-module labels, repeated-scope multi-labels,
+        # and other-module subjects are all refused.
         for bad_subject in (
             'fix(core): tighten bounds (U30)',
             'fix(core): tighten bounds (U2,U3)',
             'fix(core): tighten bounds (U2, U3)',
             'fix(core): tighten bounds (U2/U3)',
             'fix(core): tighten bounds (U2 + U3)',
+            'fix(U2, U3): tighten U3 check',
+            'fix(U2): align shared helper with U3',
+            'fix(U2 - U3): sync shared',
         ):
             driver.git('checkout', '-q', '-B', 'bad-label', u3_verified)
             Path('shared.py').write_text('val = 7\n')
@@ -883,7 +887,7 @@ class AdoptionLedgerTest(unittest.TestCase):
         self.assertFalse(bad_unrotated['available'])
         self.assertEqual(bad_unrotated['completed'], {})
 
-        # Positive 4 & Negative 7: plan-only revision + journal-only adoption audit commit in proof_tip..source_head
+        # Positive 4 & Negative 7: plan-only revision + multi-hop journal-only adoption audit commits in proof_tip..source_head
         # are allowed (e.g. chained adoption of a stopped final-plan run with overlapping clean U2 & U3);
         # non-journal edit on audit_sha is refused.
         driver.git('checkout', '-q', '-b', 'plan-and-audit-in-tail', u3_verified)
@@ -892,8 +896,11 @@ class AdoptionLedgerTest(unittest.TestCase):
         self.plan.write_text(self.plan.read_text().replace('- D2: bounds rule', '- D2: bounds rule\n- D3: audit note'))
         plan_tail = self.commit('revise shared plan before final adoption audit')
         log.write_text(log.read_text() + '\n## Adopt prior run progress f0e1d2c3b4a5f0e1d2c3b4a5\n')
-        mod_log.write_text(mod_log.read_text() + '\n# audit\n')
-        audit_tail = self.commit('execute-plan: adopt prior run progress f0e1d2c3b4a5f0e1d2c3b4a5')
+        mod_log.write_text(mod_log.read_text() + '\n# audit 1\n')
+        audit_tail_1 = self.commit('execute-plan: adopt prior run progress f0e1d2c3b4a5f0e1d2c3b4a5')
+        log.write_text(log.read_text() + '\n## Adopt prior run progress 0a1b2c3d4e5f0a1b2c3d4e5f\n')
+        mod_log.write_text(mod_log.read_text() + '\n# audit 2\n')
+        audit_tail = self.commit('execute-plan: adopt prior run progress 0a1b2c3d4e5f0a1b2c3d4e5f')
         clean_u3_ov = dict(
             scope='U3', outcome='clean', round=1, base=u2_clean, reviewed=u3_verified, commit=u3_clean_ov,
             patch_sha256=u3_patch, verification=u3_ver,
@@ -928,8 +935,15 @@ class AdoptionLedgerTest(unittest.TestCase):
         self.assertFalse(bad_audit_res['available'])
         self.assertEqual(bad_audit_res['completed'], {})
 
-        # Negative 8: _active_plan rejects supplemental new files with multi-scope labels (U2, U3) / (U2/U3) / (U2 & U3).
-        for multi_lbl in ('fix: helper (U2, U3)', 'fix: helper (U2/U3)', 'fix: helper (U2 & U3)'):
+        # Negative 8: _active_plan rejects supplemental new files with multi-scope or other-module labels.
+        for multi_lbl in (
+            'fix: helper (U2, U3)',
+            'fix: helper (U2/U3)',
+            'fix: helper (U2 & U3)',
+            'fix(U2, U3): tighten U3 check',
+            'fix(U2): align shared helper with U3',
+            'fix(U2 - U3): sync shared',
+        ):
             driver.git('checkout', '-q', '-B', 'active-multi-scope', u3_verified)
             Path('extra_u3.py').write_text('extra = 1\n')
             multi_sha = self.commit(multi_lbl)
@@ -974,3 +988,23 @@ class AdoptionLedgerTest(unittest.TestCase):
         bad_pre_base = ledger.select_prefix(driver, self.plan, u3_after_sneaky, [bad_pre_base_src], None, policy={})
         self.assertFalse(bad_pre_base['available'])
         self.assertEqual(bad_pre_base['completed'], {})
+
+        # Positive 5: post-verify partial stop (artifacts['verified'] already set, unverified in-source fix commit
+        # covered by partial_implementation) preserves U2 clean while still refusing trailing (U3) commits.
+        driver.git('checkout', '-q', '-b', 'post-verify-partial', u3_verified)
+        Path('shared.py').write_text('val = 30\n')
+        u3_unverified_fix = self.commit('wip fix during review round 5')
+        post_ver_partial_src = {
+            **src,
+            'head': u3_unverified_fix,
+            'partial_implementation': dict(scope='U3', base=u2_clean, head=u3_unverified_fix,
+                                           receipt={'status': 'blocked', 'done': ['fix'], 'todo': ['verify']}),
+        }
+        ok_post_ver_partial = ledger.select_prefix(driver, self.plan, u3_unverified_fix, [post_ver_partial_src], None, policy={})
+        self.assertTrue(ok_post_ver_partial['available'])
+        self.assertEqual(ok_post_ver_partial['completed'], {'U2': u2_clean})
+        Path('shared.py').write_text('val = 31\n')
+        post_ver_trailing = self.commit('fix: trailing above post-verify partial (U3)')
+        bad_post_ver_trailing = ledger.select_prefix(driver, self.plan, post_ver_trailing, [post_ver_partial_src], None, policy={})
+        self.assertFalse(bad_post_ver_trailing['available'])
+        self.assertEqual(bad_post_ver_trailing['completed'], {})
