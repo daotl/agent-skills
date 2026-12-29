@@ -207,10 +207,27 @@ def inspect(d, selector, authorization):
         carried_scope = linked_review.get('active_scope') or linked_review.get('scope') or inherited.get('scope')
         if type(used) is int and used > 0 and carried_scope:
             src['review_round_floor'] = {carried_scope: used}
-            offset = used - int(bool(inherited.get('fix_report')) and not linked_review)
+            offset = used - int(lr.has_seeded_fix(inherited) and not linked_review)
             for review in src.get('reviews') or []:
                 if review['scope'] == carried_scope:
                     review['logical_round'] = offset + review['round']
+        inherited_scope = inherited.get('scope')
+        raw_findings = inherited.get('findings')
+        fix_report = inherited.get('fix_report')
+        fix_findings = fix_report.get('findings') if isinstance(fix_report, dict) else None
+        inherited_findings = [
+            *(raw_findings if isinstance(raw_findings, list) else ()),
+            *(fix_findings if isinstance(fix_findings, list) else ()),
+        ]
+        if (isinstance(inherited_scope, str) and inherited_scope
+                and inherited_findings
+                and all(isinstance(f, str) and f.strip() for f in inherited_findings)):
+            src['inherited_findings'] = {
+                inherited_scope: {
+                    'base': inherited.get('base'),
+                    'findings': list(dict.fromkeys(inherited_findings)),
+                }
+            }
         if src.get('runtime'):
             src['review_policy'] = pinned_policy(d, src['runtime'], src['rev'], source=src)
     peer_required = (linked or {}).get('require_independent_peer', False) or any(map(_requires_peer, sources))
@@ -242,7 +259,7 @@ def inspect(d, selector, authorization):
     if active and not selected['final_clean']:
         key = 'final_review' if active['scope'] == 'final-plan' else 'code_review'
         context['round_budget'] = dict(used=active['used_rounds'], limit=limits[key])
-        remaining = max(1, limits[key] - active['used_rounds'] + bool(active.get('fix_report')))
+        remaining = max(1, limits[key] - active['used_rounds'] + lr.has_seeded_fix(active))
         if key == 'final_review':
             context['render_limits'] = {**limits, key: remaining}
         else:
@@ -674,7 +691,7 @@ def evidence_switch_stage(checkpoint, pending, scope, limit):
     if remaining:
         required.append('implement')
     used = active['used_rounds']
-    iterations = limit - used + bool(active.get('fix_report'))
+    iterations = limit - used + lr.has_seeded_fix(active)
     require(iterations >= 1, 'adopted review round budget is exhausted')
     return dict(resume_mode='switch_adoption_evidence', first_unfinished_stage='adoption_evidence',
                 adoption_resume=checkpoint, active_scope=active['scope'], base_sha=active['base'],
@@ -828,7 +845,7 @@ def verify(d, raw_receipt=None):
         d.store('impl-verified', [scope, base, audit])
     else:
         d.store('verified', [scope, base, audit])
-    if active.get('fix_report') and not active.get('needs_simplify'):
+    if lr.has_seeded_fix(active):
         report = active['fix_report']
         d.validate_report(report)
         d.store('fix-receipt', dict(scope=scope, base=base, sha=audit, report=report))

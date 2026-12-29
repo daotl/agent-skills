@@ -175,7 +175,7 @@ nodes:
   - id: continued_module_review
     depends_on: [run_mode, adoption_verified, adopted_simplify_skipped, adopted_simplify_verified]
     trigger_rule: none_failed_min_one_success
-    when: "$run_mode.output == 'continue_module' || $run_mode.output == 'switch_module_review' || $run_mode.output == 'adopt_module' || $run_mode.output == 'adopt_simplify'"
+    when: "$run_mode.output == 'continue_module' || $run_mode.output == 'switch_module_review' || $run_mode.output == 'adopt_module' || $run_mode.output == 'adopt_simplify' || $run_mode.output == 'switch_module_simplify'"
     loop_group:
       max_iterations: 10
       until_bash: 'result=$code_result.output; test "$result" = clean'
@@ -443,7 +443,8 @@ nodes:
             python3 "$INPUTS_HOME/scripts/execute_plan.py" advance "$scope"
   - id: adopted_simplify_route
     depends_on: [adoption_verified, run_mode]
-    when: "$run_mode.output == 'adopt_simplify'"
+    trigger_rule: none_failed_min_one_success
+    when: "$run_mode.output == 'adopt_simplify' || $run_mode.output == 'switch_module_simplify'"
     bash: python3 "$INPUTS_HOME/scripts/execute_plan.py" simplify-route
   - id: adopted_simplify_skipped
     depends_on: [adopted_simplify_route]

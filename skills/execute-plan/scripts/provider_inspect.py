@@ -191,7 +191,7 @@ def _active_module_budget(parent_home, parent_kind, stored_parent, original_limi
     if parent_kind == 'continuation' and stored_parent.get('target_kind') == 'module' and stored_parent.get('scope') == active_scope:
         return stored_parent['new_total_budget'], stored_parent['used_rounds']
     if (parent_kind == 'switch'
-            and stored_parent.get('resume_mode') in ('switch_module_review', 'switch_adoption_evidence')
+            and lr.is_continued_module_switch_mode(stored_parent.get('resume_mode'))
             and stored_parent.get('active_scope') == active_scope):
         return stored_parent['current_budget'], stored_parent['used_rounds']
     return wc.read_pinned_limit(parent_home / 'assets', 'review_code'), 0
@@ -349,7 +349,7 @@ def _code_round_usage(d, pctx, scope, fallback_base, carried):
     checkpoint = parent['head'] if matching_child else adoption['audit']
     spent = _count_committed_code_findings_rounds(d, scope, checkpoint, head)
     # The receipt's round is counted before its fix is committed. Its fix needs one workflow iteration, not a new round.
-    imported_fix = bool(imported.get('fix_report'))
+    imported_fix = lr.has_seeded_fix(imported)
     spent -= bool(checkpoint == adoption['audit'] and imported_fix and spent)
     return max(carried, imported['used_rounds']) + spent, imported_fix and head == adoption['audit']
 
@@ -672,15 +672,33 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
         require(preserved_stage_resume is not None,
                 'dirty or uncertain module checkout; inspect with stage-status and run resume-stage before switching provider')
     current_budget = pctx['original_limits']['code_review']
+    used_rounds = 0
+    if target == 'simplify':
+        adopted_active = (pctx.get('adoption') or {}).get('active') or {}
+        if (adopted_active.get('scope') == active_scope and adopted_active.get('base') == base_sha
+                and type(adopted_active.get('used_rounds')) is int and adopted_active['used_rounds'] > 0):
+            used_rounds = adopted_active['used_rounds']
+        if (pctx['parent_kind'] == 'switch' and isinstance(stored_parent, dict)
+                and stored_parent.get('resume_mode') == 'switch_module_simplify'
+                and stored_parent.get('active_scope') == active_scope
+                and type(stored_parent.get('used_rounds')) is int):
+            used_rounds = max(used_rounds, stored_parent['used_rounds'])
+    remaining_rounds = current_budget - used_rounds
+    resume_mode = 'switch_module_implement'
+    if target == 'simplify' and used_rounds > 0:
+        require(remaining_rounds > 0,
+                f'code review round budget for {active_scope} is exhausted; '
+                'use continue-review-context / continue-review instead')
+        resume_mode = 'switch_module_simplify'
     return {
-        'resume_mode': 'switch_module_implement',
+        'resume_mode': resume_mode,
         'first_unfinished_stage': f'modules.{target}',
         'active_scope': active_scope,
         'base_sha': base_sha,
         'remaining_modules': remaining_modules,
         'current_budget': current_budget,
-        'used_rounds': 0,
-        'remaining_rounds': current_budget,
+        'used_rounds': used_rounds,
+        'remaining_rounds': remaining_rounds,
         'required_stages': [required_head_stage, 'code_review', 'fix_code'],
         **evidence,
         **reconcile_evidence,

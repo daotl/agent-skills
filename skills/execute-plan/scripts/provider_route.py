@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import re
+import subprocess
 import stat
 
 import plan_modules as pm
@@ -613,18 +614,26 @@ def format_role_routes(report):
     return f"Role routes: {'; '.join(parts)}" if parts else None
 
 
-def _adopted_execution_route(d):
+def _primary_execution_route(d):
     from acceptance_cli import archon
     route = wc.read_pinned_route(d.WORKFLOWS)
     if route.get('provider') and not is_underspecified_generic_router(route):
         return route
+    if not (os.environ.get('ARTIFACTS_DIR') and d.file_for('run').exists()):
+        return route
     identity = d.load('run')
-    run = archon('workflow', 'get', identity['run_id'], '--verbose')
+    try:
+        run = archon('workflow', 'get', identity['run_id'], '--verbose')
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f'cannot verify the review execution route: {exc}') from None
     _require(run.get('id') == identity['run_id'] and run.get('workflow_name') == 'execute-plan'
              and Path(run.get('working_path', '')).resolve() == Path(identity['workspace']),
-             'cannot verify the adopted review execution route')
+             'cannot verify the review execution route')
     provider, model, effort = extract_ai_configuration_route(run)
     return {k: route.get(k) or value for k, value in (('provider', provider), ('model', model), ('effort', effort))}
+
+
+_adopted_execution_route = _primary_execution_route
 
 
 def active_route_context(d):
@@ -721,6 +730,9 @@ PEER_POLICY_GENERIC_ROUTER = (
     'completed external_review using generic router (pi/custom) must identify the underlying vendor '
     'or model in route to verify independence'
 )
+PEER_POLICY_PRIMARY_ROUTE = (
+    'cannot prove peer independence without the primary execution route'
+)
 PEER_POLICY_COINCIDES = (
     'external review cannot be marked completed when peer coincides with active execution route; '
     'use a genuinely independent peer or record local_fallback/failed'
@@ -729,6 +741,7 @@ PEER_POLICY_REJECTION_REASONS = (
     PEER_POLICY_STRICT_REQUIRED,
     PEER_POLICY_MISSING_ID,
     PEER_POLICY_GENERIC_ROUTER,
+    PEER_POLICY_PRIMARY_ROUTE,
     PEER_POLICY_COINCIDES,
 )
 
@@ -750,12 +763,6 @@ def validate_switched_external_review(d, ext, *, route_context=None):
             ext is not None and ext['status'] == 'completed',
             PEER_POLICY_STRICT_REQUIRED,
         )
-        if active_route is None and route_context is None:
-            active_route = wc.read_pinned_route(d.WORKFLOWS)
-        if peer_elig.get('adoption_bound'):
-            _require(isinstance(active_route, dict) and _valid_route_id(active_route.get('provider'))
-                     and not is_underspecified_generic_router(active_route),
-                     'cannot prove peer independence without the adopted review primary execution route')
     if ext is not None and ext['status'] == 'completed':
         has_peer_id = bool(_split_route_segments(ext.get('provider')) or _split_route_segments(ext.get('route')))
         if require_peer_id:
@@ -763,6 +770,14 @@ def validate_switched_external_review(d, ext, *, route_context=None):
         if has_peer_id:
             peer_desc = {'provider': ext.get('provider'), 'route': ext.get('route')}
             _require(not is_underspecified_generic_router(peer_desc), PEER_POLICY_GENERIC_ROUTER)
+            if strict:
+                if active_route is None and route_context is None:
+                    active_route = _primary_execution_route(d)
+                _require(
+                    isinstance(active_route, dict) and _valid_route_id(active_route.get('provider'))
+                    and not is_underspecified_generic_router(active_route),
+                    PEER_POLICY_PRIMARY_ROUTE,
+                )
             if isinstance(active_route, dict):
                 _require(not routes_coincide(active_route, peer_desc), PEER_POLICY_COINCIDES)
 

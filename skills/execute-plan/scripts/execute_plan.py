@@ -778,7 +778,8 @@ def run_mode():
     require(len(active_linked) <= 1, 'continuation, jump, and switch cannot be active together')
     if file_for('switch').exists():
         mode = load('switch').get('resume_mode')
-        require(mode in ('normal', 'switch_sizing', 'switch_module_implement', 'switch_module_review', 'switch_final'),
+        require(mode in ('normal', 'switch_sizing', 'switch_module_implement', 'switch_module_simplify',
+                         'switch_module_review', 'switch_final'),
                 'invalid switch resume mode')
         return mode
     if file_for('jump').exists():
@@ -798,7 +799,8 @@ def advance_continued():
         return advance(load('adoption')['active']['scope'])
     if file_for('switch').exists():
         sw = load('switch')
-        require(sw.get('resume_mode') == 'switch_module_review' and isinstance(sw.get('active_scope'), str),
+        require(lr.is_module_review_switch_mode(sw.get('resume_mode'))
+                and isinstance(sw.get('active_scope'), str),
                 'continued advance requires a module review switch')
         return advance(sw['active_scope'])
     require(file_for('continuation').exists(), 'not a review continuation run')
@@ -815,7 +817,7 @@ def modules_route():
     if file_for('switch').exists():
         sw = load('switch')
         mode = sw.get('resume_mode')
-        if mode == 'switch_module_review':
+        if lr.is_module_review_switch_mode(mode):
             require(sw['active_scope'] in load('completed'),
                     'switched module has not completed with a clean review')
         elif mode == 'switch_final':

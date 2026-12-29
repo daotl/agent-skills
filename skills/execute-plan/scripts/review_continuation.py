@@ -129,7 +129,7 @@ def _exhausted_code_failure(run, record, parent_home, completed_count, stored_pa
                 max_outer = completed_count - stored_parent['prior_resolved_count'] + 1
             elif stored_parent.get('_kind') == 'switch':
                 mode = stored_parent.get('resume_mode')
-                if mode in ('switch_module_review', 'switch_adoption_evidence'):
+                if lr.is_continued_module_switch_mode(mode):
                     parent_resolved = len(stored_parent.get('completed') or {}) + len(stored_parent.get('skipped') or {})
                     max_outer = completed_count - parent_resolved
                 elif mode == 'switch_module_implement':
@@ -214,15 +214,19 @@ def _used_review_rounds(parent, adoption, scope, node, iterations):
     if kind == 'continuation' and (continued or (final and parent.get('target_kind') == 'final')):
         return parent['used_rounds'] + iterations
     same_switch = kind == 'switch' and parent.get('active_scope') == scope and (
-        (continued and mode in ('switch_module_review', 'switch_adoption_evidence')) or (final and mode == 'switch_final'))
+        (continued and lr.is_continued_module_switch_mode(mode))
+        or (final and mode == 'switch_final'))
     same_adoption = kind == 'adoption' and parent.get('scope') == scope
     if not (same_switch or same_adoption):
         return iterations
     initial = adoption or {}
     imported = initial.get('active') or {}
     # At the audit HEAD, a retained fix consumes one loop iteration but no additional review round.
-    imported_fix = imported.get('scope') == scope and bool(imported.get('fix_report')) and (
-        same_adoption or parent.get('head') == initial.get('audit'))
+    imported_fix = (
+        imported.get('scope') == scope
+        and lr.has_seeded_fix(imported)
+        and (same_adoption or parent.get('head') == initial.get('audit'))
+    )
     return parent['used_rounds'] + iterations - bool(imported_fix)
 
 def inspect_run(d, run_id, add_rounds):

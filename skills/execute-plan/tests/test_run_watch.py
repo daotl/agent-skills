@@ -1500,6 +1500,32 @@ class RunWatchUnitTests(unittest.TestCase):
         self.assertIn('never misreport a pure technical failure as requiring a human product decision', text)
         self.assertIn('owner_lost', text)
 
+    def test_adopted_simplify_stages_match_stage_blockers(self):
+        blocker_verified = {
+            'stage': 'modules.simplify_verified', 'status': 'blocked', 'category': 'verification_failed',
+            'resume_from': 'simplify', 'module': 'U2', 'reason': 'simplify verification failed',
+        }
+        blocker_agent = {
+            'stage': 'modules.simplify', 'status': 'blocked', 'category': 'missing_input',
+            'resume_from': 'simplify', 'module': 'U2', 'reason': 'need human clarification',
+        }
+        # Positive: all adopted_simplify* leaves match simplify-stage blockers for the active module.
+        for leaf in ('adopted_simplify_route', 'adopted_simplify_method', 'adopted_simplify_skipped', 'adopted_simplify_verified'):
+            self.assertTrue(rw.stage_blocker_applies(leaf, 'diagnostics=/tmp/b.json', blocker_verified, current_scope='U2'), leaf)
+        self.assertTrue(rw.stage_blocker_applies('adopted_simplify', '', blocker_agent, current_scope='U2'))
+        # Negative: driver-gated leaves require diagnostics= marker, matching scope, and compatible stage.
+        self.assertFalse(rw.stage_blocker_applies('adopted_simplify_verified', 'plain failure without marker', blocker_verified, current_scope='U2'))
+        self.assertFalse(rw.stage_blocker_applies('adopted_simplify_verified', 'diagnostics=/tmp/b.json', blocker_verified, current_scope='U3'))
+        self.assertFalse(rw.stage_blocker_applies('adopted_simplify', '', blocker_agent, current_scope='U3'))
+        wrong_stage = dict(blocker_verified, stage='modules.implement')
+        self.assertFalse(rw.stage_blocker_applies('adopted_simplify_verified', 'diagnostics=/tmp/b.json', wrong_stage, current_scope='U2'))
+        # Negative: even when current_scope is None, non-module blockers (plan/partition/final-plan) never match.
+        for bad_mod in ('plan', 'partition', 'final-plan'):
+            non_mod_blocker = dict(blocker_verified, module=bad_mod)
+            self.assertFalse(rw.stage_blocker_applies('adopted_simplify_verified', 'diagnostics=/tmp/b.json', non_mod_blocker, current_scope=None), bad_mod)
+            non_mod_agent = dict(blocker_agent, module=bad_mod)
+            self.assertFalse(rw.stage_blocker_applies('adopted_simplify', '', non_mod_agent, current_scope=None), bad_mod)
+
 
 class DetachedArchonAcceptanceTests(unittest.TestCase):
     """Real Archon `--detach` + `workflow wait --json` + `resume --detach` end-to-end acceptance tests."""

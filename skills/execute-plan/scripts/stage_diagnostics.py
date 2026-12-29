@@ -257,15 +257,16 @@ def _stage_status(d):
         stage_hint, category_hint = 'modules.implement', None
     first_unverified = determine_resume_from(d, stage_hint, observed, category=category_hint)
     import stage_state as st_state
-    adoption = optional_artifact(d, 'adoption') or optional_artifact(d, 'adoption-baseline')
+    active_adoption = optional_artifact(d, 'adoption')
+    adoption = active_adoption or optional_artifact(d, 'adoption-baseline')
     retry_dispatch = None
-    if adoption and not d.file_for('adoption-verified').exists() and observed['head'] == adoption['audit']:
+    if active_adoption and not d.file_for('adoption-verified').exists() and observed['head'] == active_adoption['audit']:
         from linked_run import pending_adoption_retry
         run = optional_artifact(d, 'run') or {}
         retry_dispatch = pending_adoption_retry(Path(d.git('rev-parse', '--absolute-git-dir')).resolve(), run.get('run_id'))
         rejected = active_blocker if (active_blocker or {}).get('stage') == 'adoption_verified' else None
         # A spent evidence retry records resume_from='unknown_state'; do not point agents at the used retry.
-        first_unverified = (rejected.get('resume_from') or adoption['next_stage']) if rejected else adoption['next_stage']
+        first_unverified = (rejected.get('resume_from') or active_adoption['next_stage']) if rejected else active_adoption['next_stage']
         if retry_dispatch is not None:
             first_unverified = 'unknown_state'
     status = {

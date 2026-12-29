@@ -152,7 +152,7 @@ def _switch_limits(ctx):
     extra = {'continued_module_review': limits['code_review']}
     if mode == 'normal':
         limits['plan_review'] = resume['remaining_rounds']
-    elif mode in ('switch_module_review', 'switch_adoption_evidence'):
+    elif lr.is_continued_module_switch_mode(mode):
         extra = {'continued_module_review': resume['remaining_rounds']}
     elif mode == 'switch_final':
         limits['final_review'] = resume['remaining_rounds']
@@ -658,9 +658,11 @@ def _launch_and_verify_switch(
     child_run_id = None
     if ctx.get('adoption_evidence_retry'):
         intent = _retry_dispatch_intent(switch_dir)
-        if intent.exists():
+        stale_intent = _stale_retry_dispatch(switch_dir)
+        existing_intent = intent if intent.exists() else (stale_intent if stale_intent.exists() else None)
+        if existing_intent is not None:
             child_run_id = _resolve_retry_dispatch_intent(
-                intent, switch_dir, switch_id, ctx['run_id'], state['project_id'], runs_dir, call_archon,
+                existing_intent, switch_dir, switch_id, ctx['run_id'], state['project_id'], runs_dir, call_archon,
             )
         if child_run_id is None:
             _write_json_atomic(intent, {
@@ -1251,11 +1253,11 @@ def _has_retry_dispatch(switch_dir):
 def _resolve_retry_dispatch_intent(intent, switch_dir, switch_id, parent_run_id, project_id, runs_dir,
                                    call_archon, *, grace=None, poll=None, sleep_fn=time.sleep,
                                    now_fn=time.time):
-    """Find an earlier child or archive the dispatch so the caller can relaunch the same switch.
+    """Find an earlier child run or block without redispatching when lookup remains inconclusive.
 
-    Keep the active intent until the new one is published: a crash in between must not leave a
-    late child without retry protection. Every child of this switch competes for the same atomic
-    claimed-run.json authorization at intake.
+    Keep the active dispatch intent in place: a crash or delayed start must never allow a second
+    dispatch while an earlier attempt might still appear. Every child of this switch competes for
+    the same atomic claimed-run.json authorization at intake.
     """
     grace = _RETRY_DISPATCH_GRACE_SECONDS if grace is None else grace
     poll = _RETRY_DISPATCH_POLL_SECONDS if poll is None else poll
@@ -1281,12 +1283,14 @@ def _resolve_retry_dispatch_intent(intent, switch_dir, switch_id, parent_run_id,
             break
         if not announced:
             print(f'Earlier adoption evidence retry dispatch has no child run yet; '
-                  f'waiting up to {int(remaining + 0.999)}s before relaunching', flush=True)
+                  f'waiting up to {int(remaining + 0.999)}s for child discovery', flush=True)
             announced = True
         sleep_fn(min(poll, remaining))
-    _write_json_atomic(_stale_retry_dispatch(switch_dir), doc)
-    print('No child was found for the earlier adoption evidence retry dispatch; relaunching it', flush=True)
-    return None
+    raise ValueError(
+        'earlier adoption evidence retry dispatch has no visible child run after bounded lookup; '
+        'intent retained, no redispatch — rerun the same command once Archon shows the child run, '
+        f'or confirm no child exists in Archon before manually inspecting {switch_dir}'
+    )
 
 
 def _existing_same_route_retry(d, run_id):

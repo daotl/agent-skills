@@ -242,10 +242,31 @@ class ExternalReviewCoverageTest(unittest.TestCase):
             with self.subTest(peer=peer), self.assertRaisesRegex(ValueError, 'mandatory|identify peer'):
                 d.validate_report(self.report(external_review=peer))
         complete = self.report(external_review=dict(status='completed', usable_receipt=True, provider='claude'))
+        # Negative: unknown/empty primary route under strict policy must fail closed (never skip coincidence check).
+        d.file_for('run').unlink(missing_ok=True)
+        with self.assertRaisesRegex(ValueError, 'primary execution route'):
+            d.validate_report(complete)
+        # Negative: same-family pinned primary route is rejected.
         with patch.object(d.pr.wc, 'read_pinned_route', return_value={'provider': 'anthropic'}):
             with self.assertRaisesRegex(ValueError, 'coincides'):
                 d.validate_report(complete)
-        d.validate_report(complete)
+        # Positive: genuinely independent pinned primary route passes.
+        with patch.object(d.pr.wc, 'read_pinned_route', return_value={'provider': 'codex', 'model': 'gpt-5'}):
+            d.validate_report(complete)
+        # Positive + negative: resolves actual primary route from Archon run metadata when workflow YAML omits it.
+        run_id = '11111111-1111-4111-8111-111111111111'
+        d.store('run', {'run_id': run_id, 'workspace': str(Path.cwd().resolve())})
+        with patch('acceptance_cli.archon', return_value={
+            'id': run_id, 'workflow_name': 'execute-plan', 'working_path': str(Path.cwd().resolve()),
+            'metadata': {'ai_configuration': {'provider': 'anthropic', 'model': 'claude-opus-4-6'}},
+        }):
+            with self.assertRaisesRegex(ValueError, 'coincides'):
+                d.validate_report(complete)
+        with patch('acceptance_cli.archon', return_value={
+            'id': run_id, 'workflow_name': 'execute-plan', 'working_path': str(Path.cwd().resolve()),
+            'metadata': {'ai_configuration': {'provider': 'codex', 'model': 'gpt-5'}},
+        }):
+            d.validate_report(complete)
 
     def test_strict_policy_rechecked_on_supply_and_replay(self):
         _, sha = self.start_code_review()
@@ -657,6 +678,87 @@ class ExternalReviewCoverageTest(unittest.TestCase):
         self.assertEqual(d.finish('plan', sha, effective), 'clean')
         plan_journal = self.plan.with_name(self.plan.stem + '-review.md').read_text()
         self.assertNotIn('External review:', plan_journal)
+
+    def test_strict_peer_policy_missing_or_underspecified_primary_route_is_semantic_plan_review_stop(self):
+        import provider_route as pr
+        import workflow_config as wc
+
+        self.assertIn(pr.PEER_POLICY_PRIMARY_ROUTE, pr.PEER_POLICY_REJECTION_REASONS)
+        sha = d.begin('plan')
+        peer_ok = {'status': 'completed', 'usable_receipt': True, 'provider': 'codex'}
+        with patch.object(pr, '_read_ce_peer_config', return_value={'require_independent_peer': True}):
+            # Negative 1: unswitched strict run with no resolvable primary execution route fails closed
+            # AND remains recognizable by acceptance_context() as a semantic review stop.
+            with patch.object(pr, '_primary_execution_route', return_value=None), \
+                 patch.object(wc, 'read_pinned_route', return_value={}):
+                with self.assertRaisesRegex(ValueError, pr.PEER_POLICY_PRIMARY_ROUTE):
+                    d.review_receipt('plan', sha, self.report(external_review=peer_ok))
+            ctx = d.acceptance_context()
+            self.assertEqual(ctx['review']['origin'], 'stopped plan review receipt')
+            self.assertIn('token', ctx)
+
+            # Negative 2: underspecified generic router as primary execution route is also rejected.
+            d.file_for('recovery').unlink()
+            with patch.object(pr, '_primary_execution_route', return_value={'provider': 'pi'}), \
+                 patch.object(wc, 'read_pinned_route', return_value={}):
+                with self.assertRaisesRegex(ValueError, pr.PEER_POLICY_PRIMARY_ROUTE):
+                    d.review_receipt('plan', sha, self.report(external_review=peer_ok))
+
+            # Positive: concrete independent primary route allows the completed peer receipt.
+            d.file_for('recovery').unlink()
+            with patch.object(pr, '_primary_execution_route', return_value={'provider': 'claude', 'model': 'claude-opus-4-6'}):
+                receipt = d.review_receipt('plan', sha, self.report(external_review=peer_ok))
+        self.assertEqual(d.finish('plan', sha, receipt), 'clean')
+
+    def test_strict_peer_policy_archon_lookup_failure_preserves_cause_and_is_not_semantic_stop(self):
+        import acceptance_cli as acli
+        import provider_route as pr
+        import workflow_config as wc
+
+        sha = d.begin('plan')
+        self.assertTrue(d.file_for('run').exists())
+        peer_ok = {'status': 'completed', 'usable_receipt': True, 'provider': 'codex'}
+
+        # Unswitched strict run: Archon ValueError (non-zero exit/timeout) and OSError fail closed
+        # with the cause preserved, record recovery, and are NOT PEER_POLICY_PRIMARY_ROUTE semantic stops.
+        for boom, cause_re in (
+            (ValueError('Archon lookup timed out'), r'cannot verify the review execution route: Archon lookup timed out'),
+            (OSError('archon binary unavailable'), r'cannot verify the review execution route: archon binary unavailable'),
+        ):
+            with self.subTest(boom=type(boom).__name__):
+                d.file_for('recovery').unlink(missing_ok=True)
+                with patch.object(pr, '_read_ce_peer_config', return_value={'require_independent_peer': True}), \
+                     patch.object(wc, 'read_pinned_route', return_value={}), \
+                     patch.object(acli, 'archon', side_effect=boom):
+                    with self.assertRaisesRegex(ValueError, cause_re):
+                        d.review_receipt('plan', sha, self.report(external_review=peer_ok))
+                    self.assertTrue(d.file_for('recovery').exists())
+                    rec_reason = d.load('recovery')['reason']
+                    self.assertRegex(rec_reason, cause_re)
+                    self.assertNotIn(rec_reason, pr.PEER_POLICY_REJECTION_REASONS)
+                    with self.assertRaisesRegex(ValueError, 'not a semantic review stop'):
+                        d.acceptance_context()
+
+        # Negative: run ID / workspace mismatch from Archon also fails closed as route verification error.
+        d.file_for('recovery').unlink(missing_ok=True)
+        with patch.object(pr, '_read_ce_peer_config', return_value={'require_independent_peer': True}), \
+             patch.object(wc, 'read_pinned_route', return_value={}), \
+             patch.object(acli, 'archon', return_value={'id': 'other', 'workflow_name': 'execute-plan', 'working_path': '/elsewhere'}):
+            with self.assertRaisesRegex(ValueError, 'cannot verify the review execution route'):
+                d.review_receipt('plan', sha, self.report(external_review=peer_ok))
+
+        # Adopted strict run: active_route_context -> _adopted_execution_route also catches ValueError/OSError
+        # cleanly as ValueError (recording recovery) instead of crashing unhandled.
+        d.file_for('recovery').unlink(missing_ok=True)
+        d.store('adoption', {'id': 'a' * 24, 'require_independent_peer': True, 'active': None})
+        with patch.object(wc, 'read_pinned_route', return_value={}), \
+             patch.object(acli, 'archon', side_effect=OSError('daemon down')):
+            with self.assertRaisesRegex(ValueError, 'cannot verify the review execution route: daemon down'):
+                d.review_receipt('plan', sha, self.report(external_review=peer_ok))
+            self.assertTrue(d.file_for('recovery').exists())
+            rec_reason = d.load('recovery')['reason']
+            self.assertIn('cannot verify the review execution route: daemon down', rec_reason)
+            self.assertNotIn(rec_reason, pr.PEER_POLICY_REJECTION_REASONS)
 
 
 if __name__ == '__main__':

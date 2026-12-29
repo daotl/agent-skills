@@ -150,6 +150,13 @@ def _reserve_parent(gitdir, parent, reservation):
     _publish(claim, reservation)
 
 
+def _release_parent(gitdir, parent, reservation):
+    claim = lr.parent_claim_path(gitdir, CLAIMS, parent)
+    if _read(claim) == reservation:
+        claim.unlink(missing_ok=True)
+        _sync_dir(claim.parent)
+
+
 def _stage(d, ctx, authorization, adoption_id, branch, workspace, root, parent, parent_gitdir, env):
     cwd, common = Path(ctx['destination']), Path(ctx['common'])
     reservation = dict(adoption_id=adoption_id, token=ctx['token'], parent_run_id=parent,
@@ -160,12 +167,16 @@ def _stage(d, ctx, authorization, adoption_id, branch, workspace, root, parent, 
         require(not (workspace.exists() or workspace.is_symlink())
                 and not _git(cwd, 'branch', '--list', branch), 'adoption branch or worktree already exists unclaimed')
     require(existing is None or existing == reservation, 'adoption launch reservation mismatch')
+    hook_failure = root / (adoption_id + '-checkout-failed.json')
+    failed_doc = _read(hook_failure)
+    if failed_doc is not None:
+        if parent and failed_doc == reservation:
+            _release_parent(parent_gitdir, parent, reservation)
+        raise ValueError('adoption worktree creation failed; inspect its Git hook outcome before retrying')
     if parent:
         _reserve_parent(parent_gitdir, parent, reservation)
     _publish(slot, reservation)
 
-    hook_failure = root / (adoption_id + '-checkout-failed.json')
-    require(_read(hook_failure) is None, 'adoption worktree creation failed; inspect its Git hook outcome before retrying')
     repository_intent = root / (adoption_id + '-intent.json')
     intent = _read(repository_intent)
     if intent is not None:
@@ -199,6 +210,8 @@ def _stage(d, ctx, authorization, adoption_id, branch, workspace, root, parent, 
             _git(cwd, 'worktree', 'add', *args)
         except subprocess.CalledProcessError:
             _publish(hook_failure, reservation)
+            if parent:
+                _release_parent(parent_gitdir, parent, reservation)
             raise
 
     gitdir = _worktree_gitdir(workspace, common, branch)

@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 
+import linked_run as lr
+
 
 _REV_RE = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
 PRE_PARTITION_DRIFT_REASON = (
@@ -111,7 +113,7 @@ def require_code_review_head_authorized(d, scope, base, head_sha, *,
             seed_sw = d.sd.optional_artifact(d, 'switch') or {}
             need_verified = (
                 (seed_cont.get('target_kind') == 'module' and seed_cont.get('scope') == scope)
-                or (seed_sw.get('resume_mode') == 'switch_module_review'
+                or (lr.is_module_review_switch_mode(seed_sw.get('resume_mode'))
                     and seed_sw.get('active_scope') == scope)
             )
         if need_verified and not already_verified:

@@ -148,6 +148,56 @@ class SimplifySwitchTests(ProviderSwitchTestBase):
             for key in ('impl-verified', 'impl-handoff', 'simplify-screen', 'simplify'):
                 self.assertEqual(d.load(key), json.loads((child / f'execute-plan-{key}.json').read_text()))
 
+    def test_adopted_simplify_switch_preserves_budget_and_continues(self):
+        import workflow_config as wc
+
+        with patch.dict(os.environ, self.env):
+            d.store('adoption', {
+                'id': 'a' * 24, 'approved': self.base, 'audit': self.impl, 'next_stage': 'U1:verify',
+                'require_independent_peer': False,
+                'active': {'scope': 'U1', 'base': self.base, 'used_rounds': 7, 'needs_simplify': True,
+                           'patch': {'excludes': []}},
+            })
+            # Paired negative: before adoption-verified, stage_status reports historical adoption next_stage.
+            self.assertEqual(sd.stage_status(d)['first_unverified_step'], 'U1:verify')
+        plan = self.switch()
+        self.assertEqual(plan['resume_mode'], 'switch_module_simplify')
+        self.assertEqual(plan['current_budget'], 20)
+        self.assertEqual(plan['used_rounds'], 7)
+        self.assertEqual(plan['remaining_rounds'], 13)
+
+        switch_id, child, runtime = self.switched
+        # adoption-baseline transfers into the switched child, and pinned YAML rewrites only continued_module_review.
+        self.assertTrue((child / 'execute-plan-adoption-baseline.json').exists())
+        self.assertEqual(wc.read_pinned_limit(runtime / 'assets', 'continued_module_review'), 13)
+        self.assertEqual(wc.read_pinned_limit(runtime / 'assets', 'review_code'), 20)
+
+        with patch.dict(os.environ, self.env, ARTIFACTS_DIR=str(child), INPUTS_HOME=str(runtime),
+                        INPUTS_SWITCH=switch_id), patch.object(d, 'HOME', runtime):
+            self.assertEqual(d.run_mode(), 'switch_module_simplify')
+            # Positive: with adoption-baseline (no active adoption.json), stage_status reports modules.simplify.
+            child_status = sd.stage_status(d)
+            self.assertEqual(child_status['first_unverified_step'], 'modules.simplify')
+            self.assertIsNotNone(child_status['adoption'])
+            self.assertEqual(d.simplify_route(), 'skip')
+            d.simplify_skip()
+            sha = d.begin('code')
+            self.assertEqual(sha, self.impl)
+            report = d.review_receipt('code', sha, self._report(findings=['issue']))
+            d.review_action(sha, report)
+            Path('work.txt').write_text('fixed\n')
+            finish_code(d, sha, report, 'fixed')
+
+        # Exhausting continued_module_review (13 iterations) continues with used_rounds=20 -> budget=22.
+        helpers = fixtures.ReviewContinuationTest
+        exhausted = helpers._archon_run(self, SWITCH_CHILD_RUN, first_node='continued_module_review',
+                                       prior_limit=13, artifacts=child, home=runtime)
+        exhausted['metadata']['inputs']['switch'] = switch_id
+        with patch.object(rc, 'archon', self._fake_archon({SWITCH_CHILD_RUN: exhausted})):
+            ctx, _ = rc.inspect_run(d, SWITCH_CHILD_RUN, 2)
+        self.assertEqual(ctx['used_rounds'], 20)
+        self.assertEqual(ctx['new_total_budget'], 22)
+
     def test_simplify_alone_needs_write_and_exec(self):
         adapter = _agy_ready_adapter('agy')
         adapter['capabilities'].update(write_tools=False, shell_exec=False)

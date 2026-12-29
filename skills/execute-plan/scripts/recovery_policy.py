@@ -29,6 +29,10 @@ SWITCHABLE_NON_REVIEW_STAGES = frozenset({
     'modules.implement', 'modules.impl_reconcile', 'modules.simplify',
     'modules.fix_code', 'final_review.fix_code',
 })
+ADOPTED_SIMPLIFY_NODES = frozenset({
+    'adopted_simplify', 'adopted_simplify_verified', 'adopted_simplify_method',
+    'adopted_simplify_route', 'adopted_simplify_skipped',
+})
 PLAN_RECOVERY_LEAVES = frozenset({'plan_route', 'plan_receipt', 'plan_sha', 'plan_method'})
 CODE_RECOVERY_LEAVES = frozenset({
     'code_receipt', 'code_sha', 'review_method', 'module', 'implementation_route',
@@ -47,7 +51,11 @@ def stage_namespace(node_id):
     if not isinstance(node_id, str) or not node_id.strip():
         return None
     if '.' not in node_id:
-        return 'final_review' if node_id == 'final_scope' else None
+        if node_id == 'final_scope':
+            return 'final_review'
+        if node_id in ADOPTED_SIMPLIFY_NODES:
+            return 'modules'
+        return None
     ns = node_id.split('.', 1)[0]
     if ns == 'continued_module_review':
         return 'modules'

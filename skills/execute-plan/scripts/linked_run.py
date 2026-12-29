@@ -79,6 +79,21 @@ _PREPARED_COMMIT_DRIFT_RE = re.compile(
 def is_prepared_commit_drift_error(node_error):
     """Return True iff node_error reports a driver prepare-validation or git-replay failure."""
     return isinstance(node_error, str) and bool(_PREPARED_COMMIT_DRIFT_RE.search(node_error))
+
+
+def is_module_review_switch_mode(mode):
+    """Return True when a provider switch resumes module review (with or without simplify first)."""
+    return mode in ('switch_module_review', 'switch_module_simplify')
+
+
+def is_continued_module_switch_mode(mode):
+    """Return True when a provider switch uses the continued_module_review loop."""
+    return mode in ('switch_module_review', 'switch_adoption_evidence', 'switch_module_simplify')
+
+
+def has_seeded_fix(active):
+    """Return True when an adopted active scope carries a fix_report that verify() seeds as fix-receipt."""
+    return isinstance(active, dict) and bool(active.get('fix_report')) and not active.get('needs_simplify')
 QUOTA_ERROR_RE = re.compile(
     r'\b(quota(?:_|\s+)exhausted|insufficient[_ ]quota|usage[_ ]limit|usage\s+limit|'
     r'subscription[_ ]limit|subscription\s+limit|credit(?:s)?\s+exhausted|'

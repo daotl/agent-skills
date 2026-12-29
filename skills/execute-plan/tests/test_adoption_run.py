@@ -524,24 +524,33 @@ class AdoptionReplayTest(unittest.TestCase):
                 call_run=lambda *a, **k: failed_proc, logs_fn=None,
             )
         self.assertTrue(ps._retry_dispatch_intent(switch_dir).exists())
-        # Rerun after the grace period: no child ever appeared, so the stale intent is retired
-        # automatically and the same switch is relaunched without any manual cleanup.
+        # Rerun after the grace period: bounded lookup finding no child remains ambiguous and must NOT redispatch.
         launches = []
         def relaunch(*a, **k):
             launches.append(a[0])
             return failed_proc
         with patch.object(ps, '_RETRY_DISPATCH_GRACE_SECONDS', 0), \
-             self.assertRaisesRegex(ValueError, 'failed to start or locate'):
+             self.assertRaisesRegex(ValueError, 'no visible child run after bounded lookup.*no redispatch'):
             ps._launch_and_verify_switch(
                 d, gitdir, claim, switch_dir, sid, ctx, state, args,
                 detached=True, recovering_pending=True, env={}, call_archon=lambda *_: [],
                 call_run=relaunch, logs_fn=None,
             )
-        self.assertEqual(len(launches), 1)
-        self.assertIn(f'switch={sid}', launches[0])
+        self.assertEqual(launches, [])
         self.assertTrue(claim.exists())
         self.assertTrue(ps._retry_dispatch_intent(switch_dir).exists())
-        self.assertTrue((switch_dir / 'adoption-retry-dispatch.stale.json').exists())
+        self.assertFalse((switch_dir / 'adoption-retry-dispatch.stale.json').exists())
+
+        # Positive: provably pre-launch failure (FileNotFoundError) rolls back the switch claim cleanly so a retry can launch.
+        ps._retry_dispatch_intent(switch_dir).unlink()
+        with self.assertRaises(FileNotFoundError):
+            ps._launch_and_verify_switch(
+                d, gitdir, claim, switch_dir, sid, ctx, state, args,
+                detached=True, recovering_pending=False, env={}, call_archon=lambda *_: [],
+                call_run=lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError('archon missing')), logs_fn=None,
+            )
+        self.assertFalse(claim.exists())
+        self.assertFalse(switch_dir.exists())
 
     def test_late_intake_winner_replaces_the_provisional_launch_id(self):
         import provider_switch as ps
@@ -687,17 +696,46 @@ class AdoptionReplayTest(unittest.TestCase):
         self.assertEqual(resolve(delayed_child), child)
         self.assertTrue(intent.exists())
         shutil.rmtree(runs_dir / child)
-        # After the grace period, archive the old attempt but keep its guard until the new intent is published.
+        # After the grace period, an empty bounded lookup remains ambiguous: keep intent and block rather than relaunch.
         clock[0] = 2000.0
         write_intent()
         slept = []
         def tick(seconds):
             slept.append(seconds)
             clock[0] += seconds
-        self.assertIsNone(resolve(tick))
+        with self.assertRaisesRegex(ValueError, 'no visible child run after bounded lookup.*no redispatch') as exc_ctx:
+            resolve(tick)
+        self.assertIn(str(switch_dir), str(exc_ctx.exception))
+        self.assertNotIn('before clearing', str(exc_ctx.exception))
         self.assertEqual(sum(slept), 120)
-        stale_intent = switch_dir / 'adoption-retry-dispatch.stale.json'
-        self.assertEqual(json.loads(intent.read_text()), json.loads(stale_intent.read_text()))
+        self.assertTrue(intent.exists())
+        self.assertFalse((switch_dir / 'adoption-retry-dispatch.stale.json').exists())
+        # Legacy .stale.json from an older driver still fences redispatch in _launch_and_verify_switch.
+        from types import SimpleNamespace
+        stale = ps._stale_retry_dispatch(switch_dir)
+        intent.replace(stale)
+        self.assertFalse(intent.exists())
+        called_run = []
+        launch_ctx = {
+            'run_id': run['run_id'], 'parent_status': 'failed', 'plan': str(self.plan), 'rev': self.base,
+            'adoption_evidence_retry': True,
+            'route': {'old': {'provider': 'claude', 'model': 'claude-opus-4-6'},
+                      'resolved': {'provider': 'claude', 'model': 'claude-opus-4-6'}},
+            'resume_plan': {'first_unfinished_stage': 'adoption_evidence', 'active_scope': 'U2', 'remaining_rounds': 10},
+        }
+        launch_state = {'project_id': 'p1', 'cwd': Path.cwd(), 'runs_dir': runs_dir}
+        launch_args = SimpleNamespace(authorized_by='human', execution='agent')
+        with patch.object(ps, '_RETRY_DISPATCH_GRACE_SECONDS', 0):
+            with self.assertRaisesRegex(ValueError, 'no visible child run after bounded lookup.*no redispatch'):
+                ps._launch_and_verify_switch(
+                    d, gitdir, switch_dir / 'claim.json', switch_dir, sid,
+                    launch_ctx, launch_state, launch_args, detached=True, recovering_pending=True,
+                    env=os.environ, call_archon=lambda *_: [], call_run=lambda *a, **kw: called_run.append(a),
+                    logs_fn=lambda *_: [], poll_timeout=1, poll_interval=1, fg_wait_step=1,
+                )
+        self.assertEqual(called_run, [])
+        self.assertTrue(stale.exists())
+        stale.unlink()
         # An Archon lookup failure never retires the intent.
         write_intent()
         def broken(*_):
@@ -1156,3 +1194,388 @@ class AdoptionReplayTest(unittest.TestCase):
     def test_token_parsing_is_strict(self):
         with self.assertRaisesRegex(ValueError, 'invalid adoption token'):
             adoption._decode('adopt1.!')
+
+    def test_re_adoption_carries_inherited_finding_obligations_across_unreviewed_child(self):
+        # Two-generation regression: Gen 2 adopted U2 with an unresolved finding, completed verification,
+        # and stopped before publishing a review. Gen 3 must preserve the finding obligation and enforce dispositions.
+        Path('u2.py').write_text('u2 = 1\n')
+        ver_sha = self.commit('implement U2')
+        ver = dict(scope='U2', base=self.base, sha=ver_sha, driver=['git diff --check'],
+                   reported='ok', evidence={'behavior_change': False})
+        finding = 'Fix critical auth bypass in u2.py'
+        finding_id = next(iter(adoption.findings_ids({'findings': [finding]})))
+        src_run = '11111111-1111-4111-8111-111111111111'
+        part = dict(reviewed_sha=self.base, partition_sha=self.base, modules=self.groups)
+        gitdir = str(Path(d.git('rev-parse', '--absolute-git-dir')).resolve())
+        artifacts = Path(gitdir) / 'gen3-artifacts'
+        artifacts.mkdir(exist_ok=True)
+        self.enterContext(patch.dict(os.environ, {'ARTIFACTS_DIR': str(artifacts)}))
+        gen2 = dict(
+            id=src_run, version='0.11.1', head=ver_sha, rev=self.base,
+            binding={'head': ver_sha, 'artifacts': {'execute-plan-run.json': 'aa'}},
+            gitdir=gitdir, runtime=str(d.HOME),
+            plan_result=dict(head=self.base, outcome='accepted_by_human'),
+            partition=part, completed={}, skipped=self.skip,
+            scope={'scope': 'U2', 'base': self.base},
+            artifacts={
+                'verified': ['U2', self.base, ver_sha],
+                'verification': ver,
+                'adoption': {
+                    'id': 'a' * 24, 'audit': ver_sha,
+                    'active': {'scope': 'U2', 'base': self.base, 'used_rounds': 2, 'findings': [finding]},
+                },
+            },
+            reviews=[], blocked=None,
+        )
+        sel = dict(sources=[src_run], plan=str(self.plan), rev=None, to='U2:review', run=None, route=None)
+        with patch('adoption_sources.load_source', return_value=gen2):
+            preview = adoption.inspect(d, sel, {})
+        self.assertTrue(preview['available'])
+        self.assertEqual(preview['active']['scope'], 'U2')
+        self.assertEqual(preview['active']['findings'], [finding])
+        self.assertIn('incomplete_review', preview['authorization_reasons'])
+        # Require explicit finding disposition in fresh clean review summary.
+        d.store('adoption', {'id': 'b' * 24, 'active': preview['active']})
+        d.store('scope', {'scope': 'U2', 'base': self.base})
+        with self.assertRaisesRegex(ValueError, 'omitted a disposition for an adopted finding'):
+            adoption.require_resolved_findings(d, {'summary': 'Looks clean.'})
+        adoption.require_resolved_findings(d, {'summary': f'adopted finding {finding_id}: resolved'})
+
+        # Positive for final-plan scope too: inherited final-plan finding carries when Gen 2 has no final review.
+        gen2_final = dict(
+            gen2,
+            completed={'U2': ver_sha},
+            skipped={**self.skip, 'U3': dict(status='skipped_by_human', jump_commit=ver_sha, from_head=ver_sha,
+                                             authorization={'authorized_by': 'h', 'executed_by': 'h', 'reason': 'r'})},
+            scope={'scope': 'final-plan', 'base': self.base},
+            artifacts={
+                'adoption': {
+                    'id': 'a' * 24, 'audit': ver_sha,
+                    'active': {'scope': 'final-plan', 'base': self.base, 'used_rounds': 1, 'findings': [finding]},
+                },
+            },
+            reviews=[dict(
+                scope='U2', outcome='clean', round=1, base=self.base, reviewed=ver_sha, commit=ver_sha,
+                patch_sha256=ledger.patch_summary(d, self.base, ver_sha, ledger.journal_paths(self.plan))['sha256'],
+                verification=ver, report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+            )],
+        )
+        sel_final = dict(sources=[src_run], plan=str(self.plan), rev=None, to='final:review', run=None, route=None)
+        with patch('adoption_sources.load_source', return_value=gen2_final):
+            final_preview = adoption.inspect(d, sel_final, {})
+        self.assertTrue(final_preview['available'])
+        self.assertEqual(final_preview['active']['scope'], 'final-plan')
+        self.assertEqual(final_preview['active']['findings'], [finding])
+        self.assertIn('incomplete_review', final_preview['authorization_reasons'])
+
+        # Positive: final-plan findings held only in active.fix_report (with active.findings=[]) also carry over.
+        gen2_final_fix_only = {**gen2_final, 'artifacts': {
+            'adoption': {
+                'id': 'a' * 24, 'audit': ver_sha,
+                'active': {'scope': 'final-plan', 'base': self.base, 'used_rounds': 1,
+                           'findings': [], 'fix_report': {'findings': [finding]}},
+            },
+        }}
+        with patch('adoption_sources.load_source', return_value=gen2_final_fix_only):
+            fix_only_preview = adoption.inspect(d, sel_final, {})
+        self.assertTrue(fix_only_preview['available'])
+        self.assertEqual(fix_only_preview['active']['findings'], [finding])
+        self.assertIn('incomplete_review', fix_only_preview['authorization_reasons'])
+        # Negative: fix_report findings with mismatched base do not leak into final-plan.
+        gen2_final_wrong_base = {**gen2_final, 'artifacts': {
+            'adoption': {
+                'id': 'a' * 24, 'audit': ver_sha,
+                'active': {'scope': 'final-plan', 'base': '0' * 40, 'used_rounds': 1,
+                           'findings': [], 'fix_report': {'findings': ['Stale final finding']}},
+            },
+        }}
+        with patch('adoption_sources.load_source', return_value=gen2_final_wrong_base):
+            wrong_final_preview = adoption.inspect(d, sel_final, {})
+        self.assertEqual(wrong_final_preview['active']['findings'], [])
+
+        # Positive: adoption-baseline carry-over also preserves inherited findings when adoption artifact is absent.
+        baseline_gen2 = {**gen2, 'artifacts': {
+            'verified': gen2['artifacts']['verified'],
+            'verification': gen2['artifacts']['verification'],
+            'adoption-baseline': gen2['artifacts']['adoption'],
+        }}
+        with patch('adoption_sources.load_source', return_value=baseline_gen2):
+            baseline_preview = adoption.inspect(d, sel, {})
+        self.assertEqual(baseline_preview['active']['findings'], [finding])
+        self.assertIn('incomplete_review', baseline_preview['authorization_reasons'])
+
+        # Negative: inherited findings from a different scope or mismatched base must not leak into U2.
+        wrong_scope = {**gen2, 'artifacts': {**gen2['artifacts'], 'adoption': {
+            'id': 'a' * 24, 'audit': ver_sha,
+            'active': {'scope': 'U3', 'base': self.base, 'used_rounds': 1, 'findings': ['Unrelated U3 finding']},
+        }}}
+        with patch('adoption_sources.load_source', return_value=wrong_scope):
+            clean_preview = adoption.inspect(d, sel, {})
+        self.assertEqual(clean_preview['active']['findings'], [])
+        wrong_base = {**gen2, 'artifacts': {**gen2['artifacts'], 'adoption': {
+            'id': 'a' * 24, 'audit': ver_sha,
+            'active': {'scope': 'U2', 'base': '0' * 40, 'used_rounds': 1, 'findings': ['Stale base finding']},
+        }}}
+        with patch('adoption_sources.load_source', return_value=wrong_base):
+            wrong_base_preview = adoption.inspect(d, sel, {})
+        self.assertEqual(wrong_base_preview['active']['findings'], [])
+
+    def test_simplify_switch_preserves_adopted_review_budget_without_shrinking_later_modules(self):
+        import provider_inspect as pi
+        import provider_switch as ps
+        from review_continuation import _used_review_rounds
+
+        Path('u2.py').write_text('u2 = 1\n')
+        impl_head = self.commit('implement U2')
+        gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+        artifacts = gitdir / 'simplify-switch-artifacts'
+        artifacts.mkdir(exist_ok=True)
+        self.enterContext(patch.dict(os.environ, {'ARTIFACTS_DIR': str(artifacts), 'INPUTS_PLAN': str(self.plan),
+                                                   'INPUTS_REV': self.base, 'INPUTS_HOME': str(d.HOME)}))
+        part = dict(reviewed_sha=self.base, partition_sha=self.base, historical_base=self.base, modules=self.groups)
+        scope_ctx = d.ic.build_module_context(d, part, 2, self.base, completed={}, skipped=self.skip,
+                                              approved_sha=self.base, plan_str=str(self.plan))
+        ver = dict(scope='U2', base=self.base, sha=impl_head, driver=['git diff --check'],
+                   reported='ok', evidence={'behavior_change': False})
+        d.git('switch', '-qc', d.branch(self.plan, self.base))
+        d.store('plan', str(self.plan))
+        d.store('partition', part)
+        d.store('completed', {})
+        d.store('skipped', self.skip)
+        d.store('scope', scope_ctx)
+        d.store('implemented', ['U2', []])
+        d.store('verification', ver)
+        d.store('impl-verified', ['U2', self.base, impl_head])
+        d.store('impl-handoff', {'scope': 'U2', 'base': self.base, 'effective_base': self.base,
+                                 'impl_head': impl_head, 'proof_tests': [], 'settled_decision_conflicts': []})
+        arts = {k: d.load(k) if d.file_for(k).exists() else None
+                for k in ('scope', 'verified', 'implemented', 'verification', 'stage-blocker')}
+        obs = {'dirty': False, 'protected_paths': []}
+
+        def inspect_stage(used_rounds, *, parent_kind='adoption', stored_parent=None):
+            adoption_doc = {'id': 'a' * 24, 'audit': impl_head,
+                            'active': {'scope': 'U2', 'base': self.base, 'used_rounds': used_rounds, 'needs_simplify': True}}
+            pctx = {
+                'plan': self.plan, 'rev': self.base, 'head': impl_head,
+                'observed_git': obs, 'artifacts': Path(os.environ['ARTIFACTS_DIR']),
+                'stored_parent': stored_parent, 'parent_kind': parent_kind, 'parent_home': d.HOME,
+                'original_limits': {'plan_review': 10, 'code_review': 10, 'final_review': 10},
+                'arts': arts, 'adoption': adoption_doc if used_rounds is not None else None,
+            }
+            with patch('linked_run.validate_preserved_commits_and_config'), \
+                 patch('linked_run.trusted_code_log_blob', return_value='blob'):
+                return pi._inspect_module_stage(
+                    d, pctx, partition=part, scopes=['U1', 'U5', 'U2', 'U3'],
+                    completed={}, skipped=self.skip, resolved={'U1': self.base, 'U5': self.base},
+                    part_base=self.base, idx=2,
+                )
+
+        # Positive: adopted U2 with used_rounds=7 keeps remaining_rounds=3 in continued_module_review,
+        # while later modules retain the full code_review limit of 10.
+        stage = inspect_stage(7)
+        self.assertEqual(stage['resume_mode'], 'switch_module_simplify')
+        self.assertEqual(stage['used_rounds'], 7)
+        self.assertEqual(stage['remaining_rounds'], 3)
+        limits, extra = ps._switch_limits({'resume_plan': {**stage, 'original_limits': {'plan_review': 10, 'code_review': 10, 'final_review': 10}}})
+        self.assertEqual(extra['continued_module_review'], 3)
+        self.assertEqual(limits['code_review'], 10)
+
+        # run_mode, advance_continued, modules_route, stage_state, chained switches, and continuation accounting
+        # accept switch_module_simplify.
+        import re
+        import review_continuation as rc_mod
+        import stage_state as st_state
+
+        d.store('switch', {'resume_mode': 'switch_module_simplify', 'active_scope': 'U2',
+                           'current_budget': 10, 'used_rounds': 7, 'remaining_rounds': 3})
+        self.assertEqual(d.run_mode(), 'switch_module_simplify')
+        # stage_state requires verified HEAD for switch_module_simplify before code review.
+        with self.assertRaisesRegex(ValueError, 'module commit is not verified at HEAD'):
+            st_state.require_code_review_head_authorized(d, 'U2', self.base, impl_head)
+        d.store('verified', ['U2', self.base, impl_head])
+        st_state.require_code_review_head_authorized(d, 'U2', self.base, impl_head)
+        d.file_for('verified').unlink()
+
+        sw_parent = {'_kind': 'switch', 'resume_mode': 'switch_module_simplify', 'active_scope': 'U2',
+                     'used_rounds': 7, 'current_budget': 10, 'head': impl_head,
+                     'completed': {}, 'skipped': self.skip}
+        # Chained switch from a switch_module_simplify parent preserves budget and used_rounds.
+        self.assertEqual(pi._active_module_budget(d.HOME, 'switch', sw_parent, {'code_review': 10}, 'module', 'U2'), (10, 7))
+        chained = inspect_stage(7, parent_kind='switch', stored_parent=sw_parent)
+        self.assertEqual(chained['resume_mode'], 'switch_module_simplify')
+        self.assertEqual(chained['used_rounds'], 7)
+        self.assertEqual(chained['remaining_rounds'], 3)
+
+        # Negative: exhausted adopted budget (used_rounds == 10) is refused.
+        with self.assertRaisesRegex(ValueError, 'budget for U2 is exhausted'):
+            inspect_stage(10)
+
+        # Paired control: non-adopted simplify (used_rounds == 0) stays on switch_module_implement.
+        ordinary = inspect_stage(None)
+        self.assertEqual(ordinary['resume_mode'], 'switch_module_implement')
+        self.assertEqual(ordinary['used_rounds'], 0)
+        self.assertEqual(ordinary['remaining_rounds'], 10)
+
+        # advance_continued refuses without a clean marker and advances completed['U2'] once clean.
+        with self.assertRaisesRegex(ValueError, 'missing zero-finding review receipt'):
+            d.advance_continued()
+        with self.assertRaisesRegex(ValueError, 'has not completed'):
+            d.modules_route()
+        d.store('clean', ['U2', self.base, impl_head])
+        d.advance_continued()
+        self.assertEqual(d.load('completed').get('U2'), impl_head)
+        self.assertEqual(d.modules_route(), 'run')
+        d.file_for('clean').unlink()
+        d.store('completed', {})
+
+        # imported_fix guard: when needs_simplify=True, no fix-receipt is seeded so neither _used_review_rounds
+        # nor _code_round_usage subtracts 1 even if fix_report is present (paired control: needs_simplify=False).
+        adoption_needs_simplify = {'audit': impl_head, 'active': {
+            'scope': 'U2', 'used_rounds': 7, 'needs_simplify': True, 'fix_report': {'findings': ['x']},
+        }}
+        adoption_ready_fix = {'audit': impl_head, 'active': {
+            'scope': 'U2', 'used_rounds': 7, 'needs_simplify': False, 'fix_report': {'findings': ['x']},
+        }}
+        self.assertEqual(_used_review_rounds(sw_parent, adoption_needs_simplify, 'U2', 'continued_module_review', 2), 9)
+        self.assertEqual(_used_review_rounds(sw_parent, adoption_ready_fix, 'U2', 'continued_module_review', 2), 8)
+        self.assertEqual(
+            pi._code_round_usage(d, {'head': impl_head, 'stored_parent': sw_parent, 'adoption': adoption_needs_simplify},
+                                 'U2', self.base, 7),
+            (7, False),
+        )
+        self.assertEqual(
+            pi._code_round_usage(d, {'head': impl_head, 'stored_parent': sw_parent, 'adoption': adoption_ready_fix},
+                                 'U2', self.base, 7),
+            (7, True),
+        )
+
+        # review_continuation._exhausted_code_failure handles a switch_module_simplify parent on a later module.
+        prior_limit = 10
+        later_run = {
+            'completed_at': '2026-12-29T00:00:00+00:00',
+            'loop_rounds': [
+                {'loop_group_path': [{'groupId': 'modules', 'iteration': 1}, {'groupId': 'review_code', 'iteration': i}],
+                 'nodes': [{'node_id': 'modules.review_code.code_result', 'state': 'completed', 'output': 'again'}]}
+                for i in range(1, prior_limit + 1)
+            ],
+        }
+        later_record = {
+            'first_failed_node': 'modules.review_code',
+            'nodes': [
+                {'node_id': 'modules', 'state': 'failed', 'failure_kind': 'child_failed', 'error': 'iteration 1 failed'},
+                {'node_id': 'modules.review_code', 'state': 'failed', 'failure_kind': 'max_iterations',
+                 'error': f'exceeded max iterations ({prior_limit})'},
+            ],
+        }
+        kind, lim, _ = rc_mod._exhausted_code_failure(later_run, later_record, d.HOME, 3, sw_parent)
+        self.assertEqual((kind, lim), ('module', prior_limit))
+        with self.assertRaisesRegex(ValueError, 'not stopped at a code-review or final-review max_iterations exhaustion'):
+            rc_mod._exhausted_code_failure(later_run, later_record, d.HOME, 2, sw_parent)
+
+        # Workflow YAML routes switch_module_simplify through adopted_simplify_route into continued_module_review.
+        wf_text = (d.WORKFLOWS / '.archon' / 'workflows' / 'execute-plan.yaml').read_text(encoding='utf-8')
+        asr_match = re.search(r'(?ms)^  - id: adopted_simplify_route\n.*?(?=^  - id: |\Z)', wf_text)
+        self.assertIsNotNone(asr_match)
+        self.assertIn('trigger_rule: none_failed_min_one_success', asr_match.group(0))
+        self.assertIn("switch_module_simplify", asr_match.group(0))
+        cmr_match = re.search(r'(?ms)^  - id: continued_module_review\n.*?(?=^  - id: |\Z)', wf_text)
+        self.assertIsNotNone(cmr_match)
+        self.assertIn('adopted_simplify_verified', cmr_match.group(0))
+        self.assertIn('adopted_simplify_skipped', cmr_match.group(0))
+
+        d.file_for('switch').unlink()
+        d.store('completed', {})
+
+    def test_has_seeded_fix_consistent_across_adoption_preview_and_evidence_switch(self):
+        # Verify needs_simplify=True with fix_report never grants an extra review round across
+        # adoption_ledger.select_prefix, adoption_run.inspect, and adoption_run.evidence_switch_stage.
+        Path('u2.py').write_text('u2 = 1\n')
+        ver_sha = self.commit('implement U2')
+        ver = dict(scope='U2', base=self.base, sha=ver_sha, driver=['git diff --check'],
+                   reported='ok', evidence={'behavior_change': False})
+        patch_hash = ledger.patch_summary(d, self.base, ver_sha, ledger.journal_paths(self.plan))['sha256']
+        src_run = '11111111-1111-4111-8111-111111111111'
+        part = dict(reviewed_sha=self.base, partition_sha=self.base, modules=self.groups)
+        gitdir = str(Path(d.git('rev-parse', '--absolute-git-dir')).resolve())
+        sel = dict(sources=[src_run], plan=str(self.plan), rev=None, to='U2:review', run=None, route=None)
+        fix_report = dict(coverage_complete=True, blockers=[], missing_tasks=[], decisions=[],
+                          prerequisites=[], findings=['Fix bug in u2.py'], summary='found issue',
+                          skills=['compound-engineering 3.40.0 (ce-code-review)'])
+
+        def preview_with(used_rounds, *, simplify_done):
+            arts = {'verified': ['U2', self.base, ver_sha], 'verification': ver}
+            if simplify_done:
+                arts['simplify'] = {'scope': 'U2', 'base': self.base, 'head': ver_sha, 'status': 'no_op'}
+            src = dict(
+                id=src_run, version='0.11.1', head=ver_sha, rev=self.base,
+                binding={'head': ver_sha, 'artifacts': {'execute-plan-run.json': 'aa'}},
+                gitdir=gitdir, runtime=str(d.HOME),
+                plan_result=dict(head=self.base, outcome='accepted_by_human'),
+                partition=part, completed={}, skipped=self.skip,
+                scope={'scope': 'U2', 'base': self.base}, artifacts=arts,
+                reviews=[dict(scope='U2', outcome='findings', round=used_rounds, base=self.base,
+                              reviewed=ver_sha, commit=ver_sha, patch_sha256=patch_hash,
+                              verification=ver, report=fix_report)],
+                blocked=None,
+            )
+            with patch('adoption_sources.load_source', return_value=src), \
+                 patch.object(d, 'stage', side_effect=lambda name: 'simplify' if name == 'simplify' else ''):
+                return adoption.inspect(d, sel, {})
+
+        # needs_simplify=True: no fix-receipt is seeded, so used_rounds==10 is exhausted and used_rounds==7 gets 3.
+        p_exhausted = preview_with(10, simplify_done=False)
+        self.assertFalse(p_exhausted['available'])
+        p_under = preview_with(7, simplify_done=False)
+        self.assertTrue(p_under['available'])
+        self.assertEqual(p_under['extra_nodes']['continued_module_review'], 3)
+
+        # Paired control needs_simplify=False: fix-receipt IS seeded, so used_rounds==10 gets 1 and used_rounds==7 gets 4.
+        p_fix_at_limit = preview_with(10, simplify_done=True)
+        self.assertTrue(p_fix_at_limit['available'])
+        self.assertEqual(p_fix_at_limit['extra_nodes']['continued_module_review'], 1)
+        p_fix_under = preview_with(7, simplify_done=True)
+        self.assertTrue(p_fix_under['available'])
+        self.assertEqual(p_fix_under['extra_nodes']['continued_module_review'], 4)
+
+        # evidence_switch_stage enforces the exact same rule via lr.has_seeded_fix.
+        def ev_stage(used, needs_simplify):
+            ckpt = {'marker': {'active': {'scope': 'U2', 'base': self.base, 'used_rounds': used,
+                                          'needs_simplify': needs_simplify, 'fix_report': fix_report}}}
+            return adoption.evidence_switch_stage(ckpt, ['U2', 'U3'], {'scope': 'U2'}, 10)
+
+        with self.assertRaisesRegex(ValueError, 'adopted review round budget is exhausted'):
+            ev_stage(10, True)
+        self.assertEqual(ev_stage(7, True)['remaining_rounds'], 3)
+        self.assertEqual(ev_stage(10, False)['remaining_rounds'], 1)
+        self.assertEqual(ev_stage(7, False)['remaining_rounds'], 4)
+
+        # Re-adoption logical_round offset (adoption_run.py:210): unlinked prior adoption carrying
+        # used_rounds=5 + fix_report + child review round=1 yields used_rounds=6 when needs_simplify=True
+        # (no seeded fix) vs used_rounds=5 when needs_simplify=False (seeded fix reused iteration 1).
+        for simplify_done, expected_used in ((False, 6), (True, 5)):
+            with self.subTest(re_adopt_simplify_done=simplify_done):
+                arts = {
+                    'verified': ['U2', self.base, ver_sha], 'verification': ver,
+                    'adoption': {'id': 'a' * 24, 'audit': ver_sha, 'active': {
+                        'scope': 'U2', 'base': self.base, 'used_rounds': 5,
+                        'needs_simplify': not simplify_done, 'fix_report': fix_report,
+                    }},
+                }
+                if simplify_done:
+                    arts['simplify'] = {'scope': 'U2', 'base': self.base, 'head': ver_sha, 'status': 'no_op'}
+                src = dict(
+                    id=src_run, version='0.11.1', head=ver_sha, rev=self.base,
+                    binding={'head': ver_sha, 'artifacts': {'execute-plan-run.json': 'aa'}},
+                    gitdir=gitdir, runtime=str(d.HOME),
+                    plan_result=dict(head=self.base, outcome='accepted_by_human'),
+                    partition=part, completed={}, skipped=self.skip,
+                    scope={'scope': 'U2', 'base': self.base}, artifacts=arts,
+                    reviews=[dict(scope='U2', outcome='findings', round=1, base=self.base,
+                                  reviewed=ver_sha, commit=ver_sha, patch_sha256=patch_hash,
+                                  verification=ver, report=fix_report)],
+                    blocked=None,
+                )
+                with patch('adoption_sources.load_source', return_value=src), \
+                     patch.object(d, 'stage', side_effect=lambda name: 'simplify' if name == 'simplify' else ''):
+                    re_preview = adoption.inspect(d, sel, {})
+                self.assertEqual(re_preview['active']['used_rounds'], expected_used)

@@ -6,6 +6,7 @@ import shlex
 import subprocess
 
 from acceptance_cli import REV_RE, require
+import linked_run as lr
 import plan_markdown as pmd
 import workflow_config as wc
 
@@ -230,6 +231,15 @@ def _stage_allowed(stage, cap):
     return _stage_rank(stage) <= _stage_rank(boundary + (f'#{number}' if number else ''))
 
 
+def _inherited_findings(sources, scope, base):
+    carried = []
+    for src in sources:
+        entry = (src.get('inherited_findings') or {}).get(scope)
+        if isinstance(entry, dict) and entry.get('base') in (None, base):
+            carried.extend(entry.get('findings') or ())
+    return list(dict.fromkeys(carried))
+
+
 def _active_plan(d, plan, head, scope, proof, selected, policy, cap, entries):
     source, evidence = proof
     base = evidence['base']
@@ -290,7 +300,7 @@ def _active_plan(d, plan, head, scope, proof, selected, policy, cap, entries):
                   verification_source=record or None, simplify=simplify,
                   first_stage=('simplify' if needs_simplify else 'review')
                   if verify_ok and _stage_allowed('verify', cap) else 'verify',
-                  findings=[], used_rounds=0, fix_report=None)
+                  findings=_inherited_findings(selected, scope, base), used_rounds=0, fix_report=None)
     if not simplify and source['version'] not in {'0.6.0', '0.7.0', '0.8.0'} and not verify_at:
         active['first_stage'] = 'verify'
     active['used_rounds'] = max((src.get('review_round_floor', {}).get(scope, 0) for src in selected), default=0)
@@ -540,7 +550,8 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                 reviews = [(s, r) for s in peers for r in (s.get('reviews') or []) if r.get('scope') == 'final-plan']
                 ex = review_exclusions(plan)
                 patch = patch_summary(d, partition_origin(d, part), head, ex)
-                active = dict(scope='final-plan', base=patch['base'], patch=patch, imports=[], findings=[],
+                active = dict(scope='final-plan', base=patch['base'], patch=patch, imports=[],
+                              findings=_inherited_findings(peers, 'final-plan', patch['base']),
                               used_rounds=max((s.get('review_round_floor', {}).get('final-plan', 0) for s in peers), default=0),
                               first_stage='review', fix_report=None, verification=None)
                 imports = d.git('log', '--reverse', '--format=%H', f'{resume_base}..{head}', *pathspec(ex)).splitlines()
@@ -569,6 +580,8 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                         new_findings = (r.get('report') or {}).get('findings', [])
                         active['findings'] = list(dict.fromkeys([*active['findings'], *new_findings]))
                         auth.append('incomplete_review')
+                if active['findings'] and not final_clean and active.get('fix_report') is None:
+                    auth.append('incomplete_review')
             if final_clean:
                 next_stage = 'done'
         # A normal implementation start must not hide code already landed above the intended boundary.
@@ -577,7 +590,7 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
         if unexpected:
             entries.append(_entry(choice, next_stage, 'rejected', 'unattributed_committed_work'))
         remaining = not active or final_clean or active['used_rounds'] < d.review_limits()[
-            'final_review' if active['scope'] == 'final-plan' else 'code_review'] or active.get('fix_report') is not None
+            'final_review' if active['scope'] == 'final-plan' else 'code_review'] or lr.has_seeded_fix(active)
         if not remaining:
             entries.append(_entry(choice, next_stage, 'rejected', 'review_budget_exhausted'))
         available = not unexpected and remaining and not any(

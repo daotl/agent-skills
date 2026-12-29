@@ -18,8 +18,10 @@ _RECONCILE_STAGES = frozenset({
     'start_reconcile', 'resume_reconcile', 'impl_reconcile_method',
     'impl_reconcile', 'impl_reconcile_verified', 'impl_done',
 })
-_SIMPLIFY_STAGES = frozenset({'simplify', 'simplify_verified', 'simplify_method', 'simplify_route',
-                              'simplify_skipped', 'reuse_impl_verified'})
+_SIMPLIFY_STAGES = frozenset({
+    'simplify', 'simplify_verified', 'simplify_method', 'simplify_route', 'simplify_skipped',
+    *rp.ADOPTED_SIMPLIFY_NODES, 'reuse_impl_verified',
+})
 _MODULE_RESUME_STAGES = frozenset({
     'impl_verified', *_RECONCILE_STAGES, *_SIMPLIFY_STAGES,
     'implement', 'verified', 'fix_code', 'fix_verified', 'code_review', 'code_commit', 'code_action', 'code_receipt',
@@ -56,11 +58,14 @@ _STAGE_COMPATIBILITY = {
 _DRIVER_BLOCKER_GATED_LEAVES = frozenset({
     'impl_verified', 'start_reconcile', 'resume_reconcile', 'impl_reconcile_method', 'impl_reconcile_verified', 'impl_done',
     'reuse_impl_verified', 'simplify_route', 'simplify_method', 'simplify_skipped', 'simplify_verified',
+    'adopted_simplify_route', 'adopted_simplify_method', 'adopted_simplify_skipped', 'adopted_simplify_verified',
     'verified', 'fix_verified', 'module', 'implementation_route', 'reuse_verified',
     'code_route', 'review_method', 'fix_method', 'final_scope', 'sizing_base', 'sizing_route', 'sizing_context', 'partition',
     'plan_route', 'plan_method', 'plan_receipt', 'code_receipt', 'adoption_verified',
 })
-_AGENT_BLOCKER_LEAVES = frozenset({'plan_review', 'simplify', 'implement', 'impl_reconcile', 'fix_code', 'code_review', 'size_modules'})
+_AGENT_BLOCKER_LEAVES = frozenset({
+    'plan_review', 'simplify', 'adopted_simplify', 'implement', 'impl_reconcile', 'fix_code', 'code_review', 'size_modules',
+})
 
 _PLAN_RECOVERY_LEAVES = rp.PLAN_RECOVERY_LEAVES
 _CODE_RECOVERY_LEAVES = rp.CODE_RECOVERY_LEAVES
@@ -1362,7 +1367,7 @@ def inspect_run(run_id, *, wait_event=None, archon_fn=None, logs_fn=None, logs_r
             base_result['recovery_options'] = [
                 (f'The evidence retry is already linked; inspect or watch child `{child_id}`. '
                  'If it stopped before collecting evidence, rerun the original parent command to check whether the claim can be released.') if child_id else
-                'An evidence retry already has a pending switch claim; rerun the original parent command to recover that dispatch.',
+                'An evidence retry already has a pending switch claim; rerun the original parent command to attach to its child run if Archon created one.',
             ]
     if 'review_fixes' in base_result and fix_status['phase'] in ('started', 'delivered'):
         base_result['recovery_options'] = [

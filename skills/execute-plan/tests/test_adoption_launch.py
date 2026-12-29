@@ -300,6 +300,70 @@ class AdoptionLaunchTests(unittest.TestCase):
         os.chdir(self.repo)
         self.assert_source_unchanged()
 
+    def test_linked_checkout_hook_failure_releases_parent_claim_and_preserves_fence(self):
+        import linked_run as lr
+        import subprocess
+        parent = self.root / 'stopped-destination-hook'
+        self.git('worktree', 'add', '-qb', 'execute-plan/stopped-hook', str(parent), self.rev)
+        gitdir = self.git('-C', str(parent), 'rev-parse', '--absolute-git-dir')
+        output = self.root / 'archon-output-hook'
+        artifacts = output / 'artifacts' / 'runs' / OTHER
+        artifacts.mkdir(parents=True)
+        marker = artifacts / 'execute-plan-run.json'
+        marker.write_text(json.dumps(dict(run_id=OTHER, workspace=str(parent), git_dir=gitdir,
+                                          artifacts_dir=str(artifacts))), encoding='utf-8')
+        self.lookup.return_value = dict(id=OTHER, status='failed', workflow_name='execute-plan',
+                                        working_path=str(parent), output_root=str(output), codebase_id=PROJECT)
+        bound = dict(run_id=OTHER, gitdir=gitdir, artifacts=str(artifacts), project_id=PROJECT)
+        ctx = dict(self.preview(), destination=str(parent), linked=bound, project_id=PROJECT)
+        ctx['token'] = al.context_token(ctx)
+        os.chdir(parent)
+        orig_git = al._git
+        def fail_worktree_add(cwd, *args):
+            if args[:2] == ('worktree', 'add'):
+                raise subprocess.CalledProcessError(1, ['git', *args], stderr='post-checkout hook failed')
+            return orig_git(cwd, *args)
+        with patch.object(al, '_git', side_effect=fail_worktree_add):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.launch(ctx, linked=bound)
+        self.dispatch.assert_not_called()
+        # Positive: pre-dispatch checkout failure released the parent claim so parent recovery is unblocked.
+        lr.require_unclaimed(Path(gitdir), OTHER)
+        # Negative: retrying the same failed adoption token stays blocked AND does not re-claim the parent.
+        with self.assertRaisesRegex(ValueError, 'adoption worktree creation failed'):
+            self.launch(ctx, linked=bound)
+        lr.require_unclaimed(Path(gitdir), OTHER)
+        # Crash recovery: if a prior attempt crashed between writing checkout-failed and releasing the parent claim,
+        # retrying the failed token idempotently releases the matching parent claim before raising.
+        failed_files = list((Path(ctx['common']) / al.CLAIMS).glob('*-checkout-failed.json'))
+        self.assertEqual(len(failed_files), 1)
+        slot_doc = json.loads(failed_files[0].read_text(encoding='utf-8'))
+        al._reserve_parent(Path(gitdir), OTHER, slot_doc)
+        with self.assertRaisesRegex(ValueError, 'adoption worktree creation failed'):
+            self.launch(ctx, linked=bound)
+        lr.require_unclaimed(Path(gitdir), OTHER)
+        # Negative crash-recovery guard: a mismatched reservation claim is never released by a failed retry.
+        other_claim = dict(slot_doc, adoption_id='9' * 24)
+        al._reserve_parent(Path(gitdir), OTHER, other_claim)
+        with self.assertRaisesRegex(ValueError, 'adoption worktree creation failed'):
+            self.launch(ctx, linked=bound)
+        with self.assertRaisesRegex(ValueError, 'already has a progress adoption'):
+            lr.require_unclaimed(Path(gitdir), OTHER)
+        al._release_parent(Path(gitdir), OTHER, other_claim)
+        lr.require_unclaimed(Path(gitdir), OTHER)
+        # Positive: a new adoption token (or other linked recovery) can now succeed on the unblocked parent.
+        self.dispatch.side_effect = None
+        self.dispatch.return_value = RUN
+        fresh = dict(ctx, boundary='U3:implement')
+        fresh['token'] = al.context_token(fresh)
+        record = self.launch(fresh, linked=bound)
+        self.assertEqual(record['run_id'], RUN)
+        # Negative: once dispatched, parent remains claimed even if the worktree is removed.
+        with self.assertRaisesRegex(ValueError, 'already has a progress adoption'):
+            lr.require_unclaimed(Path(gitdir), OTHER)
+        os.chdir(self.repo)
+        self.assert_source_unchanged()
+
     def test_token_mismatch_cannot_create_worktree_or_launch(self):
         ctx = self.preview()
         with self.assertRaisesRegex(ValueError, 'adoption context changed'):
