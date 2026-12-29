@@ -84,6 +84,50 @@ def saved_verification(saved, scope, base, reviewed):
     return None
 
 
+def verification_matches_journal(recorded, verification, scope, base, reviewed):
+    """Compare recorded review verification against journal fields while validating optional scope/base/sha bindings."""
+    if not isinstance(recorded, dict):
+        return False
+    expected_binding = {'scope': scope, 'base': base, 'sha': reviewed}
+    present_binding = set(recorded) & set(expected_binding)
+    if present_binding not in (set(), set(expected_binding)):
+        return False
+    if any(recorded[k] != expected_binding[k] for k in present_binding):
+        return False
+    journal_fields = {k: v for k, v in recorded.items() if k not in expected_binding}
+    return journal_fields == verification
+
+
+def carried_section_recorded(journal_text, title, expected_section, *, verification=None):
+    """Verify a carried clean review's pre-adoption module journal section structurally."""
+    heading = f'\n### {title}\n'
+    if heading not in expected_section:
+        return False
+    evidence = verification.get('evidence') if isinstance(verification, dict) else None
+
+    def _section_parts(raw_text):
+        lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+        ver_lines = [ln for ln in lines if ln.startswith('- Verification: ')]
+        if len(ver_lines) != 1:
+            return None
+        has_acceptance = any(ln.startswith('- Acceptance: ') for ln in lines)
+        exact_lines = [ln for ln in lines if not ln.startswith(('- Acceptance: ', '- Verification: '))]
+        return has_acceptance, ve.canonicalize_summary_line(ver_lines[0], evidence=evidence), exact_lines
+
+    expected = _section_parts(expected_section.split(heading, 1)[1])
+    if expected is None:
+        return False
+    needs_acceptance, expected_ver, exact_lines = expected
+    for part in journal_text.split(heading)[1:]:
+        candidate = _section_parts(part.split('\n### ', 1)[0])
+        if candidate is None:
+            continue
+        has_acceptance, cand_ver, cand_exact = candidate
+        if (not needs_acceptance or has_acceptance) and cand_ver == expected_ver and cand_exact == exact_lines:
+            return True
+    return False
+
+
 def format_verification(verification):
     record = verification_record(
         (verification or {}).get('driver'),

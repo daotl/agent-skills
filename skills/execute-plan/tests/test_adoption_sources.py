@@ -2695,11 +2695,24 @@ class AdoptionSourceTest(unittest.TestCase):
                     'exception_reason': None,
                 }],
                 'superseded': [{'sha': u1_reviewed, 'entry': superseded_entry_insertion}],
-                'observation_history': [[{
-                    'target': 'U1',
-                    'commands_run': [{'command': 'pytest -q', 'status': 'failed', 'outcome': '1 failed'}],
-                    'failure': 'first run failed',
-                }]],
+                'observation_history': [
+                    [{
+                        'target': 'U1',
+                        'commands_run': [{'command': 'pytest -q', 'status': 'failed', 'outcome': '1 failed'}],
+                        'failure': 'first run failed',
+                    }],
+                    [{
+                        'target': 'U1',
+                        'commands_run': [
+                            {'command': 'pytest -q tests/test_very_long_module_name_one.py -k test_case_alpha',
+                             'status': 'failed',
+                             'outcome': '1 failed, assertion mismatch on detailed boundary payload check'},
+                            {'command': 'pytest -q tests/test_very_long_module_name_two.py -k test_case_beta',
+                             'status': 'passed',
+                             'outcome': '12 passed in 1.2s'},
+                        ],
+                    }],
+                ],
             },
         }
         u1_report = {'coverage_complete': True, 'findings': [], 'blockers': [],
@@ -2801,43 +2814,47 @@ class AdoptionSourceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'review verification disagrees with module journal'):
             load_with_proof({**base_proof, 'verification': partial_binding})
 
-        # Negative 2b: tampered superseded evidence value in original clean review commit is still refused via load_source.
-        self.git(self.cwd, 'checkout', '-q', '-b', 'tampered-clean-ver', u1_reviewed)
-        tampered_u1_ver = json.loads(json.dumps(u1_ver_insertion))
-        tampered_u1_ver['evidence']['superseded'][0]['entry']['commands_run'][0]['outcome'] = '999 passed'
-        tampered_clean = commit_clean_u1(tampered_u1_ver)
-        tampered_prefix = (self.cwd / journal).read_bytes() + entry.encode()
-        tampered_adopted_state = pm.record_completion(
-            pm.initial_state(PLAN, RUN, tampered_clean, tampered_clean, code.name, adopted_groups, tampered_prefix),
-            'U1', u1_reviewed, u1_ver_sorted,
-        )
-        (self.cwd / journal).write_bytes(tampered_prefix + pm.render_run(tampered_adopted_state).encode())
-        (self.cwd / code).write_text((self.cwd / code).read_text() + entry)
-        self.git(self.cwd, 'add', str(code), str(journal))
-        self.git(self.cwd, 'commit', '-qm', 'execute-plan: adopt prior run progress ' + aid)
-        tampered_audit = self.git(self.cwd, 'rev-parse', 'HEAD')
-        self.run['metadata']['inputs'].update(rev=tampered_clean, adoption=aid)
-        self.put('run', {**json.loads(self.path('run').read_text()), 'rev': tampered_clean, 'branch': 'tampered-clean-ver'})
-        self.put('adoption', {'id': aid, 'audit': tampered_audit, 'active': None, 'next_stage': 'U2:implement',
-                              'require_independent_peer': False})
-        self.put('partition', {'reviewed_sha': tampered_clean, 'partition_sha': tampered_audit, 'historical_base': hist_base,
-                               'modules': adopted_groups})
-        self.put('modules-state', tampered_adopted_state)
-        self.put('completed', {'U1': tampered_clean})
-        tampered_record = dict(id=aid, workspace=str(self.cwd), digest='bound-record', rev=tampered_clean,
-                               authorization=auth, context={
-                                   'partition': {'reviewed_sha': hist_base, 'partition_sha': hist_base, 'modules': adopted_groups},
-                                   'completed': {'U1': tampered_clean}, 'skipped': {},
-                                   'completed_reviews': {'U1': {**base_proof, 'commit': tampered_clean}},
-                                   'policy': {'route': {'provider': 'codex'}},
-                                   'original_limits': {'plan_review': 3, 'code_review': 3, 'final_review': 3},
-                                   'active': None, 'next_stage': 'U2:implement', 'require_independent_peer': False,
-                                   'authorization_reasons': [],
-                               })
-        with patch('adoption_launch.inspect_record', return_value=tampered_record), \
-             patch('adoption_launch._proofs', return_value=RUN):
-            with self.assertRaisesRegex(ValueError, 'verification journal section was not recorded in the clean review commit'):
-                self.load()
+        # Negative 2b: tampered superseded evidence value OR tampered truncated observation commands_run in clean commit is refused.
+        for mutate in (
+            lambda v: v['evidence']['superseded'][0]['entry']['commands_run'][0].__setitem__('outcome', '999 passed'),
+            lambda v: v['evidence']['observation_history'][1][0]['commands_run'][0].__setitem__('status', 'passed'),
+        ):
+            self.git(self.cwd, 'checkout', '-q', '-B', 'tampered-clean-ver', u1_reviewed)
+            tampered_u1_ver = json.loads(json.dumps(u1_ver_insertion))
+            mutate(tampered_u1_ver)
+            tampered_clean = commit_clean_u1(tampered_u1_ver)
+            tampered_prefix = (self.cwd / journal).read_bytes() + entry.encode()
+            tampered_adopted_state = pm.record_completion(
+                pm.initial_state(PLAN, RUN, tampered_clean, tampered_clean, code.name, adopted_groups, tampered_prefix),
+                'U1', u1_reviewed, u1_ver_sorted,
+            )
+            (self.cwd / journal).write_bytes(tampered_prefix + pm.render_run(tampered_adopted_state).encode())
+            (self.cwd / code).write_text((self.cwd / code).read_text() + entry)
+            self.git(self.cwd, 'add', str(code), str(journal))
+            self.git(self.cwd, 'commit', '-qm', 'execute-plan: adopt prior run progress ' + aid)
+            tampered_audit = self.git(self.cwd, 'rev-parse', 'HEAD')
+            self.run['metadata']['inputs'].update(rev=tampered_clean, adoption=aid)
+            self.put('run', {**json.loads(self.path('run').read_text()), 'rev': tampered_clean, 'branch': 'tampered-clean-ver'})
+            self.put('adoption', {'id': aid, 'audit': tampered_audit, 'active': None, 'next_stage': 'U2:implement',
+                                  'require_independent_peer': False})
+            self.put('partition', {'reviewed_sha': tampered_clean, 'partition_sha': tampered_audit, 'historical_base': hist_base,
+                                   'modules': adopted_groups})
+            self.put('modules-state', tampered_adopted_state)
+            self.put('completed', {'U1': tampered_clean})
+            tampered_record = dict(id=aid, workspace=str(self.cwd), digest='bound-record', rev=tampered_clean,
+                                   authorization=auth, context={
+                                       'partition': {'reviewed_sha': hist_base, 'partition_sha': hist_base, 'modules': adopted_groups},
+                                       'completed': {'U1': tampered_clean}, 'skipped': {},
+                                       'completed_reviews': {'U1': {**base_proof, 'commit': tampered_clean}},
+                                       'policy': {'route': {'provider': 'codex'}},
+                                       'original_limits': {'plan_review': 3, 'code_review': 3, 'final_review': 3},
+                                       'active': None, 'next_stage': 'U2:implement', 'require_independent_peer': False,
+                                       'authorization_reasons': [],
+                                   })
+            with patch('adoption_launch.inspect_record', return_value=tampered_record), \
+                 patch('adoption_launch._proofs', return_value=RUN):
+                with self.assertRaisesRegex(ValueError, 'verification journal section was not recorded in the clean review commit'):
+                    self.load()
         self.git(self.cwd, 'checkout', '-q', self.branch)
         self.run['metadata']['inputs'].update(rev=u1_clean, adoption=aid)
         self.put('run', {**json.loads(self.path('run').read_text()), 'rev': u1_clean, 'branch': self.branch})

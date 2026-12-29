@@ -244,10 +244,10 @@ def _shared_plan_diff(old_parts, new_parts, *, plan, old_rev, new_rev):
 
 
 def _subject_attributes_scope(subject, scope):
-    for match in re.finditer(rf'(?<![\w,/+-]){re.escape(scope)}(?![\w,/+-])', subject):
+    for match in re.finditer(rf'(?<![\w,/+&;|-]){re.escape(scope)}(?![\w,/+&;|-])', subject):
         before = subject[:match.start()]
         after = subject[match.end():]
-        if re.search(r'[,/+]\s*$', before) or re.match(r'^\s*[,/+]', after):
+        if re.search(r'[,/+&;|]\s*$', before) or re.match(r'^\s*[,/+&;|]', after):
             continue
         return True
     return False
@@ -278,7 +278,13 @@ def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
             proof_tip = source_head
             allow_scoped_trailing = False
         else:
-            allow_scoped_trailing = proof.get('kind') != 'committed-review-verification'
+            next_is_clean = (
+                proof.get('kind') == 'committed-review-verification'
+                or next_scope in (source.get('completed') or {})
+                or any(r.get('scope') == next_scope and r.get('outcome') == 'clean'
+                       for r in (source.get('reviews') or ()))
+            )
+            allow_scoped_trailing = not next_is_clean
     elif partial_ok:
         next_base = partial['base']
         proof_tip = source_head
@@ -309,6 +315,7 @@ def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
             return False
     if not d.git('rev-list', '-n', '1', f'{next_base}..{proof_tip}'):
         return False
+    plan_str = str(plan)
     if proof_tip != source_head:
         next_review_commits = {
             r.get('commit') for r in (source.get('reviews') or [])
@@ -320,12 +327,13 @@ def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
                 return False
             if sha in next_review_commits and subject.startswith(f'code review ({next_scope}): '):
                 continue
+            touched = _touched(parents[0], sha)
+            if touched == {plan_str}:
+                continue
             if sha == audit_sha and subject.startswith('execute-plan: adopt prior run progress '):
-                touched = _touched(parents[0], sha)
                 if touched and touched <= journals:
                     continue
             return False
-    plan_str = str(plan)
     for sha, parents, subject in _range_commits(f'{source_head}..{head}'):
         if len(parents) != 1:
             return False
