@@ -272,7 +272,7 @@ def _subject_attributes_scope(subject, scope, *, other_scopes=()):
             return False
         before = subject[:match.start()]
         after = subject[match.end():]
-        if re.search(r'(?:[\w,/+&;|-]|[,/+&;|]\s+)$', before) or re.match(r'^(?:[\w,/+&;|-]|\s+[,/+&;|])', after):
+        if re.search(r'(?:[\w,/+&;|-]|[,/+&;|-]\s+)$', before) or re.match(r'^(?:[\w,/+&;|-]|\s+[,/+&;|-])', after):
             return False
         matched = True
     return matched

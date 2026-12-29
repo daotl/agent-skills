@@ -2874,6 +2874,7 @@ class AdoptionSourceTest(unittest.TestCase):
         self.put('completed', {'U1': u1_clean})
 
         # Negative 2b-boundary: untruncated 239-char expected_cmds must NOT match a truncated 240-char commands_run sharing its first 237 chars.
+        import journal_canonicalize as jcanon
         import verification_evidence as ve
         base_cmd = {'command': 'pytest -q tests/test_boundary.py', 'outcome': 'x' * 150, 'status': 'passed'}
         while len(ve._visible_text([base_cmd])) < 239:
@@ -2884,8 +2885,8 @@ class AdoptionSourceTest(unittest.TestCase):
         expected_line = f"- Verification: Driver checks passed (`git diff --check`); evidence: Prior untrusted observation (not current proof): commands_run={ve.quote_untrusted([base_cmd])}"
         ev_239 = {'observation_history': [[{'commands_run': [base_cmd]}]]}
         self.assertNotEqual(
-            ve.canonicalize_summary_line(truncated_line, evidence=ev_239),
-            ve.canonicalize_summary_line(expected_line, evidence=ev_239),
+            jcanon.canonicalize_summary_line(truncated_line, evidence=ev_239),
+            jcanon.canonicalize_summary_line(expected_line, evidence=ev_239),
         )
 
         # Negative 2c: missing verification section in adoption audit commit is still refused.
@@ -3041,3 +3042,15 @@ class AdoptionSourceTest(unittest.TestCase):
         self.assertFalse(pm.carried_section_recorded(
             tampered_reported_journal, title, expected_section, verification=ver_sorted,
         ))
+
+        # Negative 3: missing - Acceptance: or altered metadata lines (- Status:, - Reason:, - Reviewed commit:) are rejected.
+        no_acceptance = '\n'.join(ln for ln in pre_journal.splitlines() if not ln.startswith('- Acceptance: ')) + '\n'
+        self.assertFalse(pm.carried_section_recorded(no_acceptance, title, expected_section, verification=ver_sorted))
+        for old_line, new_line in (
+            ('- Status: Completed', '- Status: Pending'),
+            ('- Reason: first', '- Reason: altered'),
+            (f'- Reviewed commit: `{sha}`', f'- Reviewed commit: `{"d" * 40}`'),
+        ):
+            self.assertIn(old_line, pre_journal)
+            altered = pre_journal.replace(old_line, new_line, 1)
+            self.assertFalse(pm.carried_section_recorded(altered, title, expected_section, verification=ver_sorted))

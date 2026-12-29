@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 
+from journal_canonicalize import canonicalize_summary_line
 from journal_commit import require_safe_file
 import verification_evidence as ve
 
@@ -117,7 +118,7 @@ def carried_section_recorded(journal_text, title, expected_section, *, verificat
             return None
         has_acceptance = any(ln.startswith('- Acceptance: ') for ln in lines)
         exact_lines = [ln for ln in lines if not ln.startswith(('- Acceptance: ', '- Verification: '))]
-        return has_acceptance, ve.canonicalize_summary_line(ver_lines[0], evidence=evidence, prefix=ver_prefix), exact_lines
+        return has_acceptance, canonicalize_summary_line(ver_lines[0], evidence=evidence, prefix=ver_prefix), exact_lines
 
     expected = _section_parts(expected_section.split(heading, 1)[1])
     if expected is None:

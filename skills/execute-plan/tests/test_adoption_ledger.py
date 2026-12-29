@@ -1090,3 +1090,24 @@ class AdoptionLedgerTest(unittest.TestCase):
         self.assertFalse(ledger._subject_attributes_scope(
             'fix(auth-middleware): tighten check', 'auth', other_scopes=('auth-middleware',),
         ))
+
+        # Negative 13: delimiter guard rejects multi-label subjects joined with non-partition tokens
+        # (not short-circuited by other_scopes).
+        for bad_multi in (
+            'fix(U3, U99): update',
+            'fix(U3/other): update',
+            'fix(U3 + other): update',
+            'fix(U3-other): update',
+            'fix(U3 - other): update',
+            'fix(other - U3): update',
+            'fix(U3 & other): update',
+            'fix(U3; other): update',
+            'fix(U3 | other): update',
+        ):
+            self.assertFalse(ledger._subject_attributes_scope(bad_multi, 'U3', other_scopes=('U2',)), bad_multi)
+
+        # Positive 8 & Negative 14: grouped multi-unit scope (U2,U3) accepts single-scope attribution and rejects other units.
+        grouped_part = {'modules': [{'refs': ['U1']}, {'refs': ['U2', 'U3']}, {'refs': ['U4']}]}
+        grouped_others = ledger._other_scope_tokens(grouped_part, 'U2,U3')
+        self.assertTrue(ledger._subject_attributes_scope('fix(U2,U3): tighten shared helper', 'U2,U3', other_scopes=grouped_others))
+        self.assertFalse(ledger._subject_attributes_scope('fix(U1): align with U2,U3', 'U2,U3', other_scopes=grouped_others))
