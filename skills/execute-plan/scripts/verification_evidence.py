@@ -1542,14 +1542,31 @@ def _truncated_commands_match(val, expected_cmds):
     return prefix[pos:] in ('', ']')
 
 
-def canonicalize_summary_line(line, *, evidence=None):
+def canonicalize_summary_line(line, *, evidence=None, prefix=None):
     """Canonicalize dict-key ordering in historical/observation summary segments without relaxing values."""
-    ev_marker = '; evidence: behavior_change='
-    if ev_marker in line:
-        prefix_part, body = line.split(ev_marker, 1)
-        prefix_part += ev_marker
+    if prefix is not None:
+        if not line.startswith(prefix):
+            return line
+        prefix_part, body = prefix, line[len(prefix):]
     else:
-        prefix_part, body = '', line
+        base_summary = (
+            format_summary({**evidence, 'superseded': [], 'observation_history': []})
+            if isinstance(evidence, dict) else None
+        )
+        anchor = None
+        for candidate in (
+            f'; evidence: {base_summary}; ' if base_summary else None,
+            '; evidence: behavior_change=',
+            '; evidence: ',
+        ):
+            if candidate and candidate in line:
+                anchor = candidate
+                break
+        if anchor:
+            prefix_part, body = line.split(anchor, 1)
+            prefix_part += anchor
+        else:
+            prefix_part, body = '', line
     sup_cmds = []
     obs_cmds = []
     if isinstance(evidence, dict):
@@ -1566,6 +1583,8 @@ def canonicalize_summary_line(line, *, evidence=None):
     obs_idx = 0
     for match in _KV_SEGMENT_RE.finditer(body):
         if match.start() < pos:
+            continue
+        if match.start() > 0 and body[match.start() - 2:match.start()] != '; ':
             continue
         seg = match.group(0)
         if seg.startswith('Historical superseded proof '):
@@ -1610,6 +1629,14 @@ def canonicalize_summary_line(line, *, evidence=None):
         if pairs:
             out.append(', '.join(f'{k}={v}' for k, v in sorted(pairs)))
             pos = cursor
+        elif cursor < len(body) and body[cursor] == '"':
+            try:
+                _, val_end = decoder.raw_decode(body, cursor)
+            except json.JSONDecodeError:
+                pos = match.end()
+            else:
+                out.append(body[cursor:val_end])
+                pos = val_end
         else:
             pos = match.end()
     out.append(body[pos:])

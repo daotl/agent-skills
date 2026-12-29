@@ -104,6 +104,11 @@ def carried_section_recorded(journal_text, title, expected_section, *, verificat
     if heading not in expected_section:
         return False
     evidence = verification.get('evidence') if isinstance(verification, dict) else None
+    ver_prefix = None
+    if isinstance(verification, dict) and isinstance(evidence, dict):
+        base_evidence = {**evidence, 'superseded': [], 'observation_history': []}
+        if ve.format_summary(base_evidence) is not None:
+            ver_prefix = f"- Verification: {format_verification({**verification, 'evidence': base_evidence})}; "
 
     def _section_parts(raw_text):
         lines = [ln for ln in raw_text.splitlines() if ln.strip()]
@@ -112,7 +117,7 @@ def carried_section_recorded(journal_text, title, expected_section, *, verificat
             return None
         has_acceptance = any(ln.startswith('- Acceptance: ') for ln in lines)
         exact_lines = [ln for ln in lines if not ln.startswith(('- Acceptance: ', '- Verification: '))]
-        return has_acceptance, ve.canonicalize_summary_line(ver_lines[0], evidence=evidence), exact_lines
+        return has_acceptance, ve.canonicalize_summary_line(ver_lines[0], evidence=evidence, prefix=ver_prefix), exact_lines
 
     expected = _section_parts(expected_section.split(heading, 1)[1])
     if expected is None:

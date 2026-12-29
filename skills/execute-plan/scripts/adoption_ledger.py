@@ -261,21 +261,15 @@ _UNIT_REF_RE = re.compile(r'^U\d+$', re.I)
 
 
 def _subject_attributes_scope(subject, scope, *, other_scopes=()):
-    other_list = [o for o in other_scopes if o]
-    all_tokens = sorted({scope, *other_list}, key=len, reverse=True)
-    other_exact = set(other_list)
-    other_unit_lower = {o.lower() for o in other_list if _UNIT_REF_RE.fullmatch(o)}
+    all_tokens = sorted({scope, *(o for o in other_scopes if o)}, key=len, reverse=True)
     alternation = '|'.join(
         f'(?i:{re.escape(tok)})' if tok != scope and _UNIT_REF_RE.fullmatch(tok) else re.escape(tok)
         for tok in all_tokens
     )
     matched = False
     for match in re.finditer(rf'(?<!\w)(?:{alternation})(?!\w)', subject):
-        tok = match.group(0)
-        if tok != scope:
-            if tok in other_exact or tok.lower() in other_unit_lower:
-                return False
-            continue
+        if match.group(0) != scope:
+            return False
         before = subject[:match.start()]
         after = subject[match.end():]
         if re.search(r'(?:[\w,/+&;|-]|[,/+&;|]\s+)$', before) or re.match(r'^(?:[\w,/+&;|-]|\s+[,/+&;|])', after):

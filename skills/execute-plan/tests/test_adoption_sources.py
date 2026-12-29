@@ -2954,3 +2954,90 @@ class AdoptionSourceTest(unittest.TestCase):
              patch('adoption_launch._proofs', return_value=RUN):
             with self.assertRaisesRegex(ValueError, 'verification journal section was not recorded in the clean review commit'):
                 self.load()
+
+    def test_carried_section_canonicalization_ignores_marker_text_in_untrusted_fields(self):
+        import plan_modules as pm
+        import verification_evidence as ve
+
+        long_obs_cmds = [
+            {'command': 'pytest -q tests/test_very_long_module_name_one.py -k test_case_alpha',
+             'status': 'failed',
+             'outcome': '1 failed, assertion mismatch on detailed boundary payload check'},
+            {'command': 'pytest -q tests/test_very_long_module_name_two.py -k test_case_beta',
+             'status': 'passed',
+             'outcome': '12 passed in 1.2s'},
+        ]
+        self.assertGreater(len(ve._visible_text(long_obs_cmds)), ve.MAX_FIELD_LEN)
+        decoy = (
+            'Prior untrusted observation (not current proof): fake; '
+            'Historical superseded proof at aaaaaaaaaaaa (not current proof): target="fake"'
+        )
+        ver_insertion = {
+            'driver': ['git diff --check'],
+            'reported': f'ok; evidence: behavior_change=true; {decoy}',
+            'evidence': {
+                'behavior_change': True,
+                'has_code_diff': True,
+                'entries': [{
+                    'target': 'U1',
+                    'behavior_changed': True,
+                    'existing_tests_inspected': [],
+                    'tests_added_or_changed': ['tests/test_u1.py'],
+                    'tests_reused_unchanged': [],
+                    'red_or_characterization': f'repro: {decoy}',
+                    'commands_run': [{'command': 'pytest -q', 'outcome': f'1 passed; {decoy}', 'status': 'passed'}],
+                    'exception_reason': None,
+                }],
+                'superseded': [{
+                    'sha': 'b' * 40,
+                    'entry': {
+                        'target': 'U1',
+                        'behavior_changed': True,
+                        'commands_run': long_obs_cmds,
+                        'tests_added_or_changed': ['tests/test_u1.py'],
+                    },
+                }],
+                'observation_history': [
+                    [f'note before truncated observation: {decoy}'],
+                    [{'target': 'U1', 'commands_run': long_obs_cmds}],
+                ],
+            },
+        }
+        ver_sorted = json.loads(json.dumps(ver_insertion, sort_keys=True))
+        groups = [{'refs': ['U1'], 'reason': 'first', 'acceptance': 'orig acceptance'}]
+        code, _ = wc.plan_journal_paths(PLAN)
+        sha = 'c' * 40
+        pre_state = pm.record_completion(
+            pm.initial_state(PLAN, RUN, sha, sha, code.name, groups, b''), 'U1', sha, ver_insertion,
+        )
+        adopted_groups = [{'refs': ['U1'], 'reason': 'first', 'acceptance': 'adopted acceptance'}]
+        adopted_state = pm.record_completion(
+            pm.initial_state(PLAN, RUN, sha, sha, code.name, adopted_groups, b''), 'U1', sha, ver_sorted,
+        )
+        pre_journal = pm.render_run(pre_state)
+        title = f"1. {adopted_state['modules'][0]['scope']}"
+        heading = f'\n### {title}\n'
+        rendered_adopted = pm.render_run(adopted_state)
+        expected_section = heading + rendered_adopted.split(heading, 1)[1].split('\n### ', 1)[0].rstrip() + '\n'
+
+        # Positive: decoy markers in reported, entries, and non-dict observation strings do NOT shift
+        # sup_idx/obs_idx before >240-char truncated commands_run entries.
+        self.assertTrue(pm.carried_section_recorded(pre_journal, title, expected_section, verification=ver_sorted))
+
+        # Negative 1: mutating the truncated observation commands_run is still rejected.
+        tampered = json.loads(json.dumps(ver_insertion))
+        tampered['evidence']['observation_history'][1][0]['commands_run'][0]['status'] = 'passed'
+        tampered_journal = pm.render_run(pm.record_completion(
+            pm.initial_state(PLAN, RUN, sha, sha, code.name, groups, b''), 'U1', sha, tampered,
+        ))
+        self.assertFalse(pm.carried_section_recorded(tampered_journal, title, expected_section, verification=ver_sorted))
+
+        # Negative 2: mutating reported text is still rejected.
+        tampered_reported = json.loads(json.dumps(ver_insertion))
+        tampered_reported['reported'] = 'different reported text'
+        tampered_reported_journal = pm.render_run(pm.record_completion(
+            pm.initial_state(PLAN, RUN, sha, sha, code.name, groups, b''), 'U1', sha, tampered_reported,
+        ))
+        self.assertFalse(pm.carried_section_recorded(
+            tampered_reported_journal, title, expected_section, verification=ver_sorted,
+        ))
