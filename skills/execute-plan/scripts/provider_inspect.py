@@ -553,13 +553,8 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
 
     active_scope = scopes[idx]
     previous = scopes[idx - 1] if idx else None
-    base_sha = resolved[previous] if idx else part_base
-    adoption = pctx.get('adoption') or {}
-    adopted_active = adoption.get('active') or {}
-    if adopted_active.get('scope') == active_scope:
-        base_sha = adopted_active['base']
-    elif adoption.get('next_stage') == f'{active_scope}:implement':
-        base_sha = adoption['audit']
+    default_base = resolved[previous] if idx else part_base
+    base_sha = st_state.expected_module_base(active_scope, default_base, pctx.get('adoption'))
     remaining_modules = scopes[idx + 1:]
     expected_scope = ic.build_module_context(
         d, partition, idx, base_sha,
@@ -668,7 +663,14 @@ def _inspect_module_stage(d, pctx, *, partition, scopes, completed, skipped, res
         error_msg='blocked module; inspect stage-status and run resume-stage before switching provider',
     )
     preserved_stage_resume = None if transitioned else sd.matching_stage_resume(d, scope_ctx, target)
-    if observed_git['dirty'] or (not evidence and not reconcile_evidence and head != base_sha):
+    adoption = pctx.get('adoption') or {}
+    adopted_active = adoption.get('active') or {}
+    adopted_partial_start = (
+        adopted_active.get('scope') == active_scope
+        and adopted_active.get('first_stage') == 'implement'
+        and head == adoption.get('audit')
+    )
+    if observed_git['dirty'] or (not evidence and not reconcile_evidence and head != base_sha and not adopted_partial_start):
         require(preserved_stage_resume is not None,
                 'dirty or uncertain module checkout; inspect with stage-status and run resume-stage before switching provider')
     current_budget = pctx['original_limits']['code_review']

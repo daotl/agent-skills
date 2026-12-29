@@ -144,9 +144,13 @@ def _target(raw, scopes):
     return scope, stage, int(round_no) if round_no else None
 
 
-def _review_policy_ok(d, source, reviewed, head, policy, report):
+_UNSET = object()
+
+
+def _review_policy_ok(d, source, reviewed, head, policy, report, *, source_policy=_UNSET):
     # Without comparable configuration/route and a current valid report, reuse is unsafe.
-    source_policy = source.get('review_policy')
+    if source_policy is _UNSET:
+        source_policy = source.get('review_policy')
     if (source_policy is None or not isinstance(report, dict)
             or {k:v for k,v in source_policy.items() if k != 'peer'} != {k:v for k,v in policy.items() if k != 'peer'}):
         return False
@@ -240,6 +244,17 @@ def _inherited_findings(sources, scope, base):
     return list(dict.fromkeys(carried))
 
 
+def _scope_review_rounds(selected, scope, base):
+    rounds = {}
+    for src in selected or ():
+        for r in src.get('reviews') or []:
+            if r.get('scope') == scope and r.get('base') == base:
+                number = r.get('logical_round', r['round'])
+                if number not in rounds or (not rounds[number][1].get('commit') and r.get('commit')):
+                    rounds[number] = (src, r)
+    return sorted(rounds.items())
+
+
 def _active_plan(d, plan, head, scope, proof, selected, policy, cap, entries):
     source, evidence = proof
     base = evidence['base']
@@ -304,14 +319,7 @@ def _active_plan(d, plan, head, scope, proof, selected, policy, cap, entries):
     if not simplify and source['version'] not in {'0.6.0', '0.7.0', '0.8.0'} and not verify_at:
         active['first_stage'] = 'verify'
     active['used_rounds'] = max((src.get('review_round_floor', {}).get(scope, 0) for src in selected), default=0)
-    rounds = {}
-    for src in selected:
-        for r in src.get('reviews') or []:
-            if r.get('scope') == scope and r.get('base') == base:
-                number = r.get('logical_round', r['round'])
-                if number not in rounds or (not rounds[number][1].get('commit') and r.get('commit')):
-                    rounds[number] = (src, r)
-    for number, (src, review) in sorted(rounds.items()):
+    for number, (src, review) in _scope_review_rounds(selected, scope, base):
         stage = f'review#{number}'
         if not _stage_allowed(stage, cap):
             continue
@@ -342,6 +350,63 @@ def _active_plan(d, plan, head, scope, proof, selected, policy, cap, entries):
             if verify_ok and not needs_simplify:
                 active['first_stage'] = 'fix'
     return active
+
+
+def _select_active_candidate(candidates, build_fn, entries, adopted, reject_boundary, reject_reason):
+    error = None
+    for candidate in candidates:
+        active_rows = []
+        try:
+            active = build_fn(candidate, active_rows)
+        except ValueError as exc:
+            error = str(exc)
+            continue
+        entries += active_rows
+        adopted += [r for r in active_rows if r['status'] == 'adoptable']
+        return active
+    entries.append(_entry(candidates[0][0], reject_boundary, 'rejected', reject_reason, detail=error))
+    return None
+
+
+def _partial_active_plan(d, plan, head, scope, candidate, entries, *, selected=(), exclusions=None):
+    source, partial = candidate
+    base = partial['base']
+    ex = exclusions if exclusions is not None else review_exclusions(plan)
+    require(ancestor(base, partial['head']),
+            f'{scope}: partial implementation commits are absent from the destination')
+    require(equal_tree(d, partial['head'], head, ex),
+            f'{scope}: unattributed changes landed after the partial source checkout')
+    patch = patch_summary(d, base, head, ex)
+    require(patch['paths'] and not any(d.protected(p) for p in patch['paths']),
+            f'{scope}: partial module has an empty patch or changes protected paths')
+    commits = [
+        {'sha': sha, 'subject': subject}
+        for line in d.git('log', '--reverse', '--format=%H%x09%s', f'{base}..{head}', *pathspec(ex)).splitlines()
+        for sha, _, subject in [line.partition('\t')]
+    ]
+    require(commits, f'{scope}: partial module has no unreviewed commits above base')
+    prior_findings = []
+    incomplete_review = False
+    for _, (_, review) in _scope_review_rounds(selected, scope, base):
+        outcome = review.get('outcome')
+        findings = (review.get('report') or {}).get('findings') or []
+        if findings and outcome != 'clean':
+            prior_findings = list(dict.fromkeys([*prior_findings, *findings]))
+            incomplete_review = True
+        elif outcome == 'incomplete':
+            incomplete_review = True
+    entries.append(_entry(source, f'{scope}:implement', 'adoptable', 'partial_implementation',
+                          head=partial['head'], base=base, commits=[c['sha'] for c in commits]))
+    result = dict(
+        scope=scope, base=base, patch=patch, imports=[c['sha'] for c in commits],
+        unreviewed_commits=commits, needs_simplify=False, verification=None, skills=[],
+        source_run=source['id'], verification_source=None, simplify=None,
+        first_stage='implement', findings=prior_findings, used_rounds=0, fix_report=None,
+        prior_receipt=partial.get('receipt') or {},
+    )
+    if incomplete_review:
+        result['incomplete_review'] = True
+    return result
 
 
 def _clean_candidates(d, plan, head, scope, resume_base, current, sources, policy, cap):
@@ -398,15 +463,35 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
     partition_sources = [s for s in sources if s.get('partition')]
     scopes = {scope for s in partition_sources for scope in names(s['partition'])}
     cap = _target(boundary, scopes)
+    ex = review_exclusions(plan)
+    plan_blobs = {head: blob(d, head, plan)}
+
+    def plan_blob(rev):
+        if rev not in plan_blobs:
+            plan_blobs[rev] = blob(d, rev, plan)
+        return plan_blobs[rev]
+
+    head_plan_blob = plan_blobs[head]
     plan_rows, valid_plan = [], None
     for source in sources:
         result = source.get('plan_result')
         if result is None:
             continue
         approved = result['head']
-        same = blob(d, approved, plan) == blob(d, head, plan)
+        same = plan_blob(approved) == head_plan_blob
+        if 'review_policy' in result:
+            plan_policy = result['review_policy']
+        elif 'origin_runtime' in result:
+            plan_policy = (
+                None
+                if result.get('origin_switched') or not result.get('origin_runtime')
+                or result['origin_runtime'] != source.get('runtime')
+                else source.get('review_policy')
+            )
+        else:
+            plan_policy = source.get('review_policy')
         status = same and (result['outcome'] == 'accepted_by_human' or _review_policy_ok(
-            d, source, approved, head, policy, result.get('report')))
+            d, source, approved, head, policy, result.get('report'), source_policy=plan_policy))
         label = 'plan:accepted' if result['outcome'] == 'accepted_by_human' else 'plan:clean'
         plan_rows.append(_entry(source, label, 'adoptable' if status else 'stale',
                                 'same_plan' if status else 'plan_or_policy_changed', head=approved,
@@ -425,17 +510,36 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
         partition_rows.append(_entry(source, 'partition', 'adoptable' if valid else 'rejected',
                                      'matching_unit_headings_and_order' if valid else 'partition_inputs_changed',
                                      head=partition_origin(d, part), scopes=names(part)))
+    open_questions = list(dict.fromkeys(
+        q for src in sources
+        for q in ((src.get('human_decision_blocker') or {}).get('questions') or [])
+        if isinstance(q, str) and q.strip()
+    ))
+    hd_auth = (['human_decision_required', *(f'human_decision_required: {q}' for q in open_questions)]
+               if open_questions else [])
     empty = dict(available=False, next_stage='plan:review', plan_result=valid_plan, partition=None,
                  entries=plan_rows + partition_rows, adopted=[], completed={}, skipped={}, active=None, final_clean=False,
-                 authorization_reasons=[])
-    if not valid_plan:
+                 open_questions=open_questions, authorization_reasons=[])
+    plan_revised = (
+        not valid_plan
+        and not (cap and (cap[0].startswith('plan') or cap[0] == 'size_modules'))
+        and bool(choices)
+        and (bool(plan_rows) or any('historical_base' in s['partition'] for s in choices))
+        and all(plan_blob(r['head']) != head_plan_blob for r in plan_rows)
+        and all(plan_blob(s['partition']['reviewed_sha']) != head_plan_blob for s in choices)
+    )
+    if not valid_plan and not plan_revised:
         return empty
-    sizing_available = not any(ancestor(partition_origin(d, s['partition']), head)
-                               and not equal_tree(d, partition_origin(d, s['partition']), head, review_exclusions(plan))
-                               for s in partition_sources)
-    empty.update(available=sizing_available, next_stage='partition', adopted=[valid_plan],
-                 authorization_reasons=['human_plan_acceptance'] if valid_plan['boundary']=='plan:accepted' else [])
-    if not sizing_available:
+    sizing_available = bool(valid_plan) and not any(
+        ancestor(partition_origin(d, s['partition']), head)
+        and not equal_tree(d, partition_origin(d, s['partition']), head, review_exclusions(plan))
+        for s in partition_sources
+    )
+    base_auth = (['human_plan_acceptance'] if valid_plan and valid_plan['boundary'] == 'plan:accepted'
+                 else ['plan_revision_changed'] if plan_revised else []) + hd_auth
+    empty.update(available=sizing_available, next_stage='partition', adopted=[valid_plan] if valid_plan else [],
+                 authorization_reasons=sorted(set(base_auth)))
+    if valid_plan and not sizing_available:
         empty['entries'] = [*empty['entries'], dict(boundary='size_modules', status='rejected',
                                                   reason_code='unattributed_committed_work',
                                                   source_run=valid_plan['source_run'],
@@ -443,18 +547,19 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
     if cap and cap[0].startswith('plan'):
         return empty
     if not choices or cap and cap[0] == 'size_modules':
-        for src in sources:
-            sizing = src.get('sizing')
-            if not sizing:
-                continue
-            if (ancestor(sizing['base'], head)
-                    and blob(d, sizing['base'], plan) == blob(d, head, plan)
-                    and equal_tree(d, sizing['base'], head, review_exclusions(plan))):
-                d.modules(plan, sizing['proposal'], text=approved_text(d, head, plan))
-                row = _entry(src, 'size_modules', 'adoptable', 'validated_sizing_proposal', head=sizing['base'])
-                empty['entries'].append(row)
-                if not cap or cap[0] in ('size_modules','partition'):
-                    return dict(empty, available=True, sizing=sizing, adopted=[valid_plan, row], next_stage='partition')
+        if valid_plan:
+            for src in sources:
+                sizing = src.get('sizing')
+                if not sizing:
+                    continue
+                if (ancestor(sizing['base'], head)
+                        and blob(d, sizing['base'], plan) == blob(d, head, plan)
+                        and equal_tree(d, sizing['base'], head, review_exclusions(plan))):
+                    d.modules(plan, sizing['proposal'], text=approved_text(d, head, plan))
+                    row = _entry(src, 'size_modules', 'adoptable', 'validated_sizing_proposal', head=sizing['base'])
+                    empty['entries'].append(row)
+                    if not cap or cap[0] in ('size_modules','partition'):
+                        return dict(empty, available=True, sizing=sizing, adopted=[valid_plan, row], next_stage='partition')
         return dict(empty, available=cap is None and sizing_available)
     results = []
     for choice in choices:
@@ -462,7 +567,9 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
         if cap and cap[1] and cap[0] != 'final' and cap[0] not in names(part):
             continue
         peers = [s for s in choices if names(s['partition']) == names(part)]
-        adopted = [valid_plan, next(r for r in partition_rows if r['source_run'] == choice['id'])]
+        adopted = ([valid_plan] if valid_plan else []) + [
+            next(r for r in partition_rows if r['source_run'] == choice['id'])
+        ]
         entries = plan_rows + partition_rows
         auth = list(empty['authorization_reasons'])
         completed, skipped, verified_completed, recheck = {}, {}, {}, []
@@ -509,26 +616,23 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                 adopted.append(_entry(src, f'{scope}:skipped', 'adoptable', 'human_authorized_skip',
                                       attribution=state['authorization'], head=resume_base))
                 continue
-            proofs = [(s, p) for s in peers if (p := _source_verification(d, s, scope))
-                      and ancestor(resume_base, p['base']) and ancestor(p['implemented'], head)
-                      and equal_tree(d, resume_base, p['base'], review_exclusions(plan))
-                      and (not p['verified'] or ancestor(p['verified'], head))]
+            unit_changed = _changes_to_unit(current, part_input, scope)
+            proofs = [] if unit_changed else [
+                (s, p) for s in peers if (p := _source_verification(d, s, scope))
+                and not _changes_to_unit(current, plan_parts(d, approved_text(d, p['implemented'], plan)), scope)
+                and ancestor(resume_base, p['base']) and ancestor(p['implemented'], head)
+                and equal_tree(d, resume_base, p['base'], ex)
+                and (not p['verified'] or ancestor(p['verified'], head))
+            ]
             if proofs:
-                error = None
                 proofs.sort(key=lambda item: bool(item[1]['verified']), reverse=True)
-                for candidate in proofs:
-                    active_rows = []
-                    try:
-                        active = _active_plan(d, plan, head, scope, candidate, peers, policy, scope_cap, active_rows)
-                    except ValueError as exc:
-                        error = str(exc)
-                        continue
-                    entries += active_rows
-                    adopted += [r for r in active_rows if r['status'] == 'adoptable']
-                    break
+                active = _select_active_candidate(
+                    proofs,
+                    lambda cand, rows: _active_plan(d, plan, head, scope, cand, peers, policy, scope_cap, rows),
+                    entries, adopted, f'{scope}:verify', 'uncertain_module_scope',
+                )
                 if active is None:
                     next_stage = f'{scope}:verify'
-                    entries.append(_entry(proofs[0][0], next_stage, 'rejected', 'uncertain_module_scope', detail=error))
                     break
                 if active['imports']:
                     auth.append('imported_commits')
@@ -537,6 +641,23 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                 if active.get('incomplete_review') or active['findings'] and active['first_stage'] != 'fix':
                     auth.append('incomplete_review')
                 next_stage = f"{scope}:{active['first_stage']}"
+            elif (partials := [(s, p) for s in peers if (p := s.get('partial_implementation'))
+                               and p.get('scope') == scope
+                               and ancestor(resume_base, p['base']) and ancestor(p['head'], head)
+                               and equal_tree(d, resume_base, p['base'], ex)]):
+                active = _select_active_candidate(
+                    partials,
+                    lambda cand, rows: _partial_active_plan(d, plan, head, scope, cand, rows,
+                                                            selected=peers, exclusions=ex),
+                    entries, adopted, f'{scope}:implement', 'unattributed_committed_work',
+                )
+                next_stage = f'{scope}:implement'
+                if active is None:
+                    break
+                if active['imports']:
+                    auth.append('imported_commits')
+                if active.get('incomplete_review') or active['findings']:
+                    auth.append('incomplete_review')
             else:
                 next_stage = f'{scope}:implement'
             break

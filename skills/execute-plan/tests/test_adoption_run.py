@@ -1821,3 +1821,427 @@ class AdoptionReplayTest(unittest.TestCase):
                 {'existing_tests_inspected': [], 'tests_added_or_changed': ['crates/a/src/lib.rs::tests::bad-name'],
                  'tests_reused_unchanged': []},
             ]})
+
+    def _setup_partial_u3_history(self, *, revise_plan=True):
+        log, _ = ledger.wc.plan_journal_paths(self.plan)
+        log.write_text('clean review for U2\n')
+        u2_clean = self.commit('code review (U2): no findings')
+        u2_ver = dict(scope='U2', base=self.base, sha=self.verified, driver=['git diff --check'])
+        Path('u3_part1.py').write_text('part = 1\n')
+        c1 = self.commit('U3 part 1')
+        Path('u3_part2.py').write_text('part = 2\n')
+        c2 = self.commit('U3 part 2')
+        if revise_plan:
+            self.plan.write_text(self.plan.read_text().replace('Three.', 'Three, revised after human decision.'))
+            dest = self.commit('revise U3 in plan')
+        else:
+            dest = c2
+        receipt = {
+            'status': 'blocked',
+            'verification': 'Done: u3_part1.py and u3_part2.py committed. To-do: add u3_part3.py and tests.',
+            'done': ['Committed u3_part1.py and u3_part2.py'],
+            'todo': ['Implement u3_part3.py for revised U3 requirement'],
+            'blocker_category': 'human_decision_required',
+            'blocker_reason': 'Need format decision',
+            'decision_questions': ['Return JSON or YAML?'],
+            'unblock_condition': 'Answer format choice',
+            'verification_evidence': [],
+            'resume_note': None,
+        }
+        source = dict(
+            id='11111111-1111-4111-8111-111111111111', version='0.11.3', head=c2, rev=self.base,
+            binding={'head': c2, 'artifacts': {'execute-plan-run.json': 'aa'}},
+            gitdir=d.git('rev-parse', '--absolute-git-dir'),
+            runtime=str(d.HOME),
+            review_policy=adoption.pinned_policy(d, d.HOME, self.base),
+            plan_result=dict(head=self.base, outcome='accepted_by_human'),
+            partition=self.part,
+            completed={'U2': u2_clean},
+            skipped=self.skip,
+            scope={'scope': 'U3', 'base': u2_clean},
+            artifacts={},
+            reviews=[dict(
+                scope='U2', outcome='clean', round=1, base=self.base, reviewed=self.verified, commit=u2_clean,
+                patch_sha256=ledger.patch_summary(d, self.base, self.verified, ledger.journal_paths(self.plan))['sha256'],
+                verification=u2_ver,
+                report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+            )],
+            partial_implementation=dict(scope='U3', base=u2_clean, head=c2, receipt=receipt),
+            human_decision_blocker=dict(
+                category='human_decision_required', stage='modules.implement', module='U3',
+                reason='Need format decision', questions=['Return JSON or YAML?'],
+            ),
+            resumed_blocker=None,
+            blocked='human_decision_required',
+        )
+        return u2_clean, c1, c2, dest, source
+
+    def test_inspect_human_decision_stop_requires_plan_change_and_explicit_auth(self):
+        # 1. Unchanged plan: unanswered human_decision_required is refused.
+        _, _, _, _, unchanged_src = self._setup_partial_u3_history(revise_plan=False)
+        sel = dict(sources=[unchanged_src['id']], plan=str(self.plan), rev=None, to='U3:implement', run=None, route=None)
+        with patch('adoption_sources.load_source', return_value=unchanged_src):
+            with self.assertRaisesRegex(ValueError, 'blocked: human_decision_required'):
+                adoption.inspect(d, sel, {})
+
+        # 2. Changed plan: preview succeeds, lists open questions, and requires explicit authorization.
+        self.plan.write_text(self.plan.read_text().replace('Three.', 'Three, revised after human decision.'))
+        self.commit('revise U3 in plan')
+        with patch('adoption_sources.load_source', return_value=unchanged_src):
+            no_auth = adoption.inspect(d, sel, {})
+            self.assertTrue(no_auth['available'])
+            self.assertIsNone(no_auth['token'])
+            self.assertEqual(no_auth['open_questions'], ['Return JSON or YAML?'])
+            self.assertTrue(any('Return JSON or YAML?' in r for r in no_auth['authorization_reasons']))
+            auth = {'authorized_by': 'human', 'executed_by': 'agent', 'reason': 'Revised plan answers question', 'execution': 'on-behalf'}
+            with_auth = adoption.inspect(d, sel, auth)
+            self.assertTrue(with_auth['available'])
+            self.assertIsNotNone(with_auth['token'])
+            self.assertNotIn('round_budget', with_auth)
+            self.assertNotIn('extra_nodes', with_auth)
+
+        # 3. After valid resume-stage: preview succeeds and token binds archived blocker and resume record.
+        resumed_src = {
+            **unchanged_src,
+            'blocked': None,
+            'human_decision_blocker': None,
+            'resumed_blocker': {
+                'archived': {'stage': 'modules.implement', 'module': 'U3', 'resolution': 'resumed_implement'},
+                'evidence_file': 'execute-plan-stage-evidence-modules.implement-U3-attempt-1.json',
+                'resume': {'target': 'implement', 'head': unchanged_src['head']},
+            },
+            'binding': {
+                'head': unchanged_src['head'],
+                'artifacts': {
+                    'execute-plan-stage-blocker-history.json': '11' * 32,
+                    'execute-plan-stage-resume.json': '22' * 32,
+                    'execute-plan-stage-evidence-modules.implement-U3-attempt-1.json': '33' * 32,
+                    'archived_stage_blocker': '44' * 32,
+                },
+            },
+        }
+        auth = {'authorized_by': 'human', 'executed_by': 'agent', 'reason': 'Resume after decision', 'execution': 'on-behalf'}
+        with patch('adoption_sources.load_source', return_value=resumed_src):
+            r1 = adoption.inspect(d, sel, auth)
+            self.assertTrue(r1['available'])
+            self.assertIsNotNone(r1['token'])
+            self.assertEqual(r1['resumed_blockers'][0]['evidence_file'],
+                             'execute-plan-stage-evidence-modules.implement-U3-attempt-1.json')
+        altered_resumed = {
+            **resumed_src,
+            'binding': {
+                **resumed_src['binding'],
+                'artifacts': {**resumed_src['binding']['artifacts'], 'execute-plan-stage-resume.json': 'ff' * 32},
+            },
+        }
+        with patch('adoption_sources.load_source', return_value=altered_resumed):
+            r2 = adoption.inspect(d, sel, auth)
+            self.assertNotEqual(r1['token'], r2['token'])
+
+        # 4. Hard blockers stay refused even with a changed plan.
+        for hard in ('verification_failed', 'unknown_state', 'safety_refusal'):
+            with self.subTest(hard=hard):
+                bad_src = {**unchanged_src, 'blocked': hard, 'human_decision_blocker': None}
+                with patch('adoption_sources.load_source', return_value=bad_src):
+                    with self.assertRaisesRegex(ValueError, f'blocked: {hard}'):
+                        adoption.inspect(d, sel, auth)
+
+    def test_partial_u3_implement_adoption_preserves_review_base_and_instructs_implementer(self):
+        u2_clean, c1, c2, dest, source = self._setup_partial_u3_history(revise_plan=True)
+        source['partial_implementation']['receipt']['resume_note'] = 'Return JSON'
+        ctx = ledger.select_prefix(d, self.plan, dest, [source], 'U3:implement',
+                                   policy=adoption.pinned_policy(d, d.HOME, dest))
+        self.assertTrue(ctx['available'])
+        ctx.update(plan=str(self.plan), rev=dest, source_runs=[], linked=None)
+        run_id = '22222222-2222-4222-8222-222222222222'
+        adoption_id = 'abcdef123456abcdef123456'
+        gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+        artifacts = gitdir / run_id
+        artifacts.mkdir()
+        self.enterContext(patch.dict(os.environ, {
+            'ARTIFACTS_DIR': str(artifacts), 'INPUTS_REV': dest, 'INPUTS_PLAN': str(self.plan),
+            'INPUTS_HOME': str(d.HOME), 'INPUTS_ADOPTION': adoption_id, 'WORKFLOW_RUN_ID': run_id,
+        }))
+        d.git('switch', '-qc', d.branch(self.plan, dest) + '-' + adoption_id)
+        auth = {'authorized_by': 'human', 'executed_by': 'agent', 'reason': 'Adopt U3 partial', 'execution': 'on-behalf'}
+        record = dict(id=adoption_id, context=ctx, authorization=auth)
+        self.enterContext(patch('adoption_launch.read_record', return_value=record))
+        self.enterContext(patch('adoption_launch.claim_intake'))
+
+        self.assertEqual(d.init(), str(self.plan))
+        audit = d.head()
+        self.assertEqual(d.run_mode(), 'adopt_partition')
+        self.assertEqual(ae.verification_route(d), 'checks')
+        self.assertEqual(ae.verify(d), 'skip')
+        self.assertTrue(d.file_for('adoption-recheck').exists())
+        self.assertFalse(d.file_for('verified').exists())
+        self.assertFalse(d.file_for('impl-verified').exists())
+        self.assertEqual(d.modules_route(), 'run')
+
+        selected_scope = d.select()
+        self.assertEqual(selected_scope['scope'], 'U3')
+        self.assertEqual(selected_scope['base'], u2_clean)
+        self.assertEqual(selected_scope['reviewed_sha'], dest)
+        self.assertEqual(d.sd.stage_status(d)['first_unverified_step'], 'modules.implement')
+        self.assertEqual(d.implementation_route(), 'implement')
+
+        # prepare_stage_resume accepts the adopted partial module's original base u2_clean.
+        resumed = d.sd.prepare_stage_resume(d, resume_from='implement', note='Continue U3 after pause')
+        self.assertEqual(resumed['status'], 'ready')
+        self.assertEqual(resumed['base'], u2_clean)
+        d.file_for('stage-resume').unlink()
+
+        # Implement step receives previous receipt's done/to-do, is told not to redo committed parts,
+        # and is explicitly told to read the revised plan from reviewed_sha rather than historical base.
+        method = d.workflow_stage('implement')
+        self.assertIn('Committed u3_part1.py and u3_part2.py', method)
+        self.assertIn('Implement u3_part3.py for revised U3 requirement', method)
+        self.assertIn('Return JSON', method)
+        self.assertIn(u2_clean, method)
+        self.assertIn(f'git cat-file blob "{dest}:{self.plan}"', method)
+        self.assertIn(c1[:12], method)
+        self.assertIn(c2[:12], method)
+        self.assertIn('do not redo', method.lower())
+
+        # ce-work adapter also works on revised plan when base != reviewed_sha.
+        with patch.object(d, 'stage_adapter', return_value='ce-work'):
+            adapted = d.workflow_stage('implement')
+            self.assertIn('Three, revised after human decision.', d.ic.module_plan_path(d).read_text())
+            self.assertIn('Committed u3_part1.py and u3_part2.py', adapted)
+
+        # Implementer commits only the remaining work on top of audit.
+        Path('u3_part3.py').write_text('part = 3\n')
+        Path('test_u3.py').write_text('import u3_part1, u3_part2, u3_part3\nassert u3_part1.part + u3_part2.part + u3_part3.part == 6\n')
+        c3 = self.commit('U3 part 3 and tests')
+        # Guard: implementation_route rejects an unverified commit above adoption['audit'] without stage-resume.
+        with self.assertRaisesRegex(ValueError, 'unverified commits already present'):
+            d.implementation_route()
+        d.subprocess.run([sys.executable, '-B', 'test_u3.py'], check=True)
+        receipt = make_impl_receipt(evidence=[make_entry(
+            'U3', added=['test_u3.py'], commands=[('python3 test_u3.py', 'passed')],
+        )])
+        self.assertEqual(d.impl_verified(json.dumps(receipt)), 'impl-verified')
+        self.assertEqual(d.simplify_route(), 'skip')
+        self.assertEqual(d.simplify_skip(), 'verified')
+        self.assertEqual(d.begin('code'), c3)
+
+        # First U3 review patch starts at original module base u2_clean and includes c1, c2, and c3,
+        # while excluding the plan revision and adoption journal commits.
+        meta = d.load('review-patch')
+        self.assertEqual(meta['base'], u2_clean)
+        diff = d.review_patch_path().read_text()
+        self.assertIn('u3_part1.py', diff)
+        self.assertIn('u3_part2.py', diff)
+        self.assertIn('u3_part3.py', diff)
+        self.assertNotIn('Three, revised after human decision.', diff)
+        self.assertNotIn('Adopt prior run progress', diff)
+
+        # Guard: both check-receipt and impl_verified reject post-audit edits to protected plan/journal artifacts.
+        self.plan.write_text(self.plan.read_text() + '\nUnauthorized plan edit.\n')
+        self.commit('unauthorized plan edit after adoption')
+        for key in ('verified', 'impl-verified', 'impl-handoff', 'simplify', 'simplify-screen', 'verification', 'implemented'):
+            d.file_for(key).unlink(missing_ok=True)
+        check = d.stg.check_receipt_readonly(d, 'implement', receipt_text=json.dumps(receipt))
+        self.assertFalse(check['ok'])
+        self.assertTrue(any('protected' in issue for issue in check['issues']))
+        with self.assertRaisesRegex(ValueError, 'protected'):
+            d.impl_verified(json.dumps(receipt))
+
+    def test_validate_module_scene_accepts_adoption_audit_base_on_fresh_module(self):
+        # Seed completed U2 with active=None so U3 starts fresh at adoption['audit'].
+        log, _ = ledger.wc.plan_journal_paths(self.plan)
+        log.write_text('clean review for U2\n')
+        u2_clean = self.commit('code review (U2): no findings')
+        u2_ver = dict(scope='U2', base=self.base, sha=self.verified, driver=['git diff --check'])
+        ctx = dict(
+            available=True, next_stage='U3:implement', plan_result=None,
+            partition={**self.part, 'source_run': 'src'},
+            entries=[], adopted=[], completed={'U2': u2_clean},
+            completed_reviews={'U2': dict(scope='U2', outcome='clean', round=1, base=self.base,
+                                          reviewed=self.verified, commit=u2_clean, verification=u2_ver)},
+            recheck=[], skipped=self.skip, active=None, final_clean=False,
+            authorization_reasons=['skipped_module'],
+            plan=str(self.plan), rev=u2_clean, source_runs=[], linked=None,
+            original_limits=d.review_limits(), require_independent_peer=False,
+        )
+        run_id = '33333333-3333-4333-8333-333333333333'
+        adoption_id = 'fedcba123456fedcba123456'
+        gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+        artifacts = gitdir / run_id
+        artifacts.mkdir()
+        self.enterContext(patch.dict(os.environ, {
+            'ARTIFACTS_DIR': str(artifacts), 'INPUTS_REV': u2_clean, 'INPUTS_PLAN': str(self.plan),
+            'INPUTS_HOME': str(d.HOME), 'INPUTS_ADOPTION': adoption_id, 'WORKFLOW_RUN_ID': run_id,
+        }))
+        d.git('switch', '-qc', d.branch(self.plan, u2_clean) + '-' + adoption_id)
+        auth = {'authorized_by': 'human', 'executed_by': 'agent', 'reason': 'Adopt completed U2', 'execution': 'on-behalf'}
+        record = dict(id=adoption_id, context=ctx, authorization=auth)
+        self.enterContext(patch('adoption_launch.read_record', return_value=record))
+        self.enterContext(patch('adoption_launch.claim_intake'))
+
+        self.assertEqual(d.init(), str(self.plan))
+        audit = d.head()
+        # Before modules.select writes scope.json, HEAD == adoption['audit'] is valid for modules.select.
+        self.assertEqual(d.sb._next_after_module_resolution(d, {'head': audit}), 'modules.select')
+        self.assertEqual(d.sb._next_after_module_resolution(d, {'head': u2_clean}), 'unknown_state')
+        self.assertEqual(d.sd.prepare_stage_resume(d, resume_from='modules.select', note='retry select')['status'], 'ready')
+        selected_scope = d.select()
+        self.assertEqual(selected_scope['scope'], 'U3')
+        self.assertEqual(selected_scope['base'], audit)
+
+        # Advance HEAD above audit so observed['head'] != adoption['audit'] while base == adoption['audit'].
+        Path('u3_fresh.py').write_text('x = 1\n')
+        self.commit('U3 fresh commit above audit')
+        d.sd.record_stage_blocker(
+            d, stage='modules.implement', category='human_decision_required',
+            reason='Clarify U3', questions=['Use mode A?'],
+        )
+        resumed = d.sd.prepare_stage_resume(d, resume_from='implement', note='Use mode A')
+        self.assertEqual(resumed['status'], 'ready')
+        self.assertEqual(resumed['base'], audit)
+
+        # Negative: stale module base (neither resolved predecessor nor adoption audit) is rejected.
+        d.store('scope', {**selected_scope, 'base': d.head()})
+        with self.assertRaisesRegex(ValueError, 'stale module base'):
+            d.sd.prepare_stage_resume(d, resume_from='implement', note='Should fail')
+        d.store('scope', selected_scope)
+
+        # Negative: base == adoption['audit'] is rejected once adoption['next_stage'] is not f'{scope}:implement'
+        # (e.g. post-adoption partitioning or a later module after predecessor completion) or when active matches scope.
+        saved_adoption = d.load('adoption')
+        for bad_adoption in (
+            {**saved_adoption, 'next_stage': 'partition'},
+            {**saved_adoption, 'next_stage': 'U2:implement'},
+            {**saved_adoption, 'active': {'scope': 'U3', 'base': u2_clean}},
+        ):
+            d.store('adoption', bad_adoption)
+            with self.assertRaisesRegex(ValueError, 'stale module base'):
+                d.sd.prepare_stage_resume(d, resume_from='implement', note='Stale audit base')
+        d.store('adoption', saved_adoption)
+
+        # Positive: clean fresh module U3 commit passes check-receipt and impl_verified.
+        Path('test_u3_fresh.py').write_text('import u3_fresh\nassert u3_fresh.x == 1\n')
+        self.commit('U3 fresh test')
+        d.subprocess.run([sys.executable, '-B', 'test_u3_fresh.py'], check=True)
+        receipt = make_impl_receipt(evidence=[make_entry(
+            'U3', added=['test_u3_fresh.py'], commands=[('python3 test_u3_fresh.py', 'passed')],
+        )])
+        ok_check = d.stg.check_receipt_readonly(d, 'implement', receipt_text=json.dumps(receipt))
+        self.assertTrue(ok_check['ok'], ok_check['issues'])
+
+        # Negative: modifying workflow journals on a non-active module in an adopted run is rejected by both gates.
+        log.write_text(log.read_text() + '\nforged journal edit on fresh module\n')
+        self.commit('forged journal edit on U3')
+        bad_check = d.stg.check_receipt_readonly(d, 'implement', receipt_text=json.dumps(receipt))
+        self.assertFalse(bad_check['ok'])
+        self.assertTrue(any('protected' in issue for issue in bad_check['issues']))
+        with self.assertRaisesRegex(ValueError, 'protected'):
+            d.impl_verified(json.dumps(receipt))
+
+    def test_switch_context_accepts_clean_adopted_partial_implement_at_audit(self):
+        u2_clean, _, _, dest, source = self._setup_partial_u3_history(revise_plan=True)
+        ctx = ledger.select_prefix(d, self.plan, dest, [source], 'U3:implement',
+                                   policy=adoption.pinned_policy(d, d.HOME, dest))
+        self.assertTrue(ctx['available'])
+        ctx.update(plan=str(self.plan), rev=dest, source_runs=[], linked=None,
+                   original_limits=d.review_limits(), require_independent_peer=False)
+        run_id = '44444444-4444-4444-8444-444444444444'
+        adoption_id = '123456abcdef123456abcdef'
+        gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+        artifacts = gitdir / run_id
+        artifacts.mkdir()
+        self.enterContext(patch.dict(os.environ, {
+            'ARTIFACTS_DIR': str(artifacts), 'INPUTS_REV': dest, 'INPUTS_PLAN': str(self.plan),
+            'INPUTS_HOME': str(d.HOME), 'INPUTS_ADOPTION': adoption_id, 'WORKFLOW_RUN_ID': run_id,
+        }))
+        branch = d.branch(self.plan, dest) + '-' + adoption_id
+        d.git('switch', '-qc', branch)
+        auth = {'authorized_by': 'human', 'executed_by': 'agent', 'reason': 'Adopt U3 partial', 'execution': 'on-behalf'}
+        record = dict(id=adoption_id, context=ctx, authorization=auth, digest='fixture-digest',
+                      branch=branch, plan=str(self.plan), rev=dest, gitdir=str(gitdir))
+        (gitdir / 'execute-plan-adoption.json').touch()
+        self.enterContext(patch('adoption_launch.read_record', return_value=record))
+        self.enterContext(patch('adoption_launch.inspect_record', return_value=record))
+        self.enterContext(patch('adoption_launch.claim_intake'))
+        self.enterContext(patch('adoption_launch._proofs', return_value=run_id))
+
+        self.assertEqual(d.init(), str(self.plan))
+        audit = d.head()
+        d.select()
+        self.assertEqual(d.load('scope')['base'], u2_clean)
+        self.assertNotEqual(audit, u2_clean)
+
+        failure = dict(first_failed_node='modules.implement', nodes=[dict(
+            node_id='modules.implement', state='failed', error='usage limit reached',
+        )])
+        run_doc = dict(status='failed', metadata={'ai_configuration': {
+            'provider': 'pi', 'model': 'fixture/route-a', 'effort': 'medium',
+        }})
+        run_info = (run_doc, failure, Path.cwd(), gitdir, gitdir, 'fixture-project', artifacts,
+                    {'rev': dest, 'plan': str(self.plan)}, (d.HOME, 'adoption', adoption_id))
+        route = dict(provider='pi', model='fixture/route-b', effort='medium', scope='remaining')
+        preflight = dict(passed=True, requested=route, resolved={k: v for k, v in route.items() if k != 'scope'},
+                         observed={}, cli_reachable=True, cli_path='/fixture', workflow_adapter_available=True,
+                         installed_providers=['pi'], execution_path='fixture', unsupported_capabilities=[],
+                         actionable_instructions=[], checks=[])
+        self.enterContext(patch('provider_inspect.resolve_run', return_value=run_info))
+        self.enterContext(patch('provider_inspect.preflight_route', return_value=preflight))
+
+        # Positive: clean adopted partial implement checkout at HEAD == adoption['audit'] is switchable.
+        preview, _ = inspect_switch(d, run_id, 'pi', 'fixture/route-b', 'medium', 'remaining', archon_fn=lambda *_: None)
+        self.assertEqual(preview['resume_plan']['resume_mode'], 'switch_module_implement')
+        self.assertEqual(preview['resume_plan']['first_unfinished_stage'], 'modules.implement')
+        self.assertEqual(preview['resume_plan']['active_scope'], 'U3')
+
+        # Negative: unverified commit above adoption['audit'] without stage-resume is still rejected.
+        Path('u3_extra.py').write_text('extra = 1\n')
+        self.commit('U3 unverified commit above audit')
+        with self.assertRaisesRegex(ValueError, 'dirty or uncertain module checkout'):
+            inspect_switch(d, run_id, 'pi', 'fixture/route-b', 'medium', 'remaining', archon_fn=lambda *_: None)
+
+    def test_inspect_stamps_inherited_clean_plan_review_policy(self):
+        rev = self.base
+        d.git('reset', '--hard', '-q', rev)
+        clean_report = {'coverage_complete': True, 'blockers': [], 'findings': [], 'summary': 'clean'}
+        selector = dict(sources=['11111111-1111-4111-8111-111111111111'], plan=str(self.plan), rev=rev,
+                        to='plan:clean', run=None, route=None)
+
+        gitdir = str(Path(d.git('rev-parse', '--absolute-git-dir')).resolve())
+
+        def run_inspect(plan_result):
+            src = dict(
+                id='11111111-1111-4111-8111-111111111111', version='0.11.3', head=rev, rev=rev,
+                gitdir=gitdir, binding={'head': rev}, runtime=str(d.HOME), artifacts={},
+                plan_result=dict(plan_result), partition=None,
+            )
+            with patch('adoption_sources.load_source', return_value=src):
+                return adoption.inspect(d, selector, {})
+
+        # Positive: unswitched origin_runtime matching destination adopts plan:clean.
+        ok = run_inspect({'outcome': 'clean', 'head': rev, 'report': clean_report,
+                          'origin_runtime': str(d.HOME), 'origin_switched': False})
+        self.assertTrue(ok['available'])
+        self.assertEqual(ok['plan_result']['boundary'], 'plan:clean')
+
+        # Negative 1: switched origin forces plan_result['review_policy'] = None and rejects plan:clean.
+        switched = run_inspect({'outcome': 'clean', 'head': rev, 'report': clean_report,
+                                'origin_runtime': str(d.HOME), 'origin_switched': True})
+        self.assertFalse(switched['available'])
+
+        # Negative 2: unresolvable origin_runtime=None fails closed.
+        missing = run_inspect({'outcome': 'clean', 'head': rev, 'report': clean_report,
+                               'origin_runtime': None, 'origin_switched': False})
+        self.assertFalse(missing['available'])
+
+        # Negative 3: divergent origin_runtime workflow policy is rejected even though child runtime matches d.HOME.
+        alt_home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        wf_rel = Path('assets') / ledger.wc.WORKFLOW_SUBPATH
+        (alt_home / wf_rel).parent.mkdir(parents=True, exist_ok=True)
+        (alt_home / wf_rel).write_text(
+            (d.HOME / wf_rel).read_text(encoding='utf-8')
+            + '\n# Rules of this step: Review a code change (older origin)\n',
+            encoding='utf-8',
+        )
+        stale = run_inspect({'outcome': 'clean', 'head': rev, 'report': clean_report,
+                             'origin_runtime': str(alt_home), 'origin_switched': False})
+        self.assertFalse(stale['available'])

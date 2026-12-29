@@ -231,7 +231,12 @@ def _next_after_module_resolution(d, observed=None, completed=None, skipped=None
         if skipped is None:
             skipped = d.skipped_modules() if hasattr(d, 'skipped_modules') else {}
         resolved = lr.resolve_ordered_modules(scopes, completed, skipped)
-        expected_base = resolved[scopes[len(resolved) - 1]] if resolved else d.partition_base(partition)
+        default_base = resolved[scopes[len(resolved) - 1]] if resolved else d.partition_base(partition)
+        if len(resolved) < len(scopes):
+            adoption = d.adoption_state() if hasattr(d, 'adoption_state') else None
+            expected_base = st_state.expected_module_base(scopes[len(resolved)], default_base, adoption)
+        else:
+            expected_base = default_base
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return 'unknown_state'
     if isinstance(observed, dict) and observed.get('head') != expected_base:
@@ -745,10 +750,13 @@ def _next_attempt(d, stage, module):
     return number
 
 
+def evidence_filename(stage, module, attempt):
+    return f'execute-plan-stage-evidence-{_safe_slug(stage)}-{_safe_slug(module)}-attempt-{attempt}.json'
+
+
 def _evidence_path(stage, module, attempt):
     artifacts = Path(os.environ['ARTIFACTS_DIR'])
-    name = f'execute-plan-stage-evidence-{_safe_slug(stage)}-{_safe_slug(module)}-attempt-{attempt}.json'
-    return artifacts / name
+    return artifacts / evidence_filename(stage, module, attempt)
 
 
 def _write_evidence_file(path, payload):
@@ -1336,8 +1344,65 @@ def merge_commit_conflicts(entries, head, conflicts):
     return out
 
 
-def _instruction_target_matches_stage(target, stage):
-    """Ensure preserved stage-resume instructions only carry into compatible stage families."""
+HARD_BLOCKER_CATEGORIES = frozenset({
+    'safety_refusal', 'git_failure', 'protected_path', 'git_hook_failure',
+    'verification_failed', 'unknown_state',
+})
+
+RESUME_TARGET_SPECS = {
+    'plan_review': {
+        'resolution': 'resumed_plan_review',
+        'retired_artifacts': frozenset(),
+    },
+    'size_modules': {
+        'resolution': 'resumed_size_modules',
+        'retired_artifacts': frozenset(),
+    },
+    'implement': {
+        'resolution': 'resumed_implement',
+        'retired_artifacts': frozenset({'execute-plan-impl-reconcile.json', 'execute-plan-impl-handoff.json'}),
+    },
+    'impl_reconcile': {
+        'resolution': 'resumed_impl_reconcile',
+        'retired_artifacts': frozenset({'execute-plan-impl-handoff.json'}),
+    },
+    'simplify': {
+        'resolution': 'resumed_simplify',
+        'retired_artifacts': frozenset({'execute-plan-simplify-screen.json', 'execute-plan-simplify.json'}),
+    },
+    'code_review': {
+        'resolution': 'resumed_review',
+        'retired_artifacts': frozenset(),
+    },
+    'fix_code': {
+        'resolution': 'resumed_fix_code',
+        'retired_artifacts': frozenset({'execute-plan-fix-evidence.json'}),
+    },
+}
+
+
+def blocker_hard_category(blocker, *, evidence=None, evidence_category=None):
+    """Return the underlying hard blocker category from a blocker, its evidence, raw receipt, or protected paths."""
+    if not isinstance(blocker, dict) or blocker.get('status') != 'blocked':
+        return None
+    if blocker.get('category') in HARD_BLOCKER_CATEGORIES:
+        return blocker['category']
+    if evidence_category in HARD_BLOCKER_CATEGORIES:
+        return evidence_category
+    if isinstance(evidence, dict) and evidence.get('category') in HARD_BLOCKER_CATEGORIES:
+        return evidence['category']
+    raw = blocker.get('raw_receipt')
+    raw_blocker = raw.get('blocker') if isinstance(raw, dict) else None
+    if isinstance(raw_blocker, dict) and raw_blocker.get('category') in HARD_BLOCKER_CATEGORIES:
+        return raw_blocker['category']
+    obs = blocker.get('observed_git')
+    if isinstance(obs, dict) and obs.get('protected_paths'):
+        return 'protected_path'
+    return None
+
+
+def target_matches_stage(target, stage, *, include_reconcile_on_implement=False):
+    """Ensure preserved stage-resume targets only match compatible stage families."""
     if not (isinstance(target, str) and isinstance(stage, str)):
         return False
     if target == 'plan_review':
@@ -1345,7 +1410,10 @@ def _instruction_target_matches_stage(target, stage):
     if target == 'size_modules':
         return stage in ('size_modules', 'partition')
     if target == 'implement':
-        return stage in ('modules.implement', 'modules.impl_verified', 'modules.verified')
+        stages = ('modules.implement', 'modules.impl_verified', 'modules.verified')
+        if include_reconcile_on_implement:
+            stages += ('modules.impl_reconcile', 'modules.impl_reconcile_verified')
+        return stage in stages
     if target == 'impl_reconcile':
         return stage in ('modules.impl_reconcile', 'modules.impl_reconcile_verified',
                          'modules.implement', 'modules.impl_verified')
@@ -1418,6 +1486,14 @@ def record_stage_blocker(
             module = scope.get('scope')
         if base is None and scope.get('scope') == module:
             base = scope.get('base')
+        elif base is None and stage.startswith('review_plan'):
+            base = os.environ.get('INPUTS_REV') or None
+        elif base is None and stage in ('size_modules', 'partition'):
+            try:
+                base = d.reviewed_sizing_base() if hasattr(d, 'reviewed_sizing_base') else os.environ.get('INPUTS_REV')
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+                base = os.environ.get('INPUTS_REV') or None
+            base = base or None
         if stage.endswith('.fix_code'):
             evidence_only_recovery = evidence_only_recovery or fix_lock_state(d, fix)['locked']
             # The raw receipt retains worker advice, but only the driver can guide a frozen retry.
@@ -1489,7 +1565,7 @@ def record_stage_blocker(
                     or fix_instructions(d, module, base, {'head': bound_head}))
     preserved_instructions = None
     if (previous.get('note') and previous.get('module') == module
-            and _instruction_target_matches_stage(previous.get('target'), stage)):
+            and target_matches_stage(previous.get('target'), stage)):
         preserved_instructions = project_instructions(previous, include_scope=True)
 
     # Never let untrusted worker blocker.unblock_condition override driver safety invariants.

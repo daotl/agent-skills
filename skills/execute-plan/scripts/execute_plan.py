@@ -780,6 +780,8 @@ def run_mode():
         if active:
             if active['scope'] == 'final-plan':
                 return 'adopt_final'
+            if active.get('first_stage') == 'implement':
+                return 'adopt_partition'
             return 'adopt_simplify' if active.get('needs_simplify') else 'adopt_module'
         return 'adopt_partition'
     active_linked = [k for k in ('jump', 'continuation', 'switch') if file_for(k).exists()]
@@ -1066,14 +1068,8 @@ def select():
     i = len(resolved)
     require(i < len(groups), 'no unfinished module')
     previous = scopes[i - 1] if i else None
-    base = resolved[previous] if i else partition_base(partition)
-    if adoption := adoption_state():
-        imported = adoption.get('active') or {}
-        saved = load('scope') if file_for('scope').exists() else {}
-        if imported.get('scope') == scopes[i]:
-            base = imported['base']
-        elif head() == adoption['audit'] or (saved.get('scope') == scopes[i] and saved.get('base') == adoption['audit']):
-            base = adoption['audit']
+    default_base = resolved[previous] if i else partition_base(partition)
+    base = st_state.expected_module_base(scopes[i], default_base, adoption_state())
     ctx = ic.build_module_context(
         sys.modules[__name__],
         partition,
@@ -2053,7 +2049,17 @@ def implementation_route():
     require(not file_for('impl-handoff').exists(), 'pending implementation receipt; inspect stage-status and resume the gate')
     if resume_cp is not None:
         return 'implement'
-    require(head() == ctx['base'], 'unverified commits already present; inspect the module before continuing')
+    current_head = head()
+    if current_head != ctx['base']:
+        adoption = adoption_state()
+        from adoption_run import active as adoption_scope
+        adopted_active = adoption_scope(sys.modules[__name__]) if adoption else None
+        require(
+            adopted_active is not None
+            and adopted_active.get('first_stage') == 'implement'
+            and current_head == adoption.get('audit'),
+            'unverified commits already present; inspect the module before continuing',
+        )
     sb.check_blocking_before_stage(sys.modules[__name__], ctx)
     return 'implement'
 
@@ -2169,10 +2175,21 @@ def workflow_stage(name):
     if name == 'implement' and file_for('scope').exists():
         ctx = load('scope')
         method = ic.adapt_implement_method(sys.modules[__name__], method, ctx)
+        adopted_note = ''
+        if adoption := adoption_state():
+            candidate = adoption.get('active')
+            if (isinstance(candidate, dict) and candidate.get('first_stage') == 'implement'
+                    and (candidate.get('scope'), candidate.get('base')) == (ctx['scope'], ctx['base'])):
+                adopted_note = ic.format_adopted_partial_implement_note(
+                    candidate,
+                    audit_head=adoption['audit'],
+                    plan_path=ctx.get('plan'),
+                    reviewed_sha=ctx.get('reviewed_sha') or adoption.get('approved'),
+                )
         resume_cp = sd.matching_stage_resume(sys.modules[__name__], ctx, 'implement')
         if resume_cp is not None:
-            return method + sd.resume_prompt_note(resume_cp) + sw_note
-        return method + sw_note
+            return method + adopted_note + sd.resume_prompt_note(resume_cp) + sw_note
+        return method + adopted_note + sw_note
     if name == 'fix' and file_for('scope').exists():
         ctx = load('scope')
         fix_cp = _fix_dispatch_checkpoint(ctx)

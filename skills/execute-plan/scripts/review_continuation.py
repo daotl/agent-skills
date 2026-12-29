@@ -21,6 +21,7 @@ from acceptance_cli import (
 import implement_context as ic
 from journal_commit import verify_committed_intent
 import linked_run as lr
+import stage_state as st_state
 from plan_acceptance import run_identity, validate_git
 from provider_checkpoint import (
     read_simplify_evidence,
@@ -139,7 +140,11 @@ def _exhausted_code_failure(run, record, parent_home, completed_count, stored_pa
                 else:
                     raise ValueError(eligible)
             elif stored_parent.get('_kind') == 'adoption':
-                previous = int(bool(stored_parent.get('scope') and stored_parent.get('target_kind') == 'module'))
+                previous = int(bool(
+                    stored_parent.get('scope')
+                    and stored_parent.get('target_kind') == 'module'
+                    and stored_parent.get('first_stage') != 'implement'
+                ))
                 max_outer = completed_count - stored_parent['prior_resolved_count'] - previous + 1
             else:
                 require(stored_parent.get('target_kind') == 'module', eligible)
@@ -274,16 +279,12 @@ def inspect_run(d, run_id, add_rounds):
     scope_ctx = lr.read_artifact(artifacts, 'scope', required=True)
     adoption = lr.read_artifact(artifacts, 'adoption', required=False) or lr.read_artifact(
         artifacts, 'adoption-baseline', required=False)
-    adopted_scope = (adoption or {}).get('active') or {}
     if target_kind == 'module':
         idx = len(resolved_keys)
         require(idx < len(groups), 'no unfinished module to continue')
         previous = scopes[idx - 1] if idx else None
-        expected_base = resolved[previous] if idx else d.partition_base(partition)
-        if adopted_scope.get('scope') == scopes[idx]:
-            expected_base = adopted_scope['base']
-        elif adoption and adoption.get('next_stage') == f'{scopes[idx]}:implement':
-            expected_base = adoption['audit']
+        default_base = resolved[previous] if idx else d.partition_base(partition)
+        expected_base = st_state.expected_module_base(scopes[idx], default_base, adoption)
         expected_scope = ic.build_module_context(
             d,
             partition,
