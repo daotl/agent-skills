@@ -773,6 +773,7 @@ class AdoptionLedgerTest(unittest.TestCase):
             'fix(core): tighten bounds (U2 + U3)',
             'fix(U2, U3): tighten U3 check',
             'fix(U2): align shared helper with U3',
+            'fix(u2): align shared helper with U3',
             'fix(U2 - U3): sync shared',
         ):
             driver.git('checkout', '-q', '-B', 'bad-label', u3_verified)
@@ -942,6 +943,7 @@ class AdoptionLedgerTest(unittest.TestCase):
             'fix: helper (U2 & U3)',
             'fix(U2, U3): tighten U3 check',
             'fix(U2): align shared helper with U3',
+            'fix(u2): align shared helper with U3',
             'fix(U2 - U3): sync shared',
         ):
             driver.git('checkout', '-q', '-B', 'active-multi-scope', u3_verified)
@@ -1008,3 +1010,83 @@ class AdoptionLedgerTest(unittest.TestCase):
         bad_post_ver_trailing = ledger.select_prefix(driver, self.plan, post_ver_trailing, [post_ver_partial_src], None, policy={})
         self.assertFalse(bad_post_ver_trailing['available'])
         self.assertEqual(bad_post_ver_trailing['completed'], {})
+
+        # Positive 6 & Negative 11: journal-only skipped jump_commit inside proof_tip..source_head is allowed,
+        # while a skipped jump_commit touching non-journal files or an unrecorded journal commit is refused.
+        five_plan = self.plan.read_text() + '### U4. Fourth\nFour.\n'
+        driver.git('checkout', '-q', '-b', 'skip-jump-in-tail', base)
+        self.plan.write_text(five_plan)
+        base5 = self.commit('five-unit plan')
+        Path('shared.py').write_text('val = 1\n')
+        u2_v5 = self.commit('implement U2 on five-unit plan')
+        log.write_text('U2 clean review\n')
+        u2_c5 = self.commit('code review (U2): no findings')
+        Path('shared.py').write_text('val = 2\n')
+        u3_v5 = self.commit('implement U3 overlapping shared.py')
+        log.write_text(log.read_text() + '\n## U3 clean\n')
+        u3_c5 = self.commit('code review (U3): no findings')
+        log.write_text(log.read_text() + '\n## jump U4\n')
+        mod_log.write_text('u4 skipped\n')
+        u4_skip_ok = self.commit('execute-plan: jump to final-plan:review (skipped_by_human)')
+        groups5 = [*self.groups, dict(refs=['U4'], reason='scope', acceptance='check U4')]
+        part5 = dict(reviewed_sha=base5, partition_sha=base5, modules=groups5)
+        skip5 = {
+            **{u: dict(status='skipped_by_human', jump_commit=base5, from_head=base5,
+                       authorization={'authorized_by': 'human', 'executed_by': 'human', 'reason': 'known'})
+               for u in ('U1', 'U5')},
+            'U4': dict(status='skipped_by_human', jump_commit=u4_skip_ok, from_head=u3_c5,
+                       authorization={'authorized_by': 'human', 'executed_by': 'human', 'reason': 'defer U4'}),
+        }
+        u2_p5 = ledger.patch_summary(driver, base5, u2_v5, ledger.journal_paths(self.plan))['sha256']
+        u3_p5 = ledger.patch_summary(driver, u2_c5, u3_v5, ledger.journal_paths(self.plan))['sha256']
+        src5 = dict(
+            id='src-skip-tail', version='0.11.4', head=u4_skip_ok, rev=base5, review_policy={},
+            plan_result=dict(head=base5, outcome='accepted_by_human'), partition=part5,
+            completed={'U2': u2_c5, 'U3': u3_c5}, skipped=skip5, scope=None, artifacts={},
+            reviews=[
+                dict(scope='U2', outcome='clean', round=1, base=base5, reviewed=u2_v5, commit=u2_c5,
+                     patch_sha256=u2_p5,
+                     verification=dict(scope='U2', base=base5, sha=u2_v5, driver=['git diff --check']),
+                     report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean')),
+                dict(scope='U3', outcome='clean', round=1, base=u2_c5, reviewed=u3_v5, commit=u3_c5,
+                     patch_sha256=u3_p5,
+                     verification=dict(scope='U3', base=u2_c5, sha=u3_v5, driver=['git diff --check']),
+                     report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean')),
+            ],
+            partial_implementation=None,
+        )
+        ok_skip_tail = ledger.select_prefix(driver, self.plan, u4_skip_ok, [src5], None, policy={})
+        self.assertTrue(ok_skip_tail['available'])
+        self.assertEqual(ok_skip_tail['completed'], {'U2': u2_c5, 'U3': u3_c5})
+        self.assertEqual(set(ok_skip_tail['skipped']), {'U1', 'U5', 'U4'})
+
+        # Negative 11a: unrecorded journal commit in proof_tip..source_head drops U2 from completed (cannot reuse clean U2).
+        unrecorded_skip_src = {**src5, 'skipped': {k: v for k, v in skip5.items() if k != 'U4'}}
+        bad_unrec_skip = ledger.select_prefix(driver, self.plan, u4_skip_ok, [unrecorded_skip_src], None, policy={})
+        self.assertEqual(bad_unrec_skip['completed'], {})
+        self.assertNotEqual(bad_unrec_skip['next_stage'], 'final:review')
+
+        # Negative 11b: skip jump_commit that also modifies a non-journal code file drops U2 from completed.
+        driver.git('checkout', '-q', '-b', 'bad-skip-jump-in-tail', u3_c5)
+        log.write_text(log.read_text() + '\n## jump U4\n')
+        Path('sneaky_jump.py').write_text('x = 1\n')
+        u4_skip_bad = self.commit('execute-plan: jump to final-plan:review (skipped_by_human)')
+        bad_jump_src = {
+            **src5, 'head': u4_skip_bad,
+            'skipped': {**skip5, 'U4': {**skip5['U4'], 'jump_commit': u4_skip_bad}},
+        }
+        bad_jump_res = ledger.select_prefix(driver, self.plan, u4_skip_bad, [bad_jump_src], None, policy={})
+        self.assertEqual(bad_jump_res['completed'], {})
+        self.assertFalse(bad_jump_res['available'])
+
+        # Positive 7 & Negative 12: hyphenated deliverable scope sharing another scope's prefix (auth / auth-middleware)
+        # accepts 'fix(auth-middleware): ...' while still rejecting 'fix(auth): ... auth-middleware'.
+        self.assertTrue(ledger._subject_attributes_scope(
+            'fix(auth-middleware): tighten check', 'auth-middleware', other_scopes=('auth',),
+        ))
+        self.assertFalse(ledger._subject_attributes_scope(
+            'fix(auth): align with auth-middleware', 'auth-middleware', other_scopes=('auth',),
+        ))
+        self.assertFalse(ledger._subject_attributes_scope(
+            'fix(auth-middleware): tighten check', 'auth', other_scopes=('auth-middleware',),
+        ))

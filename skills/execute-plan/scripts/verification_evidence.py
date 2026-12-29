@@ -1544,7 +1544,7 @@ def _truncated_commands_match(val, expected_cmds):
 
 def canonicalize_summary_line(line, *, evidence=None):
     """Canonicalize dict-key ordering in historical/observation summary segments without relaxing values."""
-    ev_marker = '; evidence: '
+    ev_marker = '; evidence: behavior_change='
     if ev_marker in line:
         prefix_part, body = line.split(ev_marker, 1)
         prefix_part += ev_marker

@@ -2671,11 +2671,18 @@ class AdoptionSourceTest(unittest.TestCase):
         self.git(self.cwd, 'commit', '-qm', 'implement U1')
         u1_reviewed = self.git(self.cwd, 'rev-parse', 'HEAD')
 
-        # Insertion-order superseded evidence entry (as written by 0.11.2 before sort_keys=True).
+        # Insertion-order superseded evidence entry (with >240-char commands_run to exercise sup_cmds truncation too).
         superseded_entry_insertion = {
             'target': 'U1',
             'behavior_changed': True,
-            'commands_run': [{'command': 'pytest -q', 'outcome': '1 passed', 'status': 'passed'}],
+            'commands_run': [
+                {'command': 'pytest -q tests/test_superseded_very_long_suite_one.py -k test_case_one',
+                 'status': 'passed',
+                 'outcome': '1 passed with detailed boundary assertions verified cleanly'},
+                {'command': 'pytest -q tests/test_superseded_very_long_suite_two.py -k test_case_two',
+                 'status': 'passed',
+                 'outcome': '8 passed in 0.9s'},
+            ],
             'tests_added_or_changed': ['tests/test_u1.py'],
         }
         u1_ver_insertion = {
