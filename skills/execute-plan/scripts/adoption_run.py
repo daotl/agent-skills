@@ -114,6 +114,27 @@ def _linked_destination(d, run, common, destination):
                 require_independent_peer=_requires_peer({'artifacts': documents})), inputs['plan']
 
 
+def _source_plan_changed(d, src, plan, dest_rev, *, dest_blob=None):
+    if dest_blob is None:
+        dest_blob = ledger.blob(d, dest_rev, plan)
+    source_revs = [src['rev']]
+    if (src.get('partition') or {}).get('reviewed_sha'):
+        source_revs.append(src['partition']['reviewed_sha'])
+    if (src.get('plan_result') or {}).get('head'):
+        source_revs.append(src['plan_result']['head'])
+    return all(ledger.blob(d, srev, plan) != dest_blob for srev in dict.fromkeys(source_revs))
+
+
+def _source_block_error(d, src, plan, dest_rev, *, dest_blob=None):
+    blocked = src.get('blocked')
+    if not blocked:
+        return None
+    if (blocked == 'human_decision_required' and src.get('human_decision_blocker')
+            and _source_plan_changed(d, src, plan, dest_rev, dest_blob=dest_blob)):
+        return None
+    return blocked
+
+
 def _requires_peer(source):
     artifacts = source.get('artifacts') or {}
     return (any((artifacts.get(key) or {}).get('require_independent_peer') is True
@@ -196,8 +217,10 @@ def inspect(d, selector, authorization):
     policy = pinned_policy(d, d.HOME, rev)
     sources = [load_source(d, rid, plan, common) for rid in raw_sources]
     require(len({s['id'] for s in sources}) == len(sources), 'duplicate adoption source run')
+    dest_blob = ledger.blob(d, rev, plan)
     for src in sources:
-        require(not src.get('blocked'), f"source {src['id']} is blocked: {src.get('blocked')}")
+        block_err = _source_block_error(d, src, plan, rev, dest_blob=dest_blob)
+        require(not block_err, f"source {src['id']} is blocked: {block_err}")
         artifacts = src.get('artifacts') or {}
         linked_review = artifacts.get('switch') or artifacts.get('continuation') or {}
         inherited = ((artifacts.get('adoption') or artifacts.get('adoption-baseline') or {}).get('active') or {})
@@ -211,6 +234,12 @@ def inspect(d, selector, authorization):
                     review['logical_round'] = offset + review['round']
         if src.get('runtime'):
             src['review_policy'] = pinned_policy(d, src['runtime'], src['rev'], source=src)
+        pr = src.get('plan_result')
+        if isinstance(pr, dict) and 'origin_runtime' in pr:
+            pr['review_policy'] = (
+                None if pr.get('origin_switched') or not pr.get('origin_runtime')
+                else pinned_policy(d, pr['origin_runtime'], src['rev'])
+            )
     peer_required = (linked or {}).get('require_independent_peer', False) or any(map(_requires_peer, sources))
     policy['peer'] = {'require_independent_peer': peer_required, 'adoption_bound': True}
     route, proof = _select_route(selector.get('route'), linked, sources)
@@ -224,20 +253,27 @@ def inspect(d, selector, authorization):
         preflight, routing = None, None
     selected = ledger.select_prefix(d, plan, rev, sources, selector['to'], policy=policy)
     srcs = [{k:s[k] for k in ('id', 'version', 'head', 'binding')} for s in sources]
+    resumed_blockers = [
+        dict(source_run=s['id'], stage=rb['archived']['stage'], module=rb['archived']['module'],
+             head=rb['resume']['head'], evidence_file=rb['evidence_file'],
+             resolution=rb['archived']['resolution'], target=rb['resume']['target'])
+        for s in sources if (rb := s.get('resumed_blocker'))
+    ]
     context = dict(**selected, plan=str(plan), rev=rev, common=str(common), destination=str(destination),
                    project_id=None if linked is None else linked['project_id'], linked=linked,
                    source_runs=srcs, requested_boundary=selector['to'], authorization=authorization,
                    worktree=dict(branch=d.git('branch','--show-current'), status=status,
                                  tree=d.git('rev-parse',f'{rev}^{{tree}}')),
-                   plan_blob=ledger.blob(d, rev, plan), policy=policy, routing=routing,
+                   plan_blob=dest_blob, policy=policy, routing=routing,
                    require_independent_peer=peer_required,
                    worktree_digest=index_entries_digest(),
                    runtime_inputs=runtime_inputs(d.HOME),
-                   remote_routes=hashlib.sha256(d.git('remote', '-v').encode()).hexdigest())
+                   remote_routes=hashlib.sha256(d.git('remote', '-v').encode()).hexdigest(),
+                   **({'resumed_blockers': resumed_blockers} if resumed_blockers else {}))
     active = selected['active']
     limits = d.review_limits()
     context['original_limits'] = limits
-    if active and not selected['final_clean']:
+    if active and not selected['final_clean'] and active.get('first_stage') != 'implement':
         key = 'final_review' if active['scope'] == 'final-plan' else 'code_review'
         context['round_budget'] = dict(used=active['used_rounds'], limit=limits[key])
         remaining = max(1, limits[key] - active['used_rounds'] + bool(active.get('fix_report')))
@@ -526,9 +562,11 @@ def _revalidate_sources(d, ctx, plan):
         require(current == ctx['rev'] and not status
                 and hashlib.sha256(index).hexdigest() == ctx['worktree_digest'],
                 'adoption destination changed before intake; inspect and authorize again')
+    dest_blob = ledger.blob(d, ctx['rev'], plan)
     for old in ctx['source_runs']:
         src = load_source(d, old['id'], plan, common)
-        require(not src.get('blocked') and all(src.get(k) == old[k] for k in ('head','version','binding')),
+        require(not _source_block_error(d, src, plan, ctx['rev'], dest_blob=dest_blob)
+                and all(src.get(k) == old[k] for k in ('head','version','binding')),
                 f"source {old['id']} changed before adoption intake; inspect and authorize again")
 
 

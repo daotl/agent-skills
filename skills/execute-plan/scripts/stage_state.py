@@ -33,6 +33,20 @@ def has_partition(d):
     return d.file_for('partition').exists()
 
 
+def expected_module_base(scope, default_base, adoption=None, *, audit_base=None):
+    """Canonical expected base SHA for a module scope, honoring adopted active or fresh-start bases."""
+    if not isinstance(adoption, dict):
+        return default_base
+    active = adoption.get('active') or {}
+    if active.get('scope') == scope:
+        return active['base']
+    if adoption.get('next_stage') == f'{scope}:implement':
+        audit = audit_base if audit_base is not None else adoption.get('audit')
+        if audit is not None:
+            return audit
+    return default_base
+
+
 def final_plan_verified_or_boundary(base, head_sha, verified, last_boundary):
     """Pure predicate: once final-plan verified.json exists, head_sha must match it; otherwise head_sha must match last_boundary."""
     if isinstance(verified, list) and len(verified) == 3 and verified[0] == 'final-plan':

@@ -48,9 +48,8 @@ def _recheck_completed(d, marker):
 
 
 def _needs_evidence(selected):
-    return selected['scope'] != 'final-plan' and (
-        not (selected.get('verification') or {}).get('evidence') or selected.get('needs_simplify')
-    )
+    return (selected['scope'] != 'final-plan' and selected.get('first_stage') != 'implement'
+            and (not (selected.get('verification') or {}).get('evidence') or selected.get('needs_simplify')))
 
 
 def receipt_blocker_matches(blocker, error, artifacts):
@@ -262,7 +261,7 @@ def verification_route(d):
     d.require_branch()
     marker = d.load('adoption')
     selected = marker['active']
-    if not selected or marker['final_clean']:
+    if not selected or marker['final_clean'] or selected.get('first_stage') == 'implement':
         return 'checks'
     _verify_scope(d, marker, selected)
     if _needs_evidence(selected):
@@ -375,7 +374,7 @@ def verify(d, raw_receipt=None):
     marker = d.load('adoption')
     active = marker['active']
     _recheck_completed(d, marker)
-    if not active or marker['final_clean']:
+    if not active or marker['final_clean'] or active.get('first_stage') == 'implement':
         return 'skip'
     ctx, paths = _verify_scope(d, marker, active)
     scope, base, audit = ctx['scope'], ctx['base'], marker['audit']

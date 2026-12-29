@@ -11,7 +11,9 @@ from stage_blockers import (
     BLOCKER_FIELDS,
     MAX_SAFE_RETRIES,
     PENDING_INPUT,
+    RESUME_TARGET_SPECS,
     SCHEMA_VERSION,
+    blocker_hard_category,
     check_blocking_before_stage,
     classify_text_blocker,
     clear_active_blocker,
@@ -259,7 +261,8 @@ def _stage_status(d):
     import stage_state as st_state
     adoption = optional_artifact(d, 'adoption') or optional_artifact(d, 'adoption-baseline')
     retry_dispatch = None
-    if adoption and not d.file_for('adoption-verified').exists() and observed['head'] == adoption['audit']:
+    if (adoption and (adoption.get('active') or {}).get('first_stage') != 'implement'
+            and not d.file_for('adoption-verified').exists() and observed['head'] == adoption['audit']):
         from linked_run import pending_adoption_retry
         run = optional_artifact(d, 'run') or {}
         retry_dispatch = pending_adoption_retry(Path(d.git('rev-parse', '--absolute-git-dir')).resolve(), run.get('run_id'))
@@ -385,10 +388,11 @@ def _normalize_resume_target(target, *, is_final=False):
 
 def _store_resume_checkpoint(
     d, target_kind, resume_from, scope, base, observed, *,
-    blocker=None, note=None, resolution, rework_by=None, inherited=None,
+    blocker=None, note=None, resolution=None, rework_by=None, inherited=None,
     inherited_answers_decision=False, interrupted=None, inherited_questions=(),
     inherited_conflicts=None, inherited_observations=None, inherited_skills=(),
 ):
+    resolution = resolution or RESUME_TARGET_SPECS[target_kind]['resolution']
     digest = worktree_digest(d, observed)
     reblocked = d.file_for('stage-blocker').exists()
     head = observed['head']
@@ -456,6 +460,15 @@ def _store_resume_checkpoint(
                 merged_observations = bounded_observations(merged_observations, slot)
     prior_summary = None
     if isinstance(blocker, dict):
+        ev = None
+        ev_raw = blocker.get('evidence_file')
+        if isinstance(ev_raw, str) and ev_raw.strip():
+            ev = optional_artifact(d, Path(ev_raw).stem.removeprefix('execute-plan-'))
+        hard_cat = blocker_hard_category(
+            {**blocker, 'status': blocker.get('status', 'blocked')},
+            evidence=ev,
+            evidence_category=blocker.get('evidence_category'),
+        )
         prior_summary = {
             'category': blocker.get('category'),
             'reason': blocker.get('reason'),
@@ -463,6 +476,15 @@ def _store_resume_checkpoint(
             'decision_questions': blocker.get('decision_questions', []),
             'evidence_only_recovery': target_kind == 'fix_code' and not rework_by and bool(blocker.get('evidence_only_recovery')),
         }
+        if hard_cat:
+            prior_summary['evidence_category'] = hard_cat
+    elif (isinstance(raw_prev_resume, dict)
+          and (raw_prev_resume.get('target') == target_kind
+               or (raw_prev_resume.get('target'), target_kind) == ('impl_reconcile', 'implement'))
+          and (raw_prev_resume.get('module'), raw_prev_resume.get('base'),
+               raw_prev_resume.get('head')) == (scope, base, head)
+          and isinstance(raw_prev_resume.get('prior_blocker'), dict)):
+        prior_summary = dict(raw_prev_resume['prior_blocker'])
     clean_note = note if isinstance(note, str) and note.strip() else None
     checkpoint = {
         'schema_version': SCHEMA_VERSION,
@@ -584,13 +606,13 @@ def _finish_review_resume(d, target, scope, base, observed, *, blocker, note):
     d._require_fix_resolved()
     if decision['blocker_decision_pending'] or decision['raw_review_instructions'] or (isinstance(note, str) and note.strip()):
         ready = _store_resume_checkpoint(
-            d, 'code_review', target, scope, base, observed, blocker=blocker, note=note, resolution='resumed_review',
+            d, 'code_review', target, scope, base, observed, blocker=blocker, note=note,
         )
         d.clear_fix_state()
         return ready
     d.clear_fix_state()
     d.file_for('stage-resume').unlink(missing_ok=True)
-    clear_active_blocker(d, resolution='resumed_review')
+    clear_active_blocker(d, resolution=RESUME_TARGET_SPECS['code_review']['resolution'])
     return {
         'status': 'ready',
         'resume_from': target,
@@ -602,11 +624,14 @@ def _finish_review_resume(d, target, scope, base, observed, *, blocker, note):
 
 def _validate_module_scene(d, scope, base, observed):
     import linked_run as lr
+    import stage_state as st_state
 
     partition, scopes, resolved = _resolved_partition_modules(d)
     index = len(resolved)
     _require(index < len(scopes) and scope == scopes[index], 'unknown_state: not the active module')
-    expected = resolved[scopes[index - 1]] if index else d.partition_base(partition)
+    default_base = resolved[scopes[index - 1]] if index else d.partition_base(partition)
+    adoption = d.adoption_state() if hasattr(d, 'adoption_state') else None
+    expected = st_state.expected_module_base(scope, default_base, adoption)
     _require(base == expected and observed['base_is_ancestor'], 'unknown_state: stale module base')
     d.require_canonical_plan(partition['reviewed_sha'])
     lr.require_config_unchanged(d, os.environ['INPUTS_REV'], observed['head'])
@@ -717,7 +742,7 @@ def _resume_module_work(d, target, ctx, observed, blocker, note):
                     cleaned['latest_attempt'] = rec['pending_receipt']
             ready = _store_resume_checkpoint(
                 d, 'impl_reconcile', target, scope, base, observed, blocker=blocker,
-                note=note, resolution='resumed_impl_reconcile',
+                note=note,
                 inherited=rec_instr_text,
                 inherited_answers_decision=rec_instr_decision,
                 interrupted=interrupted, inherited_questions=(rec_instr or {}).get('decision_questions', []),
@@ -738,7 +763,7 @@ def _resume_module_work(d, target, ctx, observed, blocker, note):
             p_skills, _ = pending_reconcile_skills(d, rec, observed['head'])
             ready = _store_resume_checkpoint(
                 d, 'implement', target, scope, base, observed, blocker=blocker,
-                note=note, resolution='resumed_implement',
+                note=note,
                 inherited='\n'.join(impl_notes) or None,
                 inherited_answers_decision=bool(rec.get('instructions_answers_decision') or rec_instr_decision),
                 interrupted=interrupted, inherited_questions=(rec_instr or {}).get('decision_questions', []),
@@ -794,7 +819,7 @@ def _resume_module_work(d, target, ctx, observed, blocker, note):
         inherited_obs = bounded_observations(saved.get('prior_observations'), pending.get('verification_evidence'))
     ready = _store_resume_checkpoint(
         d, agent, target, scope, base, observed, blocker=blocker,
-        note=note, resolution=f'resumed_{agent}',
+        note=note,
         inherited=inherited_text, inherited_answers_decision=inherited_decision,
         inherited_conflicts=flagged, inherited_observations=inherited_obs, inherited_skills=inherited_skills,
     )
@@ -889,10 +914,10 @@ def prepare_stage_resume(d, *, resume_from=None, note=None, rework_by=None):
         if needs_decision(blocker) or (isinstance(note, str) and note.strip()) or has_prev:
             return _store_resume_checkpoint(
                 d, 'plan_review', target, 'plan', plan_base, plan_obs,
-                blocker=blocker, note=note, resolution='resumed_plan_review',
+                blocker=blocker, note=note,
             )
         d.file_for('stage-resume').unlink(missing_ok=True)
-        clear_active_blocker(d, resolution='resumed_plan_review')
+        clear_active_blocker(d, resolution=RESUME_TARGET_SPECS['plan_review']['resolution'])
         return {'status': 'ready', 'resume_from': target, 'module': 'plan', 'head': plan_obs['head'], 'base': plan_base}
 
     if target == 'size_modules':
@@ -902,7 +927,7 @@ def prepare_stage_resume(d, *, resume_from=None, note=None, rework_by=None):
         base = d.reviewed_sizing_base()
         return _store_resume_checkpoint(
             d, 'size_modules', target, 'partition', base, dict(observed, base=base, commits_ahead=int(base != observed['head'])),
-            blocker=blocker, note=note, resolution='resumed_size_modules',
+            blocker=blocker, note=note,
         )
 
     partition, scopes, resolved = _resolved_partition_modules(d)
@@ -914,7 +939,9 @@ def prepare_stage_resume(d, *, resume_from=None, note=None, rework_by=None):
             _require(scope_ctx is None or scope_ctx.get('scope') in resolved,
                      'cannot resume modules.select while an unfinished module scope is active')
             _require(len(resolved) < len(partition['modules']), 'all modules are already completed')
-            expected_base = resolved[scopes[len(resolved) - 1]] if resolved else d.partition_base(partition)
+            default_base = resolved[scopes[len(resolved) - 1]] if resolved else d.partition_base(partition)
+            adoption = d.adoption_state() if hasattr(d, 'adoption_state') else None
+            expected_base = st_state.expected_module_base(scopes[len(resolved)], default_base, adoption)
             _require(observed['head'] == expected_base,
                      'HEAD does not match the expected module base; inspect checkout before resuming')
         else:
@@ -1021,7 +1048,7 @@ def prepare_stage_resume(d, *, resume_from=None, note=None, rework_by=None):
                 blocker = {**(blocker or prior or {}), 'evidence_only_recovery': True}
         return _store_resume_checkpoint(
             d, 'fix_code', target, scope, base, observed,
-            blocker=blocker, note=note, resolution='resumed_fix_code', rework_by=rework_by,
+            blocker=blocker, note=note, rework_by=rework_by,
         )
 
     raise ValueError(f'unsupported resume target: {target}')
