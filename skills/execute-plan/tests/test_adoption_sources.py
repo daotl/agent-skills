@@ -2649,3 +2649,268 @@ class AdoptionSourceTest(unittest.TestCase):
         )
         self.assertIsNone(bad_impl)
         self.assertEqual(bad_blocked, 'source implementation delivery changed a protected path')
+
+    def test_chained_adoption_carried_clean_review_acceptance_key_order_and_verification_binding(self):
+        self.version('0.11.4')
+        (self.cwd / PLAN).write_text('## U1. First\n## U2. Second\n')
+        self.git(self.cwd, 'add', PLAN)
+        self.git(self.cwd, 'commit', '-qm', 'two-unit plan')
+        self.rev = self.git(self.cwd, 'rev-parse', 'HEAD')
+        self.run['metadata']['inputs']['rev'] = self.rev
+        self.put('run', {**json.loads(self.path('run').read_text()), 'rev': self.rev})
+        orig_groups = [
+            {'refs': ['U1'], 'reason': 'first unit', 'acceptance': 'original detailed U1 acceptance criteria'},
+            {'refs': ['U2'], 'reason': 'second unit', 'acceptance': 'original detailed U2 acceptance criteria'},
+        ]
+        historical = self.record_partition(orig_groups)
+        hist_base = historical['partition_sha']
+        code, journal = wc.plan_journal_paths(PLAN)
+
+        (self.cwd / 'u1.py').write_text('u1 = 1\n')
+        self.git(self.cwd, 'add', 'u1.py')
+        self.git(self.cwd, 'commit', '-qm', 'implement U1')
+        u1_reviewed = self.git(self.cwd, 'rev-parse', 'HEAD')
+
+        # Insertion-order superseded evidence entry (as written by 0.11.2 before sort_keys=True).
+        superseded_entry_insertion = {
+            'target': 'U1',
+            'behavior_changed': True,
+            'commands_run': [{'command': 'pytest -q', 'outcome': '1 passed', 'status': 'passed'}],
+            'tests_added_or_changed': ['tests/test_u1.py'],
+        }
+        u1_ver_insertion = {
+            'driver': ['git diff --check'],
+            'reported': 'u1 checks passed',
+            'evidence': {
+                'behavior_change': True,
+                'has_code_diff': True,
+                'entries': [{
+                    'target': 'U1',
+                    'behavior_changed': True,
+                    'existing_tests_inspected': [],
+                    'tests_added_or_changed': ['tests/test_u1.py'],
+                    'tests_reused_unchanged': [],
+                    'red_or_characterization': None,
+                    'commands_run': [{'command': 'pytest -q', 'outcome': '1 passed', 'status': 'passed'}],
+                    'exception_reason': None,
+                }],
+                'superseded': [{'sha': u1_reviewed, 'entry': superseded_entry_insertion}],
+                'observation_history': [[{
+                    'target': 'U1',
+                    'commands_run': [{'command': 'pytest -q', 'status': 'failed', 'outcome': '1 failed'}],
+                    'failure': 'first run failed',
+                }]],
+            },
+        }
+        u1_report = {'coverage_complete': True, 'findings': [], 'blockers': [],
+                     'decisions': [], 'missing_tasks': [], 'prerequisites': [], 'summary': 'clean'}
+
+        def commit_clean_u1(ver_for_journal):
+            u1_state = pm.record_completion(
+                pm.initial_state(PLAN, RUN, self.rev, self.rev, code.name, orig_groups, b''),
+                'U1', u1_reviewed, ver_for_journal,
+            )
+            (self.cwd / journal).write_text(pm.render_run(u1_state))
+            (self.cwd / code).write_text(f'\n## U1 @ {u1_reviewed}\n\nNo findings.\n')
+            self.git(self.cwd, 'add', str(code), str(journal))
+            self.git(self.cwd, 'commit', '-qm', 'code review (U1): no findings')
+            return self.git(self.cwd, 'rev-parse', 'HEAD')
+
+        u1_clean = commit_clean_u1(u1_ver_insertion)
+
+        # First adoption (Run B) replaced Acceptance text, sorted evidence keys (sort_keys=True),
+        # and persisted scope/base/sha inside completed_reviews['U1']['verification'].
+        u1_ver_sorted = json.loads(json.dumps(u1_ver_insertion, sort_keys=True))
+        adopted_groups = [
+            {'refs': ['U1'], 'reason': 'first unit',
+             'acceptance': 'Use the acceptance criteria in the currently approved unit text and shared plan requirements.'},
+            {'refs': ['U2'], 'reason': 'second unit',
+             'acceptance': 'Use the acceptance criteria in the currently approved unit text and shared plan requirements.'},
+        ]
+        aid = 'abcdef445566abcdef445566'
+        entry = f'\n## Adopt prior run progress {aid}\n\n- carried clean U1\n'
+        prefix = (self.cwd / journal).read_bytes() + entry.encode()
+        adopted_state = pm.record_completion(
+            pm.initial_state(PLAN, RUN, u1_clean, u1_clean, code.name, adopted_groups, prefix),
+            'U1', u1_reviewed, u1_ver_sorted,
+        )
+        (self.cwd / journal).write_bytes(prefix + pm.render_run(adopted_state).encode())
+        (self.cwd / code).write_text((self.cwd / code).read_text() + entry)
+        self.git(self.cwd, 'add', str(code), str(journal))
+        self.git(self.cwd, 'commit', '-qm', 'execute-plan: adopt prior run progress ' + aid)
+        audit = self.git(self.cwd, 'rev-parse', 'HEAD')
+
+        self.rev = u1_clean
+        self.run['metadata']['inputs'].update(rev=u1_clean, adoption=aid)
+        self.put('run', {**json.loads(self.path('run').read_text()), 'rev': u1_clean})
+        self.put('adoption', {'id': aid, 'audit': audit, 'active': None, 'next_stage': 'U2:implement',
+                              'require_independent_peer': False})
+        self.put('partition', {'reviewed_sha': u1_clean, 'partition_sha': audit, 'historical_base': hist_base,
+                               'modules': adopted_groups})
+        self.put('modules-state', adopted_state)
+        self.put('completed', {'U1': u1_clean})
+        self.record['nodes'] = [{'node_id': 'intake', 'state': 'completed'}]
+        self.run['loop_rounds'] = []
+
+        enriched_ver = {**u1_ver_sorted, 'scope': 'U1', 'base': hist_base, 'sha': u1_reviewed}
+        base_proof = {
+            'scope': 'U1', 'outcome': 'clean', 'round': 1, 'base': hist_base, 'reviewed': u1_reviewed,
+            'commit': u1_clean, 'patch_sha256': '0' * 64, 'verification': enriched_ver, 'report': u1_report,
+        }
+        auth = {'authorized_by': 'human', 'executed_by': 'agent', 'reason': 'Carry U1', 'execution': 'on-behalf'}
+
+        def load_with_proof(proof_entry):
+            record = dict(id=aid, workspace=str(self.cwd), digest='bound-record', rev=u1_clean,
+                          authorization=auth, context={
+                              'partition': {'reviewed_sha': hist_base, 'partition_sha': hist_base, 'modules': adopted_groups},
+                              'completed': {'U1': u1_clean}, 'skipped': {},
+                              'completed_reviews': {'U1': proof_entry},
+                              'policy': {'route': {'provider': 'codex'}},
+                              'original_limits': {'plan_review': 3, 'code_review': 3, 'final_review': 3},
+                              'active': None, 'next_stage': 'U2:implement', 'require_independent_peer': False,
+                              'authorization_reasons': [],
+                          })
+            with patch('adoption_launch.inspect_record', return_value=record), \
+                 patch('adoption_launch._proofs', return_value=RUN):
+                return self.load()
+
+        # Positive: chained adoption accepts different Acceptance text, key-order difference in - Verification:,
+        # and already-enriched scope/base/sha on review['verification'].
+        loaded = load_with_proof(dict(base_proof))
+        self.assertEqual(len(loaded['reviews']), 1)
+        self.assertEqual(loaded['reviews'][0]['verification'], enriched_ver)
+
+        # Negative 1: disagreement in driver, reported, or evidence is still refused.
+        for bad_ver in (
+            {**enriched_ver, 'driver': ['git diff --check', 'pytest']},
+            {**enriched_ver, 'reported': 'tampered'},
+            {**enriched_ver, 'evidence': {**u1_ver_sorted['evidence'], 'behavior_change': False}},
+        ):
+            with self.assertRaisesRegex(ValueError, 'review verification disagrees with module journal'):
+                load_with_proof({**base_proof, 'verification': bad_ver})
+
+        # Negative 2: disagreement in scope, base, or sha (or partial binding) on review['verification'] is still refused.
+        for bad_binding in (
+            {'scope': 'U2'},
+            {'base': '1' * 40},
+            {'sha': '2' * 40},
+        ):
+            with self.assertRaisesRegex(ValueError, 'review verification disagrees with module journal'):
+                load_with_proof({**base_proof, 'verification': {**enriched_ver, **bad_binding}})
+        partial_binding = {k: v for k, v in enriched_ver.items() if k != 'sha'}
+        with self.assertRaisesRegex(ValueError, 'review verification disagrees with module journal'):
+            load_with_proof({**base_proof, 'verification': partial_binding})
+
+        # Negative 2b: tampered superseded evidence value in original clean review commit is still refused via load_source.
+        self.git(self.cwd, 'checkout', '-q', '-b', 'tampered-clean-ver', u1_reviewed)
+        tampered_u1_ver = json.loads(json.dumps(u1_ver_insertion))
+        tampered_u1_ver['evidence']['superseded'][0]['entry']['commands_run'][0]['outcome'] = '999 passed'
+        tampered_clean = commit_clean_u1(tampered_u1_ver)
+        tampered_prefix = (self.cwd / journal).read_bytes() + entry.encode()
+        tampered_adopted_state = pm.record_completion(
+            pm.initial_state(PLAN, RUN, tampered_clean, tampered_clean, code.name, adopted_groups, tampered_prefix),
+            'U1', u1_reviewed, u1_ver_sorted,
+        )
+        (self.cwd / journal).write_bytes(tampered_prefix + pm.render_run(tampered_adopted_state).encode())
+        (self.cwd / code).write_text((self.cwd / code).read_text() + entry)
+        self.git(self.cwd, 'add', str(code), str(journal))
+        self.git(self.cwd, 'commit', '-qm', 'execute-plan: adopt prior run progress ' + aid)
+        tampered_audit = self.git(self.cwd, 'rev-parse', 'HEAD')
+        self.run['metadata']['inputs'].update(rev=tampered_clean, adoption=aid)
+        self.put('run', {**json.loads(self.path('run').read_text()), 'rev': tampered_clean, 'branch': 'tampered-clean-ver'})
+        self.put('adoption', {'id': aid, 'audit': tampered_audit, 'active': None, 'next_stage': 'U2:implement',
+                              'require_independent_peer': False})
+        self.put('partition', {'reviewed_sha': tampered_clean, 'partition_sha': tampered_audit, 'historical_base': hist_base,
+                               'modules': adopted_groups})
+        self.put('modules-state', tampered_adopted_state)
+        self.put('completed', {'U1': tampered_clean})
+        tampered_record = dict(id=aid, workspace=str(self.cwd), digest='bound-record', rev=tampered_clean,
+                               authorization=auth, context={
+                                   'partition': {'reviewed_sha': hist_base, 'partition_sha': hist_base, 'modules': adopted_groups},
+                                   'completed': {'U1': tampered_clean}, 'skipped': {},
+                                   'completed_reviews': {'U1': {**base_proof, 'commit': tampered_clean}},
+                                   'policy': {'route': {'provider': 'codex'}},
+                                   'original_limits': {'plan_review': 3, 'code_review': 3, 'final_review': 3},
+                                   'active': None, 'next_stage': 'U2:implement', 'require_independent_peer': False,
+                                   'authorization_reasons': [],
+                               })
+        with patch('adoption_launch.inspect_record', return_value=tampered_record), \
+             patch('adoption_launch._proofs', return_value=RUN):
+            with self.assertRaisesRegex(ValueError, 'verification journal section was not recorded in the clean review commit'):
+                self.load()
+        self.git(self.cwd, 'checkout', '-q', self.branch)
+        self.run['metadata']['inputs'].update(rev=u1_clean, adoption=aid)
+        self.put('run', {**json.loads(self.path('run').read_text()), 'rev': u1_clean, 'branch': self.branch})
+        self.put('adoption', {'id': aid, 'audit': audit, 'active': None, 'next_stage': 'U2:implement',
+                              'require_independent_peer': False})
+        self.put('partition', {'reviewed_sha': u1_clean, 'partition_sha': audit, 'historical_base': hist_base,
+                               'modules': adopted_groups})
+        self.put('modules-state', adopted_state)
+        self.put('completed', {'U1': u1_clean})
+
+        # Negative 2c: missing verification section in adoption audit commit is still refused.
+        self.git(self.cwd, 'checkout', '-q', '-b', 'missing-audit-ver', u1_clean)
+        empty_audit_state = pm.initial_state(PLAN, RUN, u1_clean, u1_clean, code.name, adopted_groups, prefix)
+        (self.cwd / journal).write_bytes(prefix + pm.render_run(empty_audit_state).encode())
+        (self.cwd / code).write_text((self.cwd / code).read_text() + entry)
+        self.git(self.cwd, 'add', str(code), str(journal))
+        self.git(self.cwd, 'commit', '-qm', 'execute-plan: adopt prior run progress ' + aid)
+        bad_audit_only = self.git(self.cwd, 'rev-parse', 'HEAD')
+        # Later commit restores adopted_state at HEAD so _partition succeeds while audit commit lacked U1 verification.
+        (self.cwd / journal).write_bytes(prefix + pm.render_run(adopted_state).encode())
+        self.git(self.cwd, 'add', str(journal))
+        self.git(self.cwd, 'commit', '-qm', 'late journal edit')
+        self.put('run', {**json.loads(self.path('run').read_text()), 'branch': 'missing-audit-ver'})
+        self.put('adoption', {'id': aid, 'audit': bad_audit_only, 'active': None, 'next_stage': 'U2:implement',
+                              'require_independent_peer': False})
+        self.put('partition', {'reviewed_sha': u1_clean, 'partition_sha': bad_audit_only, 'historical_base': hist_base,
+                               'modules': adopted_groups})
+        with self.assertRaisesRegex(ValueError, 'verification journal section was not recorded in the adoption audit commit'):
+            load_with_proof(dict(base_proof))
+        self.git(self.cwd, 'checkout', '-q', self.branch)
+        self.put('run', {**json.loads(self.path('run').read_text()), 'branch': self.branch})
+        self.put('adoption', {'id': aid, 'audit': audit, 'active': None, 'next_stage': 'U2:implement',
+                              'require_independent_peer': False})
+        self.put('partition', {'reviewed_sha': u1_clean, 'partition_sha': audit, 'historical_base': hist_base,
+                               'modules': adopted_groups})
+
+        # Negative 3: original clean review commit missing its verification entry is still refused.
+        self.git(self.cwd, 'checkout', '-q', '-b', 'missing-ver-branch', u1_reviewed)
+        pending_state = pm.initial_state(PLAN, RUN, self.rev, self.rev, code.name, orig_groups, b'')
+        (self.cwd / journal).write_text(pm.render_run(pending_state))
+        (self.cwd / code).write_text(f'\n## U1 @ {u1_reviewed}\n\nNo findings.\n')
+        self.git(self.cwd, 'add', str(code), str(journal))
+        self.git(self.cwd, 'commit', '-qm', 'code review (U1): no findings')
+        bad_clean = self.git(self.cwd, 'rev-parse', 'HEAD')
+        bad_prefix = (self.cwd / journal).read_bytes() + entry.encode()
+        bad_adopted_state = pm.record_completion(
+            pm.initial_state(PLAN, RUN, bad_clean, bad_clean, code.name, adopted_groups, bad_prefix),
+            'U1', u1_reviewed, u1_ver_sorted,
+        )
+        (self.cwd / journal).write_bytes(bad_prefix + pm.render_run(bad_adopted_state).encode())
+        (self.cwd / code).write_text((self.cwd / code).read_text() + entry)
+        self.git(self.cwd, 'add', str(code), str(journal))
+        self.git(self.cwd, 'commit', '-qm', 'execute-plan: adopt prior run progress ' + aid)
+        bad_audit = self.git(self.cwd, 'rev-parse', 'HEAD')
+        self.run['metadata']['inputs'].update(rev=bad_clean, adoption=aid)
+        self.put('run', {**json.loads(self.path('run').read_text()), 'rev': bad_clean, 'branch': 'missing-ver-branch'})
+        self.put('adoption', {'id': aid, 'audit': bad_audit, 'active': None, 'next_stage': 'U2:implement',
+                              'require_independent_peer': False})
+        self.put('partition', {'reviewed_sha': bad_clean, 'partition_sha': bad_audit, 'historical_base': hist_base,
+                               'modules': adopted_groups})
+        self.put('modules-state', bad_adopted_state)
+        self.put('completed', {'U1': bad_clean})
+        bad_record = dict(id=aid, workspace=str(self.cwd), digest='bound-record', rev=bad_clean,
+                          authorization=auth, context={
+                              'partition': {'reviewed_sha': hist_base, 'partition_sha': hist_base, 'modules': adopted_groups},
+                              'completed': {'U1': bad_clean}, 'skipped': {},
+                              'completed_reviews': {'U1': {**base_proof, 'commit': bad_clean}},
+                              'policy': {'route': {'provider': 'codex'}},
+                              'original_limits': {'plan_review': 3, 'code_review': 3, 'final_review': 3},
+                              'active': None, 'next_stage': 'U2:implement', 'require_independent_peer': False,
+                              'authorization_reasons': [],
+                          })
+        with patch('adoption_launch.inspect_record', return_value=bad_record), \
+             patch('adoption_launch._proofs', return_value=RUN):
+            with self.assertRaisesRegex(ValueError, 'verification journal section was not recorded in the clean review commit'):
+                self.load()

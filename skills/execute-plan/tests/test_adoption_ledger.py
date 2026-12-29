@@ -657,3 +657,213 @@ class AdoptionLedgerTest(unittest.TestCase):
         rev_non_u = ledger.select_prefix(driver, no_u_plan, no_u_rev, [no_u_src], 'D2:implement', policy={})
         self.assertEqual(rev_non_u['completed'], {})
         self.assertFalse(rev_non_u['available'])
+
+    def test_clean_reuse_with_overlapping_verified_next_module_and_scope_attributed_commits(self):
+        base_plan = '## Decisions\n\n- D1: initial\n\n' + self.plan.read_text()
+        self.plan.write_text(base_plan)
+        base = self.commit('initial shared plan')
+        Path('shared.py').write_text('val = 1\n')
+        u2_ver_sha = self.commit('implement U2 on shared.py')
+        log, mod_log = ledger.wc.plan_journal_paths(self.plan)
+        log.write_text('U2 clean review\n')
+        u2_clean = self.commit('code review (U2): no findings')
+
+        # Shared plan revision + U3 full implementation, simplification, and 4 review/fix rounds touching shared.py.
+        self.plan.write_text(base_plan.replace('- D1: initial', '- D1: initial\n- D2: bounds rule'))
+        plan_rev = self.commit('revise shared plan before U3')
+        log.write_text(log.read_text() + '\n## Adopt prior run progress a1b2c3d4e5f6a1b2c3d4e5f6\n')
+        mod_log.write_text('adopted modules journal\n')
+        audit = self.commit('execute-plan: adopt prior run progress a1b2c3d4e5f6a1b2c3d4e5f6')
+        Path('shared.py').write_text('val = 2\n')
+        Path('u3.py').write_text('u3 = 1\n')
+        u3_impl = self.commit('implement U3 overlapping shared.py')
+        Path('u3.py').write_text('u3 = 2\n')
+        u3_simp = self.commit('simplify U3')
+        Path('shared.py').write_text('val = 3\n')
+        u3_verified = self.commit('fix U3 review round 4')
+
+        # Trailing single-parent (U3)-attributed fix commit on shared.py above source['head'].
+        Path('shared.py').write_text('val = 4\n')
+        u3_fix = self.commit('fix(core): tighten bounds (U3)')
+
+        part = dict(reviewed_sha=plan_rev, partition_sha=audit, historical_base=base, modules=self.groups)
+        skip = {u: dict(status='skipped_by_human', jump_commit=base, from_head=base,
+                        authorization={'authorized_by': 'human', 'executed_by': 'human', 'reason': 'known'})
+                for u in ('U1', 'U5')}
+        u2_ver = dict(scope='U2', base=base, sha=u2_ver_sha, driver=['git diff --check'])
+        u2_patch = ledger.patch_summary(driver, base, u2_ver_sha, ledger.journal_paths(self.plan))['sha256']
+        u3_ver = dict(scope='U3', base=u2_clean, sha=u3_verified, driver=['git diff --check'],
+                      evidence={'behavior_change': True, 'entries': []})
+        u3_patch = ledger.patch_summary(driver, u2_clean, u3_verified, ledger.review_exclusions(self.plan))['sha256']
+        clean_u2 = dict(
+            scope='U2', outcome='clean', round=1, base=base, reviewed=u2_ver_sha, commit=u2_clean,
+            patch_sha256=u2_patch, verification=u2_ver,
+            report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+        )
+        u3_reviews = [
+            dict(scope='U3', outcome='fixed', round=r, base=u2_clean, reviewed=u3_impl,
+                 commit=u3_verified, patch_sha256=u3_patch,
+                 report=dict(coverage_complete=True, blockers=[], findings=[f'finding {r}'], summary=f'r{r}'))
+            for r in range(1, 5)
+        ]
+        src = dict(
+            id='src-u3-verified', version='0.11.4', head=u3_verified, rev=plan_rev, review_policy={},
+            plan_result=dict(head=plan_rev, outcome='accepted_by_human'), partition=part,
+            completed={'U2': u2_clean}, skipped=skip, scope={'scope': 'U3', 'base': u2_clean},
+            artifacts={
+                'impl-verified': ['U3', u2_clean, u3_impl],
+                'impl-handoff': {'impl_head': u3_impl},
+                'verified': ['U3', u2_clean, u3_verified],
+                'verification': u3_ver,
+                'simplify': {'status': 'applied', 'head': u3_simp},
+            },
+            reviews=[clean_u2, *u3_reviews],
+            partial_implementation=None,
+        )
+
+        # Positive 1: verified U3 + trailing (U3) fix commit preserves U2 in completed & recheck and enters U3:verify.
+        ok = ledger.select_prefix(driver, self.plan, u3_fix, [src], None, policy={})
+        self.assertTrue(ok['available'])
+        self.assertEqual(ok['next_stage'], 'U3:verify')
+        self.assertEqual(ok['completed'], {'U2': u2_clean})
+        self.assertEqual([r['scope'] for r in ok['recheck']], ['U2'])
+        self.assertEqual(ok['active']['scope'], 'U3')
+        self.assertEqual(ok['active']['base'], u2_clean)
+        self.assertEqual(ok['active']['imports'], [u3_fix])
+        self.assertEqual(ok['active']['used_rounds'], 4)
+        self.assertFalse(ok['active']['needs_simplify'])
+        self.assertIn('imported_commits', ok['authorization_reasons'])
+        self.assertIn('completed_plan_requirements_changed', ok['authorization_reasons'])
+
+        # Positive 2: driver code review (U3) commit between proof['verified'] and source['head'] is also allowed.
+        driver.git('checkout', '-q', '-b', 'u3-review-commit', u3_verified)
+        log.write_text(log.read_text() + '\n## U3 review round 4\n')
+        u3_review_commit = self.commit('code review (U3): findings recorded')
+        Path('shared.py').write_text('val = 5\n')
+        u3_fix_after_rev = self.commit('fix(core): apply review fix (U3)')
+        src_with_rev = {
+            **src,
+            'head': u3_review_commit,
+            'reviews': [
+                clean_u2,
+                *u3_reviews[:-1],
+                {**u3_reviews[-1], 'commit': u3_review_commit, 'reviewed': u3_verified},
+            ],
+        }
+        ok_rev = ledger.select_prefix(driver, self.plan, u3_fix_after_rev, [src_with_rev], None, policy={})
+        self.assertTrue(ok_rev['available'])
+        self.assertEqual(ok_rev['completed'], {'U2': u2_clean})
+        self.assertEqual(ok_rev['active']['imports'], [u3_fix_after_rev])
+
+        # Negative 1: trailing commit on shared.py WITHOUT U3 attribution is refused.
+        driver.git('checkout', '-q', '-b', 'unattributed-fix', u3_verified)
+        Path('shared.py').write_text('val = 6\n')
+        unattributed = self.commit('fix(core): tighten bounds without scope')
+        bad_unattr = ledger.select_prefix(driver, self.plan, unattributed, [src], None, policy={})
+        self.assertFalse(bad_unattr['available'])
+        self.assertEqual(bad_unattr['completed'], {})
+
+        # Negative 2: misleading substring (U30) or multi-module (U2,U3) / (U2, U3) / (U2/U3) attribution is refused.
+        for bad_subject in (
+            'fix(core): tighten bounds (U30)',
+            'fix(core): tighten bounds (U2,U3)',
+            'fix(core): tighten bounds (U2, U3)',
+            'fix(core): tighten bounds (U2/U3)',
+            'fix(core): tighten bounds (U2 + U3)',
+        ):
+            driver.git('checkout', '-q', '-B', 'bad-label', u3_verified)
+            Path('shared.py').write_text('val = 7\n')
+            bad_lbl = self.commit(bad_subject)
+            res = ledger.select_prefix(driver, self.plan, bad_lbl, [src], None, policy={})
+            self.assertFalse(res['available'], bad_subject)
+            self.assertEqual(res['completed'], {}, bad_subject)
+
+        # Negative 3: trailing (U3) commit touching a protected path (.execute-plan/, AGENTS.md, or plan mixed with code) is refused.
+        driver.git('checkout', '-q', '-b', 'protected-fix', u3_verified)
+        Path('shared.py').write_text('val = 8\n')
+        Path('AGENTS.md').write_text('tampered instructions\n')
+        prot_fix = self.commit('fix(core): touch AGENTS.md (U3)')
+        bad_prot = ledger.select_prefix(driver, self.plan, prot_fix, [src], None, policy={})
+        self.assertFalse(bad_prot['available'])
+        self.assertEqual(bad_prot['completed'], {})
+
+        driver.git('checkout', '-q', '-b', 'mixed-plan-code-fix', u3_verified)
+        Path('shared.py').write_text('val = 88\n')
+        self.plan.write_text(self.plan.read_text() + '\n# sneaky\n')
+        mixed_fix = self.commit('fix(core): mix plan and code (U3)')
+        bad_mixed = ledger.select_prefix(driver, self.plan, mixed_fix, [src], None, policy={})
+        self.assertFalse(bad_mixed['available'])
+        self.assertEqual(bad_mixed['completed'], {})
+
+        # Negative 4: trailing 2-parent merge commit with (U3) is refused.
+        driver.git('checkout', '-q', '-b', 'side-branch', u3_verified)
+        Path('side.py').write_text('side = 1\n')
+        side_sha = self.commit('side work (U3)')
+        driver.git('checkout', '-q', '-b', 'merge-branch', u3_verified)
+        Path('shared.py').write_text('val = 9\n')
+        self.commit('mainline edit (U3)')
+        driver.git('merge', '--no-ff', '-m', 'merge side into U3 (U3)', side_sha)
+        merge_sha = driver.head()
+        bad_merge = ledger.select_prefix(driver, self.plan, merge_sha, [src], None, policy={})
+        self.assertFalse(bad_merge['available'])
+        self.assertEqual(bad_merge['completed'], {})
+
+        # Negative 5: unattributed commit sitting between proof['verified'] and source['head'] is refused.
+        driver.git('checkout', '-q', '-b', 'unattr-in-source', u3_verified)
+        Path('shared.py').write_text('val = 10\n')
+        extra_src_head = self.commit('unverified edit in source')
+        bad_src_gap = ledger.select_prefix(
+            driver, self.plan, extra_src_head, [{**src, 'head': extra_src_head}], None, policy={},
+        )
+        self.assertFalse(bad_src_gap['available'])
+        self.assertEqual(bad_src_gap['completed'], {})
+
+        # Positive 3 (finding #2): mid-simplify stop (impl-verified only, no artifacts['verified'],
+        # partial_implementation covers simplify commit) still preserves U2 clean.
+        driver.git('checkout', '-q', '-b', 'mid-simplify-stop', u3_simp)
+        u3_impl_ver = dict(scope='U3', base=u2_clean, sha=u3_impl, driver=['git diff --check'],
+                           evidence={'behavior_change': True, 'entries': []})
+        mid_simp_src = {
+            **src,
+            'head': u3_simp,
+            'artifacts': {
+                'impl-verified': ['U3', u2_clean, u3_impl],
+                'impl-handoff': {'impl_head': u3_impl},
+                'verification': u3_impl_ver,
+            },
+            'reviews': [clean_u2],
+            'partial_implementation': dict(scope='U3', base=u2_clean, head=u3_simp,
+                                           receipt={'status': 'blocked', 'done': ['impl'], 'todo': ['verify']}),
+        }
+        ok_mid_simp = ledger.select_prefix(driver, self.plan, u3_simp, [mid_simp_src], None, policy={})
+        self.assertTrue(ok_mid_simp['available'])
+        self.assertEqual(ok_mid_simp['completed'], {'U2': u2_clean})
+
+        # Negative 6 (finding #1): when next_scope is already clean (committed-review-verification) on disjoint files,
+        # a trailing commit editing the earlier module's file with (next_scope) must NOT bypass both module gates.
+        driver.git('checkout', '-q', '-b', 'clean-next-trailing', audit)
+        Path('u3_only.py').write_text('only = 1\n')
+        u3_clean_rev = self.commit('implement U3 cleanly on disjoint file')
+        log.write_text(log.read_text() + '\n## U3 clean\n')
+        u3_clean = self.commit('code review (U3): no findings')
+        Path('shared.py').write_text('val = 999\n')
+        trailing_after_clean = self.commit('fix: tweak shared after both clean (U3)')
+        u3_clean_patch = ledger.patch_summary(driver, audit, u3_clean_rev, ledger.review_exclusions(self.plan))['sha256']
+        clean_u3 = dict(
+            scope='U3', outcome='clean', round=1, base=audit, reviewed=u3_clean_rev, commit=u3_clean,
+            patch_sha256=u3_clean_patch,
+            verification=dict(scope='U3', base=audit, sha=u3_clean_rev, driver=['git diff --check']),
+            report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+        )
+        both_clean_src = {
+            **src,
+            'head': u3_clean,
+            'completed': {'U2': u2_clean, 'U3': u3_clean},
+            'scope': None,
+            'artifacts': {},
+            'reviews': [clean_u2, clean_u3],
+            'partial_implementation': None,
+        }
+        bad_after_clean = ledger.select_prefix(driver, self.plan, trailing_after_clean, [both_clean_src], None, policy={})
+        self.assertFalse(bad_after_clean['available'])
+        self.assertEqual(bad_after_clean['completed'], {})

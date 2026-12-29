@@ -243,36 +243,101 @@ def _shared_plan_diff(old_parts, new_parts, *, plan, old_rev, new_rev):
     return '\n'.join(lines) + ('\n' if lines else '')
 
 
-def _commits_only_next_partial_and_plan(d, plan, source, scope, commit, head):
+def _subject_attributes_scope(subject, scope):
+    for match in re.finditer(rf'(?<![\w,/+-]){re.escape(scope)}(?![\w,/+-])', subject):
+        before = subject[:match.start()]
+        after = subject[match.end():]
+        if re.search(r'[,/+]\s*$', before) or re.match(r'^\s*[,/+]', after):
+            continue
+        return True
+    return False
+
+
+def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
     mod_names = names(source['partition'])
     if scope not in mod_names:
         return False
     idx = mod_names.index(scope)
     if idx + 1 >= len(mod_names):
         return False
+    next_scope = mod_names[idx + 1]
+    source_head = source.get('head')
+    proof = _source_verification(d, source, next_scope)
     partial = source.get('partial_implementation')
-    if not (isinstance(partial, dict) and partial.get('scope') == mod_names[idx + 1]
-            and partial.get('base') == commit):
+    partial_ok = (isinstance(partial, dict) and partial.get('scope') == next_scope
+                  and partial.get('head') == source_head and bool(partial.get('base')))
+    if proof:
+        next_base = proof.get('base')
+        proof_tip = proof.get('verified') or proof.get('implemented')
+        if not next_base or not proof_tip:
+            return False
+        if (proof.get('kind') == 'driver-verification'
+                and not (source.get('artifacts') or {}).get('verified')
+                and proof_tip != source_head and partial_ok):
+            next_base = partial['base']
+            proof_tip = source_head
+            allow_scoped_trailing = False
+        else:
+            allow_scoped_trailing = proof.get('kind') != 'committed-review-verification'
+    elif partial_ok:
+        next_base = partial['base']
+        proof_tip = source_head
+        allow_scoped_trailing = False
+    else:
         return False
-    partial_head = partial.get('head')
-    if partial_head != source.get('head'):
+    if not (ancestor(commit, next_base) and ancestor(next_base, proof_tip)
+            and ancestor(proof_tip, source_head) and ancestor(source_head, head)):
         return False
-    if not (ancestor(commit, partial_head) and ancestor(partial_head, head)):
-        return False
-    all_after = d.git('rev-list', f'{commit}..{head}').splitlines()
-    partial_commits = set(d.git('rev-list', f'{commit}..{partial_head}').splitlines())
-    if not partial_commits:
-        return False
-    plan_str = str(plan)
-    for sha in all_after:
-        if sha in partial_commits:
-            continue
-        parents = d.git('rev-list', '--parents', '-n', '1', sha).split()[1:]
+    ex = review_exclusions(plan)
+    journals = journal_paths(plan)
+
+    def _range_commits(rev_range):
+        out = []
+        for line in d.git('log', '--format=%H%x00%P%x00%s', rev_range).splitlines():
+            sha, parents_str, subject = line.split('\x00', 2)
+            out.append((sha, parents_str.split(), subject))
+        return out
+
+    def _touched(parent, sha):
+        return d.git_paths('diff', '--no-renames', '--name-only', '-z', parent, sha)
+
+    for sha, parents, _ in _range_commits(f'{commit}..{next_base}'):
         if len(parents) != 1:
             return False
-        touched = d.git_paths('diff', '--no-renames', '--name-only', '-z', parents[0], sha)
-        if not touched or touched != {plan_str}:
+        touched = _touched(parents[0], sha)
+        if not touched or not (touched <= ex):
             return False
+    if not d.git('rev-list', '-n', '1', f'{next_base}..{proof_tip}'):
+        return False
+    if proof_tip != source_head:
+        next_review_commits = {
+            r.get('commit') for r in (source.get('reviews') or [])
+            if r.get('scope') == next_scope and r.get('commit')
+        }
+        audit_sha = source['partition'].get('partition_sha') if 'historical_base' in source['partition'] else None
+        for sha, parents, subject in _range_commits(f'{proof_tip}..{source_head}'):
+            if len(parents) != 1:
+                return False
+            if sha in next_review_commits and subject.startswith(f'code review ({next_scope}): '):
+                continue
+            if sha == audit_sha and subject.startswith('execute-plan: adopt prior run progress '):
+                touched = _touched(parents[0], sha)
+                if touched and touched <= journals:
+                    continue
+            return False
+    plan_str = str(plan)
+    for sha, parents, subject in _range_commits(f'{source_head}..{head}'):
+        if len(parents) != 1:
+            return False
+        touched = _touched(parents[0], sha)
+        if not touched:
+            return False
+        if touched == {plan_str}:
+            continue
+        if allow_scoped_trailing and not any(p in ex or d.protected(p) for p in touched):
+            if _subject_attributes_scope(subject, next_scope):
+                continue
+        return False
     return True
 
 
@@ -363,7 +428,7 @@ def _active_plan(d, plan, head, scope, proof, selected, policy, cap, entries):
         # Supplemental paths need a scope-labelled commit and fresh human authorization.
         for commit in imported:
             subject = d.git('show', '-s', '--format=%s', commit)
-            if re.search(rf'(?<![\w,]){re.escape(scope)}(?![\w,])', subject):
+            if _subject_attributes_scope(subject, scope):
                 allowed |= d.git_paths('diff', '--no-renames', '--name-only', '-z', f'{commit}^', commit)
         require(new_paths <= allowed, f'{scope}: changes outside the retained module need explicit scope attribution: ' + ', '.join(sorted(new_paths - allowed)))
     require(patch['paths'] and not any(d.protected(p) for p in patch['paths']),
@@ -512,7 +577,7 @@ def _clean_candidates(d, plan, head, scope, resume_base, current, sources, polic
                 continue
             overlapping = bool(d.git('--literal-pathspecs', 'log', '--format=%H', '--full-history',
                                      f'{commit}..{head}', '--', *paths))
-            if overlapping and not _commits_only_next_partial_and_plan(d, plan, source, scope, commit, head):
+            if overlapping and not _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
                 continue
             historical_patch = patch_summary(d, base, reviewed, journal_paths(plan))['sha256']
             if (review.get('patch_sha256') != historical_patch

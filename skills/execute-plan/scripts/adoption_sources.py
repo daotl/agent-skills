@@ -3,6 +3,7 @@
 A checkout can have advanced since a source stopped (including through a linked
 child). Its current HEAD is an ancestry bound, not the receipt's reviewed tree.
 """
+import ast
 from datetime import datetime
 import hashlib
 import json
@@ -1276,6 +1277,111 @@ def _inherited_plan_result(git, gitdir, plan, rev, head, run_id, state, lineage,
     return None, None
 
 
+_KV_SEGMENT_RE = re.compile(
+    r'(?:Historical superseded proof at [0-9a-f]{12} \(not current proof\): '
+    r'|Prior untrusted observation \(not current proof\): )'
+)
+_KV_KEY_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=')
+
+
+def _sort_nested_dicts(obj):
+    if isinstance(obj, dict):
+        return {k: _sort_nested_dicts(obj[k]) for k in sorted(obj)}
+    if isinstance(obj, list):
+        return [_sort_nested_dicts(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_sort_nested_dicts(v) for v in obj)
+    return obj
+
+
+def _canonicalize_verification_line(line):
+    decoder = json.JSONDecoder()
+    out = []
+    pos = 0
+    for match in _KV_SEGMENT_RE.finditer(line):
+        if match.start() < pos:
+            continue
+        out.append(line[pos:match.end()])
+        cursor = match.end()
+        pairs = []
+        while cursor < len(line):
+            key_match = _KV_KEY_RE.match(line, cursor)
+            if not key_match:
+                break
+            val_start = key_match.end()
+            if val_start >= len(line) or line[val_start] != '"':
+                break
+            try:
+                val, val_end = decoder.raw_decode(line, val_start)
+            except json.JSONDecodeError:
+                break
+            raw_val = line[val_start:val_end]
+            if isinstance(val, str) and val[:1] in ('[', '{'):
+                try:
+                    parsed = ast.literal_eval(val)
+                except (SyntaxError, ValueError):
+                    pass
+                else:
+                    if isinstance(parsed, (list, dict)):
+                        raw_val = json.dumps(str(_sort_nested_dicts(parsed)), ensure_ascii=False)
+            pairs.append((key_match.group(1), raw_val))
+            cursor = val_end
+            if line.startswith(', ', cursor):
+                next_key = _KV_KEY_RE.match(line, cursor + 2)
+                if next_key and next_key.end() < len(line) and line[next_key.end()] == '"':
+                    cursor += 2
+                    continue
+            break
+        if pairs:
+            out.append(', '.join(f'{k}={v}' for k, v in sorted(pairs)))
+            pos = cursor
+        else:
+            pos = match.end()
+    out.append(line[pos:])
+    return ''.join(out)
+
+
+def _carried_section_recorded(journal_text, title, expected_section):
+    heading = f'\n### {title}\n'
+    if heading not in expected_section:
+        return False
+
+    def _section_parts(raw_text):
+        lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+        ver_lines = [ln for ln in lines if ln.startswith('- Verification: ')]
+        if len(ver_lines) != 1:
+            return None
+        has_acceptance = any(ln.startswith('- Acceptance: ') for ln in lines)
+        exact_lines = [ln for ln in lines if not ln.startswith(('- Acceptance: ', '- Verification: '))]
+        return has_acceptance, _canonicalize_verification_line(ver_lines[0]), exact_lines
+
+    expected = _section_parts(expected_section.split(heading, 1)[1])
+    if expected is None:
+        return False
+    needs_acceptance, expected_ver, exact_lines = expected
+    for part in journal_text.split(heading)[1:]:
+        candidate = _section_parts(part.split('\n### ', 1)[0])
+        if candidate is None:
+            continue
+        has_acceptance, cand_ver, cand_exact = candidate
+        if (not needs_acceptance or has_acceptance) and cand_ver == expected_ver and cand_exact == exact_lines:
+            return True
+    return False
+
+
+def _verification_matches_journal(recorded, verification, scope, base, reviewed):
+    if not isinstance(recorded, dict):
+        return False
+    expected_binding = {'scope': scope, 'base': base, 'sha': reviewed}
+    present_binding = set(recorded) & set(expected_binding)
+    if present_binding not in (set(), set(expected_binding)):
+        return False
+    if any(recorded[k] != expected_binding[k] for k in present_binding):
+        return False
+    journal_fields = {k: v for k, v in recorded.items() if k not in expected_binding}
+    return journal_fields == verification
+
+
 def _load_source(run_id, plan, common, call, ancestors=()):
     require(not (GIT_OVERRIDES & os.environ.keys()), 'Git repository overrides are not allowed')
     plan = Path(plan)
@@ -1419,11 +1525,13 @@ def _load_source(run_id, plan, common, call, ancestors=()):
     reviews, code_blocked = _reviews(git, plan, head, scope, module_path, nodes, artifacts, patch,
                                      adopted=uses_retained_patch)
     historical = []
+    carried_clean = set()
     for name, proof in (adopted_context.get('completed_reviews') or {}).items():
         git.ancestor(proof['commit'], head)
         require(completed.get(name) == proof['commit'] and _clean_report(proof.get('report')),
                 'carried clean completion disagrees with the audited source')
         carried_policy = proof['review_policy'] if 'review_policy' in proof else adopted_context.get('policy')
+        carried_clean.add((name, proof['commit']))
         historical.append({**proof, 'review_policy': carried_policy})
     source_base = partition.get('historical_base', git.partition_base(partition)) if partition else None
     contexts = [(p, _decode(n.get('output'))) for p, n in nodes.rows
@@ -1454,6 +1562,7 @@ def _load_source(run_id, plan, common, call, ancestors=()):
         by_scope['final-plan'] = (state['whole_plan'], 'Whole-plan acceptance')
         rendered_state = pm.render_run(state)
         _, module_journal = wc.plan_journal_paths(plan)
+        audit_journal = None
         for review in reviews:
             mod, title = by_scope.get(review['scope'], ({}, None))
             if review['outcome'] != 'clean' or mod.get('reviewed_sha') != review['reviewed']:
@@ -1465,10 +1574,22 @@ def _load_source(run_id, plan, common, call, ancestors=()):
             # committed by this specific clean round, not just the rendered tip.
             heading = f'\n### {title}\n'
             section = heading + rendered_state.split(heading, 1)[1].split('\n### ', 1)[0].rstrip() + '\n'
-            historical = git.blob(review['commit'], module_journal).decode()
-            require(section in historical, 'verification journal section was not recorded in the clean review commit')
+            if (review['scope'], review['commit']) in carried_clean:
+                if audit_journal is None:
+                    audit_journal = git.blob(partition['partition_sha'], module_journal).decode()
+                require(section in audit_journal,
+                        'verification journal section was not recorded in the adoption audit commit')
+                commit_journal = git.blob(review['commit'], module_journal).decode()
+                require(_carried_section_recorded(commit_journal, title, section),
+                        'verification journal section was not recorded in the clean review commit')
+            else:
+                commit_journal = git.blob(review['commit'], module_journal).decode()
+                require(section in commit_journal,
+                        'verification journal section was not recorded in the clean review commit')
             if review['verification'] is not None:
-                require(review['verification'] == verification, 'review verification disagrees with module journal')
+                require(_verification_matches_journal(
+                    review['verification'], verification, review['scope'], review['base'], review['reviewed'],
+                ), 'review verification disagrees with module journal')
             review['verification'] = {**verification, 'scope': review['scope'],
                                       'base': review['base'], 'sha': review['reviewed']}
     latest_impl = _latest_implement_receipt(module_path, nodes)
