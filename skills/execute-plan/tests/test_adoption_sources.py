@@ -108,7 +108,7 @@ class AdoptionSourceTest(unittest.TestCase):
                         'must_commit_cleanly': True, 'no_publish': True})
 
     def test_supported_versions_bind_evidence_without_writes(self):
-        for version in ['0.6.0', '0.7.0', '0.8.0', '0.9.0', '0.10.0', '0.11.0', '0.11.1', '0.11.2', '0.11.3']:
+        for version in ['0.6.0', '0.7.0', '0.8.0', '0.9.0', '0.10.0', '0.11.0', '0.11.1', '0.11.2', '0.11.3', '0.11.4']:
             with self.subTest(version=version):
                 self.version(version)
                 before = {p: p.read_bytes() for root in [self.artifacts, self.home]
