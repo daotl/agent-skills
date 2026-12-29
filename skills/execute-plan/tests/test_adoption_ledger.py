@@ -444,3 +444,216 @@ class AdoptionLedgerTest(unittest.TestCase):
                 rc._exhausted_code_failure(run1, rec1, driver.HOME, 2, review_parent)
             with self.assertRaisesRegex(ValueError, 'not stopped at a code-review'):
                 rc._exhausted_code_failure(run2, rec2, driver.HOME, 3, review_parent)
+
+    def test_clean_reuse_across_shared_plan_change_and_overlapping_next_partial_guards(self):
+        # Add a shared section ahead of units and make U2 touch shared.py.
+        base_plan = '## Decisions\n\n- D1: initial\n\n' + self.plan.read_text()
+        self.plan.write_text(base_plan)
+        base = self.commit('add shared section')
+        Path('shared.py').write_text('val = 1\n')
+        u2_ver_sha = self.commit('implement U2 on shared.py')
+        log, _ = ledger.wc.plan_journal_paths(self.plan)
+        log.write_text('U2 clean review\n')
+        u2_clean = self.commit('code review (U2): no findings')
+        Path('shared.py').write_text('val = 2\n')
+        u3_c1 = self.commit('U3 partial overlapping shared.py')
+        self.plan.write_text(
+            base_plan.replace('- D1: initial', '- D1: initial\n- D24: new shared rule')
+            .replace('Three.', 'Three updated.')
+        )
+        dest = self.commit('plan-only revision of shared section and U3')
+
+        part = dict(reviewed_sha=base, partition_sha=base, modules=self.groups)
+        skip = {u: dict(status='skipped_by_human', jump_commit=base, from_head=base,
+                        authorization={'authorized_by': 'human', 'executed_by': 'human', 'reason': 'known'})
+                for u in ('U1', 'U5')}
+        u2_ver = dict(scope='U2', base=base, sha=u2_ver_sha, driver=['git diff --check'])
+        patch_sha = ledger.patch_summary(driver, base, u2_ver_sha, ledger.journal_paths(self.plan))['sha256']
+        clean_review = dict(
+            scope='U2', outcome='clean', round=1, base=base, reviewed=u2_ver_sha, commit=u2_clean,
+            patch_sha256=patch_sha, verification=u2_ver,
+            report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+        )
+        partial = dict(scope='U3', base=u2_clean, head=u3_c1, receipt={'status': 'blocked', 'done': ['c1'], 'todo': ['c2']})
+        src = dict(
+            id='src-main', version='0.11.3', head=u3_c1, rev=base, review_policy={},
+            plan_result=dict(head=base, outcome='accepted_by_human'), partition=part,
+            completed={'U2': u2_clean}, skipped=skip, scope={'scope': 'U3', 'base': u2_clean},
+            artifacts={}, reviews=[clean_review], partial_implementation=partial,
+        )
+
+        # Positive: shared plan change + overlapping next partial from same source + plan-only commit.
+        ok = ledger.select_prefix(driver, self.plan, dest, [src], 'U3:implement', policy={})
+        self.assertTrue(ok['available'])
+        self.assertEqual(ok['completed'], {'U2': u2_clean})
+        self.assertEqual([r['scope'] for r in ok['recheck']], ['U2'])
+        self.assertIn('completed_plan_requirements_changed', ok['authorization_reasons'])
+        self.assertEqual(len(ok['shared_plan_diffs']), 1)
+        diff_text = ok['shared_plan_diffs'][0]['diff']
+        self.assertIn('+- D24: new shared rule\n', diff_text)
+        self.assertNotIn('-- D1: initial', diff_text)
+
+        # Negative 1: missing source policy (None) is never treated as a match.
+        no_pol = ledger.select_prefix(driver, self.plan, dest, [{**src, 'review_policy': None}], 'U3:implement', policy={})
+        self.assertFalse(no_pol['available'])
+
+        # Negative 2: partial implementation on a different source run does not excuse overlap on src's U2 clean review.
+        src_u2_only = {**src, 'id': 'src-u2', 'partial_implementation': None}
+        src_u3_only = {**src, 'id': 'src-u3', 'reviews': [], 'completed': {}}
+        split_res = ledger.select_prefix(driver, self.plan, dest, [src_u2_only, src_u3_only], 'U3:implement', policy={})
+        self.assertFalse(split_res['available'])
+
+        # Negative 3: partial implementation whose base != u2_clean or head != source['head'] is refused.
+        bad_base = ledger.select_prefix(
+            driver, self.plan, dest,
+            [{**src, 'partial_implementation': {**partial, 'base': base}}],
+            'U3:implement', policy={},
+        )
+        self.assertFalse(bad_base['available'])
+        bad_phead = ledger.select_prefix(
+            driver, self.plan, dest,
+            [{**src, 'head': dest, 'partial_implementation': partial}],
+            'U3:implement', policy={},
+        )
+        self.assertFalse(bad_phead['available'])
+
+        # Negative 4: template artifact dict matches on code_review while ignoring plan_review, and fails when code_review differs.
+        src_tpl_ok = {**src, 'review_policy': {'artifacts': {'templates/ce.toml': {'code_review': 'aaa', 'plan_review': 'old'}}}}
+        dest_pol = {'artifacts': {'templates/ce.toml': {'code_review': 'aaa', 'plan_review': 'new'}}}
+        self.assertTrue(ledger.select_prefix(driver, self.plan, dest, [src_tpl_ok], 'U3:implement', policy=dest_pol)['available'])
+        src_tpl_bad = {**src, 'review_policy': {'artifacts': {'templates/ce.toml': {'code_review': 'bbb', 'plan_review': 'new'}}}}
+        self.assertFalse(ledger.select_prefix(driver, self.plan, dest, [src_tpl_bad], 'U3:implement', policy=dest_pol)['available'])
+
+        # Negative 5: plan:clean uses review_stage='plan_review' (code_review diff ok, plan_review diff refused).
+        clean_plan_report = {'coverage_complete': True, 'blockers': [], 'findings': [], 'summary': 'clean'}
+        plan_src_ok = {
+            **src, 'head': base, 'plan_result': {'outcome': 'clean', 'head': base, 'report': clean_plan_report},
+            'review_policy': {'artifacts': {'templates/ce.toml': {'code_review': 'old', 'plan_review': 'ppp'}}},
+        }
+        plan_dest_pol = {'artifacts': {'templates/ce.toml': {'code_review': 'new', 'plan_review': 'ppp'}}}
+        self.assertTrue(ledger.select_prefix(driver, self.plan, base, [plan_src_ok], 'plan:clean', policy=plan_dest_pol)['available'])
+        plan_src_bad = {
+            **plan_src_ok,
+            'review_policy': {'artifacts': {'templates/ce.toml': {'code_review': 'new', 'plan_review': 'qqq'}}},
+        }
+        self.assertFalse(ledger.select_prefix(driver, self.plan, base, [plan_src_bad], 'plan:clean', policy=plan_dest_pol)['available'])
+
+        # Negative 6: strict peer independence on source_policy['peer'] rejects coinciding/missing external_review even when dest peer is {}.
+        route_pi = {'provider': 'pi', 'model': 'yandata-claude/claude-opus-5-5', 'effort': 'medium'}
+        strict_pol = {'route': route_pi, 'peer': {'require_independent_peer': True, 'adoption_bound': True}}
+        dest_route_pol = {'route': route_pi, 'peer': {}}
+        indep_ext = {'status': 'completed', 'provider': 'codex', 'route': 'codex', 'usable_receipt': True}
+        same_ext = {'status': 'completed', 'provider': 'anthropic', 'route': 'claude', 'usable_receipt': True}
+        ok_peer = ledger.select_prefix(
+            driver, self.plan, dest,
+            [{**src, 'review_policy': strict_pol,
+              'reviews': [{**clean_review, 'report': {**clean_review['report'], 'external_review': indep_ext}}]}],
+            'U3:implement', policy=dest_route_pol,
+        )
+        self.assertTrue(ok_peer['available'])
+        bad_peer_same = ledger.select_prefix(
+            driver, self.plan, dest,
+            [{**src, 'review_policy': strict_pol,
+              'reviews': [{**clean_review, 'report': {**clean_review['report'], 'external_review': same_ext}}]}],
+            'U3:implement', policy=dest_route_pol,
+        )
+        self.assertFalse(bad_peer_same['available'])
+        bad_peer_missing = ledger.select_prefix(
+            driver, self.plan, dest,
+            [{**src, 'review_policy': strict_pol}],
+            'U3:implement', policy=dest_route_pol,
+        )
+        self.assertFalse(bad_peer_missing['available'])
+
+        # Negative 7: carried pre-switch review['review_policy'] from route R1 is rejected under destination route R2
+        # (both in _clean_candidates and in _review_match for final-plan reviews).
+        route_r1 = {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high'}
+        carried_r1 = {**clean_review, 'review_policy': {'route': route_r1}}
+        carried_r2 = {**clean_review, 'review_policy': {'route': route_pi}}
+        self.assertFalse(ledger.select_prefix(
+            driver, self.plan, dest,
+            [{**src, 'review_policy': {'route': route_pi}, 'reviews': [carried_r1]}],
+            'U3:implement', policy={'route': route_pi},
+        )['available'])
+        self.assertTrue(ledger.select_prefix(
+            driver, self.plan, dest,
+            [{**src, 'review_policy': {'route': route_pi}, 'reviews': [carried_r2]}],
+            'U3:implement', policy={'route': route_pi},
+        )['available'])
+        final_ex = ledger.review_exclusions(self.plan)
+        final_patch = ledger.patch_summary(driver, base, dest, final_ex)
+        final_rev = dict(scope='final-plan', outcome='clean', round=1, base=base, reviewed=dest,
+                         patch_sha256=final_patch['sha256'], verification=dict(driver=['git diff --check']),
+                         report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'))
+        self.assertFalse(ledger._review_match(
+            driver, {**final_rev, 'review_policy': {'route': route_r1}}, final_patch,
+            {**src, 'review_policy': {'route': route_pi}}, dest, {'route': route_pi}, final_ex,
+        ))
+        self.assertTrue(ledger._review_match(
+            driver, {**final_rev, 'review_policy': {'route': route_pi}}, final_patch,
+            {**src, 'review_policy': {'route': route_pi}}, dest, {'route': route_pi}, final_ex,
+        ))
+
+        # Negative 8: single-module plan with shared-section change must NOT mark final_clean / done.
+        single_plan = Path('docs/plans/single-plan.md')
+        single_plan.write_text('## Decisions\n\n- D1: initial\n\n### U1. Only\nOne.\n')
+        s_base = self.commit('initial single-module plan')
+        Path('single_mod.py').write_text('S = 1\n')
+        s_ver = self.commit('implement single module')
+        s_log, _ = ledger.wc.plan_journal_paths(single_plan)
+        s_log.write_text('clean single review\n')
+        s_clean = self.commit('code review (U1): no findings')
+        single_plan.write_text('## Decisions\n\n- D1: initial\n- D24: new shared rule\n\n### U1. Only\nOne.\n')
+        s_rev = self.commit('revise shared section of single-module plan')
+        single_part = dict(reviewed_sha=s_base, partition_sha=s_base,
+                           modules=[dict(refs=['U1'], reason='only', acceptance='ok')])
+        single_src = dict(
+            id='src-single', version='0.11.3', head=s_clean, rev=s_base, review_policy={},
+            plan_result=dict(head=s_base, outcome='accepted_by_human'), partition=single_part,
+            completed={'U1': s_clean}, skipped={}, scope=None, artifacts={},
+            reviews=[dict(
+                scope='U1', outcome='clean', round=1, base=s_base, reviewed=s_ver, commit=s_clean,
+                patch_sha256=ledger.patch_summary(driver, s_base, s_ver, ledger.journal_paths(single_plan))['sha256'],
+                verification=dict(scope='U1', base=s_base, sha=s_ver, driver=['git diff --check']),
+                report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+            )],
+        )
+        single_res = ledger.select_prefix(driver, single_plan, s_rev, [single_src], None, policy={})
+        self.assertFalse(single_res['final_clean'])
+        self.assertEqual(single_res['completed'], {})
+
+        # Negative 9: non-U-heading plan fails closed on any plan revision (unchanged still works).
+        no_u_plan = Path('docs/plans/non-unit-plan.md')
+        no_u_plan.write_text('# Whole Plan\n\nImplement feature A.\n')
+        no_u_base = self.commit('initial non-unit plan')
+        Path('feat_a.py').write_text('A = 1\n')
+        no_u_ver = self.commit('implement feature A')
+        no_u_log, _ = ledger.wc.plan_journal_paths(no_u_plan)
+        no_u_log.write_text('clean non-unit review\n')
+        no_u_clean = self.commit('code review (D1): no findings')
+        no_u_part = dict(reviewed_sha=no_u_base, partition_sha=no_u_base, modules=[
+            dict(refs=['D1'], reason='first', acceptance='ok'),
+            dict(refs=['D2'], reason='second', acceptance='ok'),
+        ])
+        no_u_src = dict(
+            id='src-non-u', version='0.11.3', head=no_u_clean, rev=no_u_base, review_policy={},
+            plan_result=dict(head=no_u_base, outcome='accepted_by_human'), partition=no_u_part,
+            completed={'D1': no_u_clean}, skipped={}, scope=None, artifacts={},
+            reviews=[dict(
+                scope='D1', outcome='clean', round=1, base=no_u_base, reviewed=no_u_ver, commit=no_u_clean,
+                patch_sha256=ledger.patch_summary(driver, no_u_base, no_u_ver, ledger.journal_paths(no_u_plan))['sha256'],
+                verification=dict(scope='D1', base=no_u_base, sha=no_u_ver, driver=['git diff --check']),
+                report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+            )],
+        )
+        # Unchanged non-unit plan still reuses D1 clean review.
+        self.assertEqual(
+            ledger.select_prefix(driver, no_u_plan, no_u_clean, [no_u_src], 'D2:implement', policy={})['completed'],
+            {'D1': no_u_clean},
+        )
+        # Revising non-unit plan body must NOT falsely reuse D1 clean review.
+        no_u_plan.write_text('# Whole Plan\n\nImplement feature A differently.\n')
+        no_u_rev = self.commit('revise non-unit plan')
+        rev_non_u = ledger.select_prefix(driver, no_u_plan, no_u_rev, [no_u_src], 'D2:implement', policy={})
+        self.assertEqual(rev_non_u['completed'], {})
+        self.assertFalse(rev_non_u['available'])

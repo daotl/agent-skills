@@ -1422,7 +1422,8 @@ def _load_source(run_id, plan, common, call, ancestors=()):
         git.ancestor(proof['commit'], head)
         require(completed.get(name) == proof['commit'] and _clean_report(proof.get('report')),
                 'carried clean completion disagrees with the audited source')
-        historical.append(proof)
+        carried_policy = proof['review_policy'] if 'review_policy' in proof else adopted_context.get('policy')
+        historical.append({**proof, 'review_policy': carried_policy})
     source_base = partition.get('historical_base', git.partition_base(partition)) if partition else None
     contexts = [(p, _decode(n.get('output'))) for p, n in nodes.rows
                 if p and n['node_id'] == 'modules.module' and n['state'] == 'completed']

@@ -2365,6 +2365,140 @@ class AdoptionSourceTest(unittest.TestCase):
             bad = self.load()
             self.assertEqual([r for r in bad['reviews'] if r['scope'] == 'U1'], [])
 
+    def test_load_source_stamps_carried_completed_reviews_policy(self):
+        import adoption_ledger as ledger
+        import execute_plan as d
+
+        self.version('0.11.3')
+        (self.cwd / PLAN).write_text('## U1. First\n## U2. Second\n')
+        self.git(self.cwd, 'add', PLAN)
+        self.git(self.cwd, 'commit', '-qm', 'two-unit plan')
+        self.rev = self.git(self.cwd, 'rev-parse', 'HEAD')
+        self.run['metadata']['inputs']['rev'] = self.rev
+        self.put('run', {**json.loads(self.path('run').read_text()), 'rev': self.rev})
+        groups = [
+            {'refs': ['U1'], 'reason': 'first unit', 'acceptance': 'test U1'},
+            {'refs': ['U2'], 'reason': 'second unit', 'acceptance': 'test U2'},
+        ]
+        historical = self.record_partition(groups)
+        hist_base = historical['partition_sha']
+        code, journal = wc.plan_journal_paths(PLAN)
+
+        # U1 completed cleanly in Run A before Run B adopted it.
+        (self.cwd / 'u1.py').write_text('u1 = 1\n')
+        self.git(self.cwd, 'add', 'u1.py')
+        self.git(self.cwd, 'commit', '-qm', 'implement U1')
+        u1_reviewed = self.git(self.cwd, 'rev-parse', 'HEAD')
+        u1_ver = {'driver': ['git diff --check'], 'reported': 'ok'}
+        u1_report = {'coverage_complete': True, 'findings': [], 'blockers': [],
+                     'decisions': [], 'missing_tasks': [], 'prerequisites': [], 'summary': 'clean'}
+        u1_state = pm.record_completion(
+            pm.initial_state(PLAN, RUN, self.rev, self.rev, code.name, groups, b''),
+            'U1', u1_reviewed, u1_ver,
+        )
+        (self.cwd / journal).write_text(pm.render_run(u1_state))
+        (self.cwd / code).write_text(f'\n## U1 @ {u1_reviewed}\n\nNo findings.\n')
+        self.git(self.cwd, 'add', str(code), str(journal))
+        self.git(self.cwd, 'commit', '-qm', 'code review (U1): no findings')
+        u1_clean = self.git(self.cwd, 'rev-parse', 'HEAD')
+
+        orig_cwd = Path.cwd()
+        try:
+            os.chdir(self.cwd)
+            u1_patch_sha = ledger.patch_summary(d, hist_base, u1_reviewed, ledger.journal_paths(Path(PLAN)))['sha256']
+        finally:
+            os.chdir(orig_cwd)
+
+        # Run B adopts U1 as completed (carrying U1 in adopted_context['completed_reviews']).
+        aid = 'abcdef112233abcdef112233'
+        entry = f'\n## Adopt prior run progress {aid}\n\n- carried clean U1, next U2:implement\n'
+        prefix = (self.cwd / journal).read_bytes() + entry.encode()
+        adopted_state = pm.record_completion(
+            pm.initial_state(PLAN, RUN, u1_clean, u1_clean, code.name, groups, prefix),
+            'U1', u1_reviewed, u1_ver,
+        )
+        (self.cwd / journal).write_bytes(prefix + pm.render_run(adopted_state).encode())
+        (self.cwd / code).write_text((self.cwd / code).read_text() + entry)
+        self.git(self.cwd, 'add', str(code), str(journal))
+        self.git(self.cwd, 'commit', '-qm', 'execute-plan: adopt prior run progress ' + aid)
+        audit = self.git(self.cwd, 'rev-parse', 'HEAD')
+
+        self.rev = u1_clean
+        self.run['metadata']['inputs'].update(rev=u1_clean, adoption=aid)
+        self.put('run', {**json.loads(self.path('run').read_text()), 'rev': u1_clean})
+        self.put('adoption', {'id': aid, 'audit': audit, 'active': None, 'next_stage': 'U2:implement',
+                              'require_independent_peer': False})
+        self.put('partition', {'reviewed_sha': u1_clean, 'partition_sha': audit, 'historical_base': hist_base,
+                               'modules': groups})
+        self.put('modules-state', adopted_state)
+        self.put('completed', {'U1': u1_clean})
+        self.record['nodes'] = [{'node_id': 'intake', 'state': 'completed'}]
+        self.run['loop_rounds'] = []
+
+        route_r1 = {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high'}
+        route_r2 = {'provider': 'pi', 'model': 'yandata-claude/claude-opus-5-6', 'effort': 'medium'}
+        policy_r1 = {'route': route_r1}
+        policy_r2 = {'route': route_r2}
+        base_proof = {
+            'scope': 'U1', 'outcome': 'clean', 'round': 1, 'base': hist_base, 'reviewed': u1_reviewed,
+            'commit': u1_clean, 'patch_sha256': u1_patch_sha, 'verification': u1_ver, 'report': u1_report,
+        }
+        auth = {'authorized_by': 'human', 'executed_by': 'agent', 'reason': 'Carry U1', 'execution': 'on-behalf'}
+
+        def load_and_select(proof_entry, ctx_policy_present, ctx_policy, dest_policy, *, source_policy=policy_r2):
+            ctx = {
+                'partition': historical, 'completed': {'U1': u1_clean}, 'skipped': {},
+                'completed_reviews': {'U1': proof_entry},
+                'original_limits': {'plan_review': 3, 'code_review': 3, 'final_review': 3},
+                'active': None, 'next_stage': 'U2:implement', 'require_independent_peer': False,
+                'authorization_reasons': [],
+            }
+            if ctx_policy_present:
+                ctx['policy'] = ctx_policy
+            record = dict(id=aid, workspace=str(self.cwd), digest='bound-record', rev=u1_clean,
+                          authorization=auth, context=ctx)
+            with patch('adoption_launch.inspect_record', return_value=record), \
+                 patch('adoption_launch._proofs', return_value=RUN):
+                loaded = self.load()
+            loaded['plan_result'] = {'head': u1_clean, 'outcome': 'accepted_by_human'}
+            loaded['review_policy'] = source_policy
+            orig = Path.cwd()
+            try:
+                os.chdir(self.cwd)
+                with patch.object(d, 'plan_dir', return_value=Path('docs')):
+                    sel = ledger.select_prefix(d, Path(PLAN), audit, [loaded], 'U2:implement', policy=dest_policy)
+            finally:
+                os.chdir(orig)
+            return loaded, sel
+
+        # 1) First-hop fallback: proof lacks 'review_policy' -> load_source stamps adopted_context['policy'].
+        loaded_ok, sel_ok = load_and_select(dict(base_proof), True, policy_r1, policy_r1)
+        self.assertEqual(loaded_ok['reviews'][0]['review_policy'], policy_r1)
+        self.assertTrue(sel_ok['available'])
+        self.assertEqual(sel_ok['completed'], {'U1': u1_clean})
+
+        # Negative: even if Run B was later switched to route_r2 (source_policy=policy_r2), U1 stays bound to policy_r1.
+        _, sel_wrong_route = load_and_select(dict(base_proof), True, policy_r1, policy_r2, source_policy=policy_r2)
+        self.assertFalse(sel_wrong_route['available'])
+        self.assertEqual(sel_wrong_route['completed'], {})
+
+        # 2) Negative: missing adopted_context['policy'] stamps review_policy=None and fails closed.
+        loaded_missing, sel_missing = load_and_select(dict(base_proof), False, None, policy_r2, source_policy=policy_r2)
+        self.assertIsNone(loaded_missing['reviews'][0]['review_policy'])
+        self.assertFalse(sel_missing['available'])
+        self.assertEqual(sel_missing['completed'], {})
+
+        # 3) Multi-hop preservation: proof already carries 'review_policy' -> preserved instead of overwritten.
+        carried_r1 = {**base_proof, 'review_policy': policy_r1}
+        loaded_multi, sel_multi_ok = load_and_select(carried_r1, True, policy_r2, policy_r1, source_policy=policy_r2)
+        self.assertEqual(loaded_multi['reviews'][0]['review_policy'], policy_r1)
+        self.assertTrue(sel_multi_ok['available'])
+        self.assertEqual(sel_multi_ok['completed'], {'U1': u1_clean})
+
+        _, sel_multi_bad = load_and_select(carried_r1, True, policy_r2, policy_r2, source_policy=policy_r2)
+        self.assertFalse(sel_multi_bad['available'])
+        self.assertEqual(sel_multi_bad['completed'], {})
+
     def test_plan_review_recovery_decisions_before_and_after_resume_stage(self):
         import stage_blockers as sb
 

@@ -73,6 +73,20 @@ def _run_verify_with_diagnostics(d, paths, *, stage, module, base, raw_receipt=N
         raise ValueError(sb.format_blocker_error(rec, d.file_for('stage-blocker'), prefix=prefix)) from exc
 
 
+def _deferred_recheck_paths(d, scope):
+    adoption = d.adoption_state() if hasattr(d, 'adoption_state') else None
+    if not isinstance(adoption, dict):
+        return set()
+    paths = set()
+    for pending in adoption.get('recheck') or ():
+        if isinstance(pending, dict) and pending.get('deferred_for') == scope:
+            entry_paths = set(pending.get('paths') or ())
+            _require(entry_paths and not any(d.protected(p) for p in entry_paths),
+                     'invalid adopted module verification scope')
+            paths |= entry_paths
+    return paths
+
+
 def _protected_hits(d, scope, base, rev, paths):
     hits = set(sb.protected_paths_for(d, paths))
     adoption = d.adoption_state() if hasattr(d, 'adoption_state') else None
@@ -161,16 +175,22 @@ def _check_module_commit(d, scope, base, rev, *, stage, raw_receipt, process, ru
         except ValueError as exc:
             prefix = 'reconciliation blocked' if stage == 'modules.impl_reconcile_verified' else 'implementation blocked'
             stop(str(exc), prefix=prefix)
+    try:
+        deferred_paths = _deferred_recheck_paths(d, scope)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        stop(f'cannot load deferred adoption recheck scope: {exc}', 'environment_unavailable')
+    except ValueError as exc:
+        stop(str(exc), 'verification_failed', drop_handoff=True)
     ran = None
     if saved_checks is not None:
         try:
-            expected_checks = ['git diff --check', *map(shlex.join, d.selected_checks(paths))]
+            expected_checks = ['git diff --check', *map(shlex.join, d.selected_checks(paths | deferred_paths))]
         except (OSError, subprocess.CalledProcessError) as exc:
             stop(f'cannot load verification checks: {exc}', 'environment_unavailable')
         if saved_checks == expected_checks:
             ran = saved_checks
     if ran is None and run_checks:
-        verify_paths = paths | recovery_paths if recovery_paths else paths
+        verify_paths = paths | set(recovery_paths) | deferred_paths
         if record_blocker:
             ran = _run_verify_with_diagnostics(
                 d, verify_paths,
@@ -993,10 +1013,11 @@ def fix_candidate(changes):
 
 def verify_candidate(d, changes, candidate, verify_stage, scope, base, before_digest, *, published=None):
     try:
-        paths = d.cumulative() | changes
-    except (OSError, subprocess.CalledProcessError) as exc:
+        paths = d.cumulative() | changes | _deferred_recheck_paths(d, scope)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        category = 'verification_failed' if isinstance(exc, ValueError) else 'environment_unavailable'
         rec = sb.record_stage_blocker(d, stage=verify_stage, module=scope, base=base,
-                                      category='environment_unavailable',
+                                      category=category,
                                       reason=f'cannot collect Git verification paths: {exc}')
         if published is not None:
             published.append(rec)

@@ -1973,7 +1973,8 @@ class AdoptionReplayTest(unittest.TestCase):
         self.assertEqual(d.run_mode(), 'adopt_partition')
         self.assertEqual(ae.verification_route(d), 'checks')
         self.assertEqual(ae.verify(d), 'skip')
-        self.assertTrue(d.file_for('adoption-recheck').exists())
+        self.assertEqual(ctx['recheck'][0].get('deferred_for'), 'U3')
+        self.assertFalse(d.file_for('adoption-recheck').exists())
         self.assertFalse(d.file_for('verified').exists())
         self.assertFalse(d.file_for('impl-verified').exists())
         self.assertEqual(d.modules_route(), 'run')
@@ -2245,3 +2246,577 @@ class AdoptionReplayTest(unittest.TestCase):
         stale = run_inspect({'outcome': 'clean', 'head': rev, 'report': clean_report,
                              'origin_runtime': str(alt_home), 'origin_switched': False})
         self.assertFalse(stale['available'])
+
+    def test_adopt_reviewed_module_after_plan_change_combined_and_negative_cases(self):
+        """Combined acceptance test exercising all 4 plan-change adoption fixes together plus negative cases."""
+        import shutil
+        import workflow_config as wc
+
+        # Configure repo to use compound-engineering template so template comparison is exercised.
+        cfg_path = Path('.execute-plan/config.toml')
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text('template = "compound-engineering"\n', encoding='utf-8')
+        # Give the plan an explicit shared decisions section ahead of unit headings.
+        base_plan_text = (
+            '## Decisions\n\n- **D1. Shared baseline.** Keep defaults.\n\n'
+            + self.plan.read_text(encoding='utf-8')
+        )
+        self.plan.write_text(base_plan_text, encoding='utf-8')
+        # Re-anchor self.base and U2 clean review on top of template config + shared section.
+        u2_base = self.commit('configure template and shared plan section')
+        Path('shared_core.py').write_text('CORE = 1\n')
+        Path('u2_only.py').write_text('U2 = 1\n')
+        u2_verified = self.commit('implement U2 touching shared_core.py')
+        log, _ = wc.plan_journal_paths(self.plan)
+        log.write_text('clean review for U2\n')
+        u2_clean = self.commit('code review (U2): no findings')
+
+        # U3 partial commits overlap U2's file shared_core.py.
+        Path('shared_core.py').write_text('CORE = 2\n')
+        Path('u3_part1.py').write_text('PART = 1\n')
+        u3_c1 = self.commit('U3 part 1 overlapping shared_core.py')
+        Path('shared_core.py').write_text('CORE = 3\n')
+        Path('u3_part2.py').write_text('PART = 2\n')
+        u3_c2 = self.commit('U3 part 2 overlapping shared_core.py')
+
+        # Revised destination plan edits BOTH shared section (D24/D25) AND U3, leaving U2 untouched.
+        revised_plan = (
+            base_plan_text
+            .replace(
+                '- **D1. Shared baseline.** Keep defaults.',
+                '- **D1. Shared baseline.** Keep defaults.\n'
+                '- **D24. Activate new installations only (U3).** Defer existing cutover.\n'
+                '- **D25. U3 operating defaults.** Compare generations every 10s.',
+            )
+            .replace('Three.', 'Three, revised for D24/D25.')
+        )
+        self.plan.write_text(revised_plan, encoding='utf-8')
+        dest = self.commit('revise shared decisions (D24/D25) and U3')
+
+        # Build a pinned source runtime whose templates/compound-engineering.toml differs ONLY in [stages].implement.
+        src_runtime = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shutil.copytree(d.HOME / 'assets', src_runtime / 'assets')
+        shutil.copytree(d.HOME / 'templates', src_runtime / 'templates')
+        src_tpl = src_runtime / 'templates' / 'compound-engineering.toml'
+        orig_tpl_text = src_tpl.read_text(encoding='utf-8')
+        impl_needle = ' (for Rust inline #[cfg(test)]/#[test] in non-test-named source files, cite <path.rs>::<test_symbol>)'
+        self.assertIn(impl_needle, orig_tpl_text)
+        src_tpl.write_text(orig_tpl_text.replace(impl_needle, ''), encoding='utf-8')
+
+        # Pin switched route into source runtime workflow YAML and write valid switch record/claim/proof under gitdir.
+        route_spec = {'provider': 'pi', 'model': 'yandata-claude/claude-opus-5-5', 'effort': 'medium'}
+        src_wf = src_runtime / 'assets' / wc.WORKFLOW_SUBPATH
+        src_wf.write_text(wc.render_workflow_route(src_wf.read_text(encoding='utf-8'), route_spec), encoding='utf-8')
+
+        switch_id = 'a1b2c3d4e5f6a1b2c3d4e5f6'
+        src_run_id = '11111111-1111-4111-8111-111111111111'
+        gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+        sw_dir = gitdir / 'execute-plan-switches' / switch_id
+        sw_dir.mkdir(parents=True, exist_ok=True)
+        peer_elig = {'require_independent_peer': False, 'independent': True, 'coincides_with_primary': False}
+        (sw_dir / 'record.json').write_text(json.dumps({
+            'switch_id': switch_id, 'resolved_route': {**route_spec, 'adapter_source': 'archon-provider:pi'},
+            'peer_eligibility': peer_elig,
+        }))
+        (sw_dir / 'claimed-run.json').write_text(json.dumps({
+            'run_id': src_run_id, 'workspace': str(Path.cwd().resolve()),
+        }))
+        proof_path = sw_dir / 'proof.json'
+        valid_proof = {'child_run_id': src_run_id, 'verified': True, 'observed_route': dict(route_spec)}
+        proof_path.write_text(json.dumps(valid_proof))
+
+        part = dict(reviewed_sha=u2_base, partition_sha=u2_base, modules=self.groups)
+        skip = {u: dict(status='skipped_by_human', jump_commit=u2_base, from_head=u2_base,
+                        authorization={'authorized_by': 'human', 'executed_by': 'human', 'reason': 'known'})
+                for u in ('U1', 'U5')}
+        u2_ver = dict(scope='U2', base=u2_base, sha=u2_verified, driver=['git diff --check'])
+        u2_patch_sha = ledger.patch_summary(d, u2_base, u2_verified, ledger.journal_paths(self.plan))['sha256']
+        receipt = {
+            'status': 'blocked',
+            'verification': 'Done: u3_part1.py and u3_part2.py. To-do: u3_part3.py.',
+            'done': ['Implemented u3_part1.py and u3_part2.py'],
+            'todo': ['Finish U3 per D24/D25'],
+            'blocker_category': 'human_decision_required',
+            'blocker_reason': 'Need cutover decision',
+            'decision_questions': ['Activate new installations only?'],
+            'unblock_condition': 'Answer D24',
+            'verification_evidence': [],
+            'resume_note': 'Activate new installations only',
+        }
+        sw_artifact = {
+            'switch_id': switch_id,
+            'resolved_route': {**route_spec, 'adapter_source': 'archon-provider:pi'},
+            'peer_eligibility': peer_elig,
+        }
+
+        def make_source(*, runtime_path=src_runtime, with_switch=True, blocked='human_decision_required'):
+            return dict(
+                id=src_run_id, version='0.11.2', head=u3_c2, rev=u2_base,
+                binding={'head': u3_c2, 'artifacts': {'execute-plan-run.json': 'aa'}},
+                gitdir=str(gitdir), runtime=str(runtime_path),
+                plan_result=dict(head=u2_base, outcome='accepted_by_human'),
+                partition=part,
+                completed={'U2': u2_clean},
+                skipped=skip,
+                scope={'scope': 'U3', 'base': u2_clean},
+                artifacts={'switch': sw_artifact} if with_switch else {},
+                lineage={
+                    '_kind': 'switch', 'switch_id': switch_id,
+                    'resolved_route': sw_artifact['resolved_route'],
+                    'peer_eligibility': peer_elig,
+                } if with_switch else None,
+                reviews=[dict(
+                    scope='U2', outcome='clean', round=1, base=u2_base, reviewed=u2_verified, commit=u2_clean,
+                    patch_sha256=u2_patch_sha, verification=u2_ver,
+                    report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+                )],
+                partial_implementation=dict(scope='U3', base=u2_clean, head=u3_c2, receipt=receipt),
+                human_decision_blocker=dict(
+                    category='human_decision_required', stage='modules.implement', module='U3',
+                    reason='Need cutover decision', questions=['Activate new installations only?'],
+                ),
+                resumed_blocker=None,
+                blocked=blocked,
+            )
+
+        def fake_preflight(route, stages):
+            return {
+                'passed': True,
+                'resolved': {**route, 'adapter_source': f"archon-provider:{route['provider']}"},
+                'actionable_instructions': [],
+            }
+
+        auth = {'authorized_by': 'human', 'executed_by': 'agent',
+                'reason': 'Keep clean U2 across D24/D25 and resume U3', 'execution': 'on-behalf'}
+        sel = dict(sources=[src_run_id], plan=str(self.plan), rev=None, to='U3:implement', run=None, route=None)
+
+        # 1) Combined positive preview: all 4 conditions simultaneously.
+        with (patch('adoption_sources.load_source', return_value=make_source()),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            preview = adoption.inspect(d, sel, {})
+            self.assertTrue(preview['available'])
+            self.assertIsNone(preview['token'])
+            self.assertEqual(preview['next_stage'], 'U3:implement')
+            self.assertEqual(preview['completed'], {'U2': u2_clean})
+            self.assertEqual([r['scope'] for r in preview['recheck']], ['U2'])
+            self.assertEqual(preview['recheck'][0].get('deferred_for'), 'U3')
+            self.assertEqual(preview['active']['scope'], 'U3')
+            self.assertEqual(preview['active']['base'], u2_clean)
+            self.assertEqual(preview['active']['first_stage'], 'implement')
+            self.assertEqual([c['sha'] for c in preview['active']['unreviewed_commits']], [u3_c1, u3_c2])
+            self.assertIn('completed_plan_requirements_changed', preview['authorization_reasons'])
+            self.assertEqual(len(preview['shared_plan_diffs']), 1)
+            self.assertEqual(preview['shared_plan_diffs'][0]['scope'], 'U2')
+            self.assertIn('+- **D24. Activate new installations only',
+                          preview['shared_plan_diffs'][0]['diff'])
+
+            authed = adoption.inspect(d, sel, auth)
+            self.assertTrue(authed['available'])
+            self.assertIsNotNone(authed['token'])
+
+        # 2) approve --adopt on that token starts at U3:implement, and first review patch includes partial commits.
+        adopt_id = 'fedcba987654fedcba987654'
+        run_id = '55555555-5555-4555-8555-555555555555'
+        artifacts = gitdir / run_id
+        artifacts.mkdir(exist_ok=True)
+        saved_branch = d.git('branch', '--show-current')
+        adopt_branch = d.branch(self.plan, dest) + '-' + adopt_id
+        d.git('switch', '-qc', adopt_branch)
+        try:
+            record = dict(id=adopt_id, context={**authed, 'source_runs': []}, authorization=auth,
+                          digest='fixture-digest', branch=adopt_branch, plan=str(self.plan),
+                          rev=dest, gitdir=str(gitdir))
+            with (patch.dict(os.environ, {
+                    'ARTIFACTS_DIR': str(artifacts), 'INPUTS_REV': dest, 'INPUTS_PLAN': str(self.plan),
+                    'INPUTS_HOME': str(d.HOME), 'INPUTS_ADOPTION': adopt_id, 'WORKFLOW_RUN_ID': run_id,
+                  }),
+                  patch('adoption_launch.read_record', return_value=record),
+                  patch('adoption_launch.claim_intake')):
+                self.assertEqual(d.init(), str(self.plan))
+                self.assertEqual(d.run_mode(), 'adopt_partition')
+                self.assertEqual(ae.verify(d), 'skip')
+                self.assertFalse(d.file_for('adoption-recheck').exists())
+                selected_scope = d.select()
+                self.assertEqual(selected_scope['scope'], 'U3')
+                self.assertEqual(selected_scope['base'], u2_clean)
+                # Land remaining U3 commit and verify first review patch covers u3_c1, u3_c2, and u3_c3.
+                Path('u3_part3.py').write_text('PART = 3\n')
+                u3_c3 = self.commit('U3 part 3 after adopt')
+                patch_info = ledger.patch_summary(d, selected_scope['base'], u3_c3, adoption.review_exclusions(d))
+                self.assertIn('shared_core.py', patch_info['paths'])
+                self.assertIn('u3_part1.py', patch_info['paths'])
+                self.assertIn('u3_part2.py', patch_info['paths'])
+                self.assertIn('u3_part3.py', patch_info['paths'])
+                raw_diff = ledger.patch_bytes(selected_scope['base'], u3_c3, adoption.review_exclusions(d)).decode()
+                self.assertIn('+CORE = 3', raw_diff)
+                self.assertIn('+PART = 1', raw_diff)
+                self.assertIn('+PART = 2', raw_diff)
+                self.assertIn('+PART = 3', raw_diff)
+        finally:
+            d.git('switch', '-q', saved_branch)
+            d.git('branch', '-qD', adopt_branch)
+
+        # 3) Negative: template differing in [stages].code_review text is refused.
+        bad_tpl_runtime = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shutil.copytree(src_runtime / 'assets', bad_tpl_runtime / 'assets')
+        shutil.copytree(src_runtime / 'templates', bad_tpl_runtime / 'templates')
+        bad_tpl = bad_tpl_runtime / 'templates' / 'compound-engineering.toml'
+        bad_tpl.write_text(
+            bad_tpl.read_text(encoding='utf-8').replace(
+                'Load the actual ce-code-review SKILL.md',
+                'Load a modified ce-code-review SKILL.md',
+            ),
+            encoding='utf-8',
+        )
+        with (patch('adoption_sources.load_source', return_value=make_source(runtime_path=bad_tpl_runtime)),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            bad_tpl_preview = adoption.inspect(d, sel, auth)
+            self.assertFalse(bad_tpl_preview['available'])
+            self.assertEqual(bad_tpl_preview['completed'], {})
+
+        # 4) Negative: different switched route is refused.
+        diff_route_sel = {**sel, 'route': {'provider': 'claude', 'model': 'claude-opus-5-6', 'effort': 'high'}}
+        with (patch('adoption_sources.load_source', return_value=make_source()),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            diff_route_preview = adoption.inspect(d, diff_route_sel, auth)
+            self.assertFalse(diff_route_preview['available'])
+            self.assertEqual(diff_route_preview['completed'], {})
+
+        # 5) Negative: unproven switched route (proof verified=False and refresh fails) is refused even with explicit route.
+        proof_path.write_text(json.dumps({'child_run_id': src_run_id, 'verified': False, 'observed_route': {}}))
+        explicit_same_sel = {**sel, 'route': dict(route_spec)}
+        with (patch('adoption_sources.load_source', return_value=make_source()),
+              patch('linked_run._refresh_route_proof', side_effect=ValueError('unproven route')),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            unproven_preview = adoption.inspect(d, explicit_same_sel, auth)
+            self.assertFalse(unproven_preview['available'])
+            self.assertEqual(unproven_preview['completed'], {})
+        proof_path.write_text(json.dumps(valid_proof))
+
+        # 6) Negative: earlier module's own unit text changed -> refused.
+        self.plan.write_text(revised_plan.replace('Two.', 'Two, own unit text changed.'), encoding='utf-8')
+        own_changed = self.commit('edit U2 own unit text')
+        with (patch('adoption_sources.load_source', return_value=make_source()),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            own_preview = adoption.inspect(d, sel, auth)
+            self.assertFalse(own_preview['available'])
+            self.assertEqual(own_preview['completed'], {})
+        d.git('reset', '--hard', '-q', dest)
+
+        # 7) Negative: extra unattributed commit on a shared file -> refused.
+        Path('shared_core.py').write_text('CORE = 99\n')
+        self.commit('extra unattributed commit on shared_core.py')
+        with (patch('adoption_sources.load_source', return_value=make_source()),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            extra_preview = adoption.inspect(d, sel, auth)
+            self.assertFalse(extra_preview['available'])
+            self.assertEqual(extra_preview['completed'], {})
+        d.git('reset', '--hard', '-q', dest)
+
+        # 8) Negative: safety blocker on source stays refused even with revised plan.
+        with (patch('adoption_sources.load_source', return_value=make_source(blocked='safety_refusal')),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            with self.assertRaisesRegex(ValueError, 'blocked: safety_refusal'):
+                adoption.inspect(d, sel, auth)
+
+        # 9) Positive + negative: strict require_independent_peer=True on switched source enforces external_review independence.
+        strict_peer = {**peer_elig, 'require_independent_peer': True}
+        indep_ext = {'status': 'completed', 'provider': 'codex', 'route': 'codex', 'usable_receipt': True}
+        same_ext = {'status': 'completed', 'provider': 'anthropic', 'route': 'claude', 'usable_receipt': True}
+        for ext, expected_ok in ((indep_ext, True), (same_ext, False), (None, False)):
+            strict_src = make_source()
+            strict_src['artifacts']['switch'] = {**sw_artifact, 'peer_eligibility': strict_peer}
+            strict_src['lineage'] = {**strict_src['lineage'], 'peer_eligibility': strict_peer}
+            if ext is not None:
+                strict_src['reviews'][0]['report'] = {**strict_src['reviews'][0]['report'], 'external_review': ext}
+            with (patch('adoption_sources.load_source', return_value=strict_src),
+                  patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+                res = adoption.inspect(d, sel, auth)
+                self.assertEqual(res['available'], expected_ok, f'ext={ext}')
+                if expected_ok:
+                    self.assertEqual(res['completed'], {'U2': u2_clean})
+                else:
+                    self.assertEqual(res['completed'], {})
+
+        # 10) Positive + negative: inherited-switch continuation source (no artifacts['switch']) proves/refuses route & peer.
+        def make_cont_src(*, peer_cfg=peer_elig, ext=None):
+            cs = make_source(with_switch=False)
+            cs['lineage'] = {
+                '_kind': 'continuation',
+                'inherited_route_lineage': {'switch_id': switch_id},
+                'inherited_peer_eligibility': peer_cfg,
+            }
+            if ext is not None:
+                cs['reviews'][0]['report'] = {**cs['reviews'][0]['report'], 'external_review': ext}
+            return cs
+
+        with (patch('adoption_sources.load_source', return_value=make_cont_src()),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            cont_ok = adoption.inspect(d, sel, auth)
+            self.assertTrue(cont_ok['available'])
+            self.assertEqual(cont_ok['completed'], {'U2': u2_clean})
+
+        # 10a) Negative: unproven inherited-switch route fails closed even under explicit_same_sel.
+        proof_path.write_text(json.dumps({'child_run_id': src_run_id, 'verified': False, 'observed_route': {}}))
+        with (patch('adoption_sources.load_source', return_value=make_cont_src()),
+              patch('linked_run._refresh_route_proof', side_effect=ValueError('unproven inherited switch')),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            cont_unproven = adoption.inspect(d, explicit_same_sel, auth)
+            self.assertFalse(cont_unproven['available'])
+            self.assertEqual(cont_unproven['completed'], {})
+        proof_path.write_text(json.dumps(valid_proof))
+
+        # 10b) Negative + positive: strict inherited_peer_eligibility refuses missing/same-family ext and accepts indep_ext.
+        for ext, expected_ok in ((None, False), (same_ext, False), (indep_ext, True)):
+            with (patch('adoption_sources.load_source', return_value=make_cont_src(peer_cfg=strict_peer, ext=ext)),
+                  patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+                cont_peer = adoption.inspect(d, sel, auth)
+                self.assertEqual(cont_peer['available'], expected_ok, f'cont ext={ext}')
+                self.assertEqual(cont_peer['completed'], {'U2': u2_clean} if expected_ok else {})
+
+        # 11) Negative: switch artifact resolved_route disagreeing with proven route fails closed.
+        mismatch_src = make_source()
+        mismatch_src['artifacts']['switch'] = {
+            **sw_artifact,
+            'resolved_route': {'provider': 'claude', 'model': 'claude-opus-5-6', 'effort': 'high'},
+        }
+        with (patch('adoption_sources.load_source', return_value=mismatch_src),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            mismatch_res = adoption.inspect(d, sel, auth)
+            self.assertFalse(mismatch_res['available'])
+            self.assertEqual(mismatch_res['completed'], {})
+
+        # 12) Positive + negative: pre-upgrade carried review_policy with legacy raw SHA-256 template hash.
+        import hashlib
+        base_dest_policy = adoption.pinned_policy(d, d.HOME, dest)
+        legacy_base = {
+            **base_dest_policy,
+            'route': dict(route_spec),
+            'peer': {'require_independent_peer': False, 'adoption_bound': True},
+        }
+        src_tpl_raw_sha = hashlib.sha256(src_tpl.read_bytes()).hexdigest()
+        dest_tpl_raw_sha = hashlib.sha256((d.HOME / 'templates' / 'compound-engineering.toml').read_bytes()).hexdigest()
+        bad_tpl_raw_sha = hashlib.sha256(bad_tpl.read_bytes()).hexdigest()
+
+        # 12a) Positive: legacy hash matches src_runtime (differs only in implement text) -> normalized and accepted.
+        leg_src_ok = make_source()
+        leg_src_ok['reviews'][0]['review_policy'] = {
+            **legacy_base, 'artifacts': {'templates/compound-engineering.toml': src_tpl_raw_sha},
+        }
+        with (patch('adoption_sources.load_source', return_value=leg_src_ok),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            leg_res = adoption.inspect(d, sel, auth)
+            self.assertTrue(leg_res['available'])
+            self.assertEqual(leg_res['completed'], {'U2': u2_clean})
+
+        # 12b) Positive: legacy hash matches destination runtime bytes (byte-identical template) -> normalized and accepted.
+        leg_dest_ok = make_source(runtime_path=bad_tpl_runtime)
+        leg_dest_ok['reviews'][0]['review_policy'] = {
+            **legacy_base, 'artifacts': {'templates/compound-engineering.toml': dest_tpl_raw_sha},
+        }
+        with (patch('adoption_sources.load_source', return_value=leg_dest_ok),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            leg_dest_res = adoption.inspect(d, sel, auth)
+            self.assertTrue(leg_dest_res['available'])
+            self.assertEqual(leg_dest_res['completed'], {'U2': u2_clean})
+
+        # 12c) Negative: legacy hash matches template with changed code_review text -> refused after normalization.
+        leg_bad_review = make_source(runtime_path=bad_tpl_runtime)
+        leg_bad_review['reviews'][0]['review_policy'] = {
+            **legacy_base, 'artifacts': {'templates/compound-engineering.toml': bad_tpl_raw_sha},
+        }
+        with (patch('adoption_sources.load_source', return_value=leg_bad_review),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            leg_bad_res = adoption.inspect(d, sel, auth)
+            self.assertFalse(leg_bad_res['available'])
+            self.assertEqual(leg_bad_res['completed'], {})
+
+        # 12d) Negative: legacy hash matches neither source nor destination runtime -> fails closed.
+        leg_unknown = make_source()
+        leg_unknown['reviews'][0]['review_policy'] = {
+            **legacy_base, 'artifacts': {'templates/compound-engineering.toml': '0' * 64},
+        }
+        with (patch('adoption_sources.load_source', return_value=leg_unknown),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            leg_unk_res = adoption.inspect(d, sel, auth)
+            self.assertFalse(leg_unk_res['available'])
+            self.assertEqual(leg_unk_res['completed'], {})
+
+        # 12e) Negative: legacy hash matches template but route differs -> still refused.
+        leg_diff_route = make_source()
+        leg_diff_route['reviews'][0]['review_policy'] = {
+            **legacy_base,
+            'route': {'provider': 'claude', 'model': 'claude-opus-5-6', 'effort': 'high'},
+            'artifacts': {'templates/compound-engineering.toml': src_tpl_raw_sha},
+        }
+        with (patch('adoption_sources.load_source', return_value=leg_diff_route),
+              patch('provider_preflight.preflight_route', side_effect=fake_preflight)):
+            leg_route_res = adoption.inspect(d, sel, auth)
+            self.assertFalse(leg_route_res['available'])
+            self.assertEqual(leg_route_res['completed'], {})
+
+    def test_overlapping_partial_work_defers_recheck_to_next_module_verification(self):
+        import subprocess
+        import stage_gates as stg
+        import workflow_config as wc
+
+        Path('.execute-plan').mkdir(exist_ok=True)
+        Path('.execute-plan/config.toml').write_text(
+            '[[verify]]\n'
+            'paths = ["u1_only.py"]\n'
+            'run = ["python3", "-B", "-c", "import shared_core; assert shared_core.CORE == 4, \'u1-check\'"]\n'
+            '[[verify]]\n'
+            'paths = ["u2_only.py"]\n'
+            'run = ["python3", "-B", "-c", "import shared_core; assert shared_core.CORE == 4, \'u2-check\'"]\n',
+            encoding='utf-8',
+        )
+        self.plan.write_text(
+            '## Decisions\n\n- D1: initial\n\n### U1. First\nOne.\n### U2. Second\nTwo.\n### U3. Third\nThree.\n### U5. Fifth\nFive.\n',
+            encoding='utf-8',
+        )
+        u1_base = self.commit('initial plan and U1/U2 check rules')
+
+        # U1 (non-overlapping with U2/U3) creates only u1_only.py and gets a clean review.
+        Path('u1_only.py').write_text('U1 = 1\n')
+        u1_verified = self.commit('implement U1')
+        code_log, _ = wc.plan_journal_paths(self.plan)
+        code_log.write_text('clean U1 review\n')
+        u1_clean = self.commit('code review (U1): no findings')
+
+        # U2 (overlapping with U3) creates u2_only.py and shared_core.py (CORE == 4 passes).
+        Path('u2_only.py').write_text('U2 = 1\n')
+        Path('shared_core.py').write_text('CORE = 4\n')
+        u2_verified = self.commit('implement U2')
+        code_log.write_text(code_log.read_text() + 'clean U2 review\n')
+        u2_clean = self.commit('code review (U2): no findings')
+
+        # U3 partial commit temporarily breaks shared_core.CORE (3 != 4) without touching u1_only.py or u2_only.py.
+        Path('shared_core.py').write_text('CORE = 3\n')
+        Path('u3_part1.py').write_text('PART = 1\n')
+        u3_c1 = self.commit('U3 partial overlapping edit breaking U1/U2 checks temporarily')
+
+        # Plan revised in shared section + U3.
+        self.plan.write_text(
+            '## Decisions\n\n- D1: initial\n- D24: new shared rule\n\n### U1. First\nOne.\n### U2. Second\nTwo.\n### U3. Third\nThree revised.\n### U5. Fifth\nFive.\n',
+            encoding='utf-8',
+        )
+        dest = self.commit('revise shared section and U3')
+
+        part = dict(reviewed_sha=u1_base, partition_sha=u1_base, modules=self.groups)
+        skip = {'U5': dict(status='skipped_by_human', jump_commit=u1_clean, from_head=u1_clean,
+                           authorization={'authorized_by': 'human', 'executed_by': 'human', 'reason': 'known'})}
+        u1_ver = dict(scope='U1', base=u1_base, sha=u1_verified, driver=['git diff --check'])
+        u2_ver = dict(scope='U2', base=u1_clean, sha=u2_verified, driver=['git diff --check'])
+        u1_patch_sha = ledger.patch_summary(d, u1_base, u1_verified, ledger.journal_paths(self.plan))['sha256']
+        u2_patch_sha = ledger.patch_summary(d, u1_clean, u2_verified, ledger.journal_paths(self.plan))['sha256']
+        src_run_id = '33333333-3333-4333-8333-333333333333'
+        source = dict(
+            id=src_run_id, version='0.11.3', head=u3_c1, rev=u1_base,
+            review_policy=adoption.pinned_policy(d, d.HOME, u1_base),
+            plan_result=dict(head=u1_base, outcome='accepted_by_human'),
+            partition=part, completed={'U1': u1_clean, 'U2': u2_clean}, skipped=skip,
+            scope={'scope': 'U3', 'base': u2_clean}, artifacts={},
+            reviews=[
+                dict(
+                    scope='U1', outcome='clean', round=1, base=u1_base, reviewed=u1_verified, commit=u1_clean,
+                    patch_sha256=u1_patch_sha, verification=u1_ver,
+                    report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+                ),
+                dict(
+                    scope='U2', outcome='clean', round=1, base=u1_clean, reviewed=u2_verified, commit=u2_clean,
+                    patch_sha256=u2_patch_sha, verification=u2_ver,
+                    report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+                ),
+            ],
+            partial_implementation=dict(scope='U3', base=u2_clean, head=u3_c1, receipt={
+                'status': 'blocked', 'verification': 'Partial U3', 'done': ['part1'], 'todo': ['restore CORE=4'],
+                'blocker_category': 'human_decision_required', 'blocker_reason': 'Need D24',
+                'decision_questions': ['Q?'], 'unblock_condition': 'Answer', 'verification_evidence': [],
+            }),
+            blocked='human_decision_required',
+        )
+        # Positive: BOTH non-overlapping U1 and overlapping U2 are deferred for U3 when active resumes at implement.
+        ctx = ledger.select_prefix(d, self.plan, dest, [source], 'U3:implement',
+                                   policy=adoption.pinned_policy(d, d.HOME, dest))
+        self.assertTrue(ctx['available'])
+        self.assertEqual(ctx['recheck'], [
+            {'scope': 'U1', 'base': u1_base, 'paths': ['u1_only.py'], 'deferred_for': 'U3'},
+            {'scope': 'U2', 'base': u1_clean, 'paths': ['shared_core.py', 'u2_only.py'], 'deferred_for': 'U3'},
+        ])
+        ctx.update(plan=str(self.plan), rev=dest, source_runs=[], linked=None)
+
+        run_id = '44444444-4444-4444-8444-444444444444'
+        adopt_id = '112233445566112233445566'
+        gitdir = Path(d.git('rev-parse', '--absolute-git-dir')).resolve()
+        artifacts = gitdir / run_id
+        artifacts.mkdir(exist_ok=True)
+        auth = {'authorized_by': 'human', 'executed_by': 'agent', 'reason': 'Adopt overlapping U3', 'execution': 'on-behalf'}
+        record = dict(id=adopt_id, context=ctx, authorization=auth)
+        self.enterContext(patch.dict(os.environ, {
+            'ARTIFACTS_DIR': str(artifacts), 'INPUTS_REV': dest, 'INPUTS_PLAN': str(self.plan),
+            'INPUTS_HOME': str(d.HOME), 'INPUTS_ADOPTION': adopt_id, 'WORKFLOW_RUN_ID': run_id,
+        }))
+        d.git('switch', '-qc', d.branch(self.plan, dest) + '-' + adopt_id)
+        self.enterContext(patch('adoption_launch.read_record', return_value=record))
+        self.enterContext(patch('adoption_launch.claim_intake'))
+
+        # Startup does NOT fail on the half-finished partial tree (CORE == 3) for either U1 or U2,
+        # and writes no stale adoption-recheck.
+        self.assertEqual(d.init(), str(self.plan))
+        self.assertEqual(ae.verify(d), 'skip')
+        self.assertFalse(d.file_for('adoption-recheck').exists())
+        selected_scope = d.select()
+        self.assertEqual((selected_scope['scope'], selected_scope['base']), ('U3', u2_clean))
+
+        # Negative: U3 commits u3_part2.py while shared_core.CORE is still 3 -> deferred U1/U2 checks fail verification
+        # even though U3 never touched u1_only.py or u2_only.py!
+        Path('u3_part2.py').write_text('PART = 2\n')
+        broken_head = self.commit('U3 commit still leaving CORE broken')
+        with self.assertRaisesRegex(ValueError, 'verification command failed'):
+            stg.verify_module_commit(
+                d, 'U3', u2_clean, broken_head, skills=[], reported_verification='broken', resolution='verified',
+                raw_receipt={'status': 'complete', 'verification': 'broken'},
+            )
+        # Negative: stale saved_checks omitting deferred checks cannot bypass rerunning d.verify.
+        with self.assertRaisesRegex(ValueError, 'verification command failed'):
+            stg._check_module_commit(
+                d, 'U3', u2_clean, broken_head, stage='modules.verified',
+                raw_receipt={'status': 'complete', 'verification': 'broken'},
+                process=None, saved_checks=['git diff --check'],
+            )
+
+        # Positive: U3 finishes and restores shared_core.CORE = 4 -> verification passes and runs BOTH U1 & U2 checks.
+        Path('shared_core.py').write_text('CORE = 4\n')
+        fixed_head = self.commit('U3 finishes and restores CORE == 4')
+        ran = stg.verify_module_commit(
+            d, 'U3', u2_clean, fixed_head, skills=[], reported_verification='ok', resolution='verified',
+            raw_receipt={'status': 'complete', 'verification': 'ok'},
+        )
+        self.assertTrue(any('u1-check' in cmd for cmd in ran), ran)
+        self.assertTrue(any('u2-check' in cmd for cmd in ran), ran)
+
+        # Positive + negative: fix_code verify_candidate also enforces deferred checks on U3 fix candidates
+        # (including when read from adoption-baseline after a provider switch).
+        adoption_doc = d.load('adoption')
+        d.file_for('adoption').unlink()
+        d.store('adoption-baseline', adoption_doc)
+        Path('u3_part2.py').write_text('PART = 22\n')
+        ok_cand = stg.fix_candidate({'u3_part2.py'})
+        cand_ran = stg.verify_candidate(d, {'u3_part2.py'}, ok_cand, 'modules.fix_code', 'U3', u2_clean, None)
+        self.assertTrue(any('u1-check' in cmd for cmd in cand_ran), cand_ran)
+        self.assertTrue(any('u2-check' in cmd for cmd in cand_ran), cand_ran)
+        Path('shared_core.py').write_text('CORE = 9\n')
+        bad_cand = stg.fix_candidate({'shared_core.py'})
+        with self.assertRaises(subprocess.CalledProcessError):
+            stg.verify_candidate(d, {'shared_core.py'}, bad_cand, 'modules.fix_code', 'U3', u2_clean, None)
+        d.git('checkout', '--', 'u3_part2.py', 'shared_core.py')
+
+        # Paired control: immediate (non-deferred) recheck entry still runs at startup and writes adoption-recheck.
+        immediate_marker = {
+            **adoption_doc,
+            'audit': fixed_head,
+            'recheck': [{'scope': 'U1', 'base': u1_base, 'paths': ['u1_only.py']}],
+        }
+        ae._recheck_completed(d, immediate_marker)
+        self.assertTrue(d.file_for('adoption-recheck').exists())
+        self.assertIn('U1', d.load('adoption-recheck')['checks'])

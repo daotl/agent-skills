@@ -33,12 +33,13 @@ def _verify_scope(d, marker, active):
 
 
 def _recheck_completed(d, marker):
-    if not marker.get('recheck') or d.file_for('adoption-recheck').exists():
+    immediate = [pending for pending in (marker.get('recheck') or []) if not pending.get('deferred_for')]
+    if not immediate or d.file_for('adoption-recheck').exists():
         return
     require(d.head() == marker['audit'] and not d.dirty(), 'adoption recheck checkout changed')
     plan = Path(d.load('plan'))
     checked = {}
-    for pending in marker['recheck']:
+    for pending in immediate:
         paths = set(pending['paths'])
         require(paths and not any(d.protected(p) for p in paths), 'invalid adopted module verification scope')
         checked[pending['scope']] = d.verify(paths, base=pending['base'],
