@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 
 from acceptance_cli import (GIT_OVERRIDES, REV_RE, actors, archon, decision_options, require,
                             resolve_run, validate_run_uuid)
@@ -24,6 +25,102 @@ import workflow_config as wc
 RECORD = 'execute-plan-adoption.json'
 
 
+def _template_review_policy(path):
+    """Hash only template parts that affect review stages (adapters and stage instructions)."""
+    raw = path.read_bytes()
+    try:
+        data = tomllib.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return hashlib.sha256(raw).hexdigest()
+    if not isinstance(data, dict):
+        return hashlib.sha256(raw).hexdigest()
+    adapters = data.get('adapters') if isinstance(data.get('adapters'), dict) else {}
+    stages = data.get('stages') if isinstance(data.get('stages'), dict) else {}
+    extra = {k: v for k, v in data.items() if k not in ('adapters', 'stages')}
+    out = {}
+    for stage in ('plan_review', 'code_review'):
+        slice_doc = {
+            'adapter': adapters.get(stage),
+            'stage': stages.get(stage),
+        }
+        if extra:
+            slice_doc['extra'] = extra
+        out[stage] = ledger.digest(slice_doc)
+    return out
+
+
+def _normalize_legacy_policy(policy_doc, homes):
+    """Upgrade pre-split raw template SHA-256 hashes only when an available runtime has the exact bytes."""
+    if not isinstance(policy_doc, dict) or not isinstance(policy_doc.get('artifacts'), dict):
+        return policy_doc
+    artifacts = policy_doc['artifacts']
+    if not any(isinstance(val, str) and re.fullmatch(r'templates/[a-zA-Z0-9_-]+\.toml', name)
+               for name, val in artifacts.items()):
+        return policy_doc
+    updated = dict(artifacts)
+    changed = False
+    for name, val in artifacts.items():
+        if not (isinstance(val, str) and re.fullmatch(r'templates/[a-zA-Z0-9_-]+\.toml', name)):
+            continue
+        for home in homes:
+            if not home:
+                continue
+            try:
+                path = lr.no_symlink_components(Path(home), Path(name))
+            except ValueError:
+                continue
+            if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == val:
+                updated[name] = _template_review_policy(path)
+                changed = True
+                break
+    return {**policy_doc, 'artifacts': updated} if changed else policy_doc
+
+
+def _switched_source_route_and_peer(home, source):
+    """Resolve and verify route + peer policy for a switched (or switch-inheriting) source, or return None."""
+    artifacts = source.get('artifacts') or {}
+    sw = artifacts.get('switch')
+    lineage = source.get('lineage') if isinstance(source.get('lineage'), dict) else None
+    has_switch = (
+        sw is not None
+        or (lineage is not None and (
+            lineage.get('_kind') == 'switch'
+            or bool((lineage.get('inherited_route_lineage') or {}).get('switch_id'))
+        ))
+    )
+    if not has_switch:
+        return wc.read_pinned_route(Path(home) / 'assets'), {}
+    if sw is not None and not isinstance(sw, dict):
+        return None
+    gitdir = source.get('gitdir')
+    if not gitdir or lineage is None:
+        return None
+    try:
+        proven_route, _ = lr.verified_adoption_route(Path(gitdir), Path(home), lineage)
+        _, inherited_peer, _ = lr.read_inherited_route_context(Path(home), lineage)
+    except (ValueError, KeyError, TypeError, OSError):
+        return None
+    if not (isinstance(proven_route, dict) and proven_route.get('provider') and proven_route.get('model')):
+        return None
+    if isinstance(sw, dict) and isinstance(sw.get('resolved_route'), dict):
+        sw_route = {k: sw['resolved_route'].get(k) for k in _ROUTE_FIELDS}
+        if {k: proven_route.get(k) for k in _ROUTE_FIELDS} != sw_route:
+            return None
+    if isinstance(sw, dict) and sw.get('peer_eligibility') is not None and not isinstance(sw.get('peer_eligibility'), dict):
+        return None
+    peer_elig = (
+        sw.get('peer_eligibility') if isinstance(sw, dict) and isinstance(sw.get('peer_eligibility'), dict)
+        else inherited_peer if isinstance(inherited_peer, dict)
+        else None
+    )
+    route = {k: proven_route.get(k) for k in _ROUTE_FIELDS}
+    peer = {
+        'require_independent_peer': bool((peer_elig or {}).get('require_independent_peer')),
+        'adoption_bound': True,
+    }
+    return route, peer
+
+
 def pinned_policy(d, home, rev, *, source=None):
     """Bind the effective template, review instructions and peer route; the current validator rechecks receipts."""
     cfg = d.committed_config(rev)
@@ -36,17 +133,20 @@ def pinned_policy(d, home, rev, *, source=None):
     for name in files:
         path = lr.no_symlink_components(Path(home), Path(name))
         if path.is_file():
-            records[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+            records[name] = _template_review_policy(path)
     workflow = lr.no_symlink_components(Path(home), Path('assets') / wc.WORKFLOW_SUBPATH)
     text = workflow.read_text(encoding='utf-8')
     rule_text = [line.strip() for line in text.splitlines() if 'Rules of this step: ' in line and
                  ('Review a code change' in line or 'scope file' in line or 'review could not be done' in line)]
-    if source is not None and (source.get('artifacts') or {}).get('switch'):
-        sw = source['artifacts']['switch']
-        if sw.get('peer_eligibility') or sw.get('resolved_route'):
-            return None  # A switched policy is not equivalent to an unswitched dispatch.
+    if source is not None:
+        resolved = _switched_source_route_and_peer(home, source)
+        if resolved is None:
+            return None
+        route, peer = resolved
+    else:
+        route, peer = wc.read_pinned_route(Path(home) / 'assets'), {}
     return dict(config=ledger.digest(cfg), ce_config=ledger.blob(d, rev, d.CE_CONFIG),
-                route=wc.read_pinned_route(Path(home) / 'assets'), peer={},
+                route=route, peer=peer,
                 rules=ledger.digest(rule_text), artifacts=records)
 
 
@@ -234,6 +334,13 @@ def inspect(d, selector, authorization):
                     review['logical_round'] = offset + review['round']
         if src.get('runtime'):
             src['review_policy'] = pinned_policy(d, src['runtime'], src['rev'], source=src)
+        homes = (src.get('runtime'), d.HOME)
+        if src.get('reviews'):
+            src['reviews'] = [
+                ({**review, 'review_policy': _normalize_legacy_policy(review['review_policy'], homes)}
+                 if isinstance(review.get('review_policy'), dict) else review)
+                for review in src['reviews']
+            ]
         pr = src.get('plan_result')
         if isinstance(pr, dict) and 'origin_runtime' in pr:
             pr['review_policy'] = (

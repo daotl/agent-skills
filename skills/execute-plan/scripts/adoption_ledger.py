@@ -1,4 +1,5 @@
 """Read-only compatibility and boundary selection for execute-plan adoption."""
+import difflib
 import hashlib
 import json
 import re
@@ -146,17 +147,33 @@ def _target(raw, scopes):
 _UNSET = object()
 
 
-def _review_policy_ok(d, source, reviewed, head, policy, report, *, source_policy=_UNSET):
+def _policy_comparable(policy_doc, review_stage):
+    out = {k: v for k, v in policy_doc.items() if k != 'peer'}
+    if isinstance(out.get('artifacts'), dict):
+        out['artifacts'] = {
+            name: (val[review_stage] if isinstance(val, dict) and review_stage in val else val)
+            for name, val in out['artifacts'].items()
+        }
+    return out
+
+
+def _review_policy_ok(d, source, reviewed, head, policy, report, *, source_policy=_UNSET,
+                      review_stage='code_review'):
     # Without comparable configuration/route and a current valid report, reuse is unsafe.
     if source_policy is _UNSET:
         source_policy = source.get('review_policy')
     if (source_policy is None or not isinstance(report, dict)
-            or {k:v for k,v in source_policy.items() if k != 'peer'} != {k:v for k,v in policy.items() if k != 'peer'}):
+            or _policy_comparable(source_policy, review_stage) != _policy_comparable(policy, review_stage)):
         return False
     if d.committed_config(reviewed) != d.committed_config(head):
         return False
+    dest_peer = policy.get('peer') if isinstance(policy.get('peer'), dict) else {}
+    src_peer = source_policy.get('peer') if isinstance(source_policy.get('peer'), dict) else {}
+    effective_peer = dict(dest_peer)
+    if src_peer.get('require_independent_peer'):
+        effective_peer['require_independent_peer'] = True
     try:
-        d.validate_report(report, route_context=(policy.get('route'), policy.get('peer') or {}, True))
+        d.validate_report(report, route_context=(policy.get('route'), effective_peer, True))
     except ValueError:
         return False
     return True
@@ -192,10 +209,70 @@ def _source_verification(d, source, scope):
     return None
 
 
+def _own_unit_changed(current, old, scope):
+    _, new_u, _ = current
+    _, old_u, _ = old
+    units = scope.split(',')
+    if any(u not in new_u or u not in old_u for u in units):
+        return _shared_plan_changed(current, old)
+    return any(new_u[u] != old_u[u] for u in units)
+
+
+def _shared_plan_changed(current, old):
+    return current[2] != old[2]
+
+
 def _changes_to_unit(current, old, scope):
-    _, new_u, new_shared = current
-    _, old_u, old_shared = old
-    return new_shared != old_shared or any(new_u.get(u) != old_u.get(u) for u in scope.split(','))
+    return _shared_plan_changed(current, old) or _own_unit_changed(current, old, scope)
+
+
+def _shared_section_text(parts):
+    front, shared = parts[2]
+    return f'{front.rstrip()}\n\n{shared}'.strip() if front else shared
+
+
+def _shared_plan_diff(old_parts, new_parts, *, plan, old_rev, new_rev):
+    lines = list(difflib.unified_diff(
+        _shared_section_text(old_parts).splitlines(),
+        _shared_section_text(new_parts).splitlines(),
+        fromfile=f'{old_rev[:12]}:{plan} (shared)',
+        tofile=f'{new_rev[:12]}:{plan} (shared)',
+        lineterm='',
+    ))
+    return '\n'.join(lines) + ('\n' if lines else '')
+
+
+def _commits_only_next_partial_and_plan(d, plan, source, scope, commit, head):
+    mod_names = names(source['partition'])
+    if scope not in mod_names:
+        return False
+    idx = mod_names.index(scope)
+    if idx + 1 >= len(mod_names):
+        return False
+    partial = source.get('partial_implementation')
+    if not (isinstance(partial, dict) and partial.get('scope') == mod_names[idx + 1]
+            and partial.get('base') == commit):
+        return False
+    partial_head = partial.get('head')
+    if partial_head != source.get('head'):
+        return False
+    if not (ancestor(commit, partial_head) and ancestor(partial_head, head)):
+        return False
+    all_after = d.git('rev-list', f'{commit}..{head}').splitlines()
+    partial_commits = set(d.git('rev-list', f'{commit}..{partial_head}').splitlines())
+    if not partial_commits:
+        return False
+    plan_str = str(plan)
+    for sha in all_after:
+        if sha in partial_commits:
+            continue
+        parents = d.git('rev-list', '--parents', '-n', '1', sha).split()[1:]
+        if len(parents) != 1:
+            return False
+        touched = d.git_paths('diff', '--no-renames', '--name-only', '-z', parents[0], sha)
+        if not touched or touched != {plan_str}:
+            return False
+    return True
 
 
 def _matching_partition(d, plan, current, source):
@@ -213,9 +290,11 @@ def _review_match(d, candidate, current_patch, source, head, policy, exclusions)
         return False
     if candidate.get('base') != current_patch['base']:
         return False
+    review_policy = candidate['review_policy'] if 'review_policy' in candidate else _UNSET
     return (candidate['patch_sha256'] == current_patch['sha256']
             and not d.git_paths('diff', '--no-renames', '--name-only', '-z', loc, head, *pathspec(exclusions))
-            and _review_policy_ok(d, source, loc, head, policy, candidate.get('report')))
+            and _review_policy_ok(d, source, loc, head, policy, candidate.get('report'),
+                                  source_policy=review_policy))
 
 
 def _stage_rank(boundary):
@@ -409,23 +488,32 @@ def _clean_candidates(d, plan, head, scope, resume_base, current, sources, polic
             if (not ancestor(resume_base, base) or not ancestor(commit, head)
                     or not equal_tree(d, resume_base, base, review_exclusions(plan))):
                 continue
-            if _changes_to_unit(current, plan_parts(d, approved_text(d, reviewed, plan)), scope):
+            review_plan = plan_parts(d, approved_text(d, reviewed, plan))
+            if _own_unit_changed(current, review_plan, scope):
                 continue
+            shared_changed = _shared_plan_changed(current, review_plan)
             paths = sorted(d.git_paths('diff', '--no-renames', '--name-only', '-z', base, reviewed,
                                        *pathspec(review_exclusions(plan))))
-            if len(source['partition']['modules']) == 1 and not equal_tree(d, reviewed, head, review_exclusions(plan)):
+            if len(source['partition']['modules']) == 1 and (
+                shared_changed or not equal_tree(d, reviewed, head, review_exclusions(plan))
+            ):
                 continue
-            if not paths or d.git('--literal-pathspecs', 'log', '--format=%H', '--full-history',
-                                  f'{commit}..{head}', '--', *paths):
+            if not paths:
+                continue
+            overlapping = bool(d.git('--literal-pathspecs', 'log', '--format=%H', '--full-history',
+                                     f'{commit}..{head}', '--', *paths))
+            if overlapping and not _commits_only_next_partial_and_plan(d, plan, source, scope, commit, head):
                 continue
             historical_patch = patch_summary(d, base, reviewed, journal_paths(plan))['sha256']
             if (review.get('patch_sha256') != historical_patch
                     and review.get('patch_sha256') != patch_summary(d, base, reviewed, review_exclusions(plan))['sha256']):
                 continue
-            if not _review_policy_ok(d, source, reviewed, head, policy, review.get('report')):
+            review_policy = review['review_policy'] if 'review_policy' in review else _UNSET
+            if not _review_policy_ok(d, source, reviewed, head, policy, review.get('report'),
+                                     source_policy=review_policy):
                 continue
             if cap is None or _stage_allowed('clean', cap):
-                yield source, review
+                yield source, review, shared_changed, review_plan, overlapping
 
 def _skip_candidates(d, plan, head, scope, resume_base, sources):
     for source in sources:
@@ -481,7 +569,8 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
         else:
             plan_policy = source.get('review_policy')
         status = same and (result['outcome'] == 'accepted_by_human' or _review_policy_ok(
-            d, source, approved, head, policy, result.get('report'), source_policy=plan_policy))
+            d, source, approved, head, policy, result.get('report'),
+            source_policy=plan_policy, review_stage='plan_review'))
         label = 'plan:accepted' if result['outcome'] == 'accepted_by_human' else 'plan:clean'
         plan_rows.append(_entry(source, label, 'adoptable' if status else 'stale',
                                 'same_plan' if status else 'plan_or_policy_changed', head=approved,
@@ -562,7 +651,7 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
         ]
         entries = plan_rows + partition_rows
         auth = list(empty['authorization_reasons'])
-        completed, skipped, verified_completed, recheck = {}, {}, {}, []
+        completed, skipped, verified_completed, recheck, shared_plan_diffs = {}, {}, {}, [], []
         groups = [dict(g) for g in part['modules']]
         part_input = plan_parts(d, approved_text(d, part['reviewed_sha'], plan))
         for scope, group in zip(names(part), groups, strict=True):
@@ -579,16 +668,28 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
             eligible_clean = next(_clean_candidates(d, plan, head, scope, resume_base, current,
                                                     peers, policy, scope_cap), None)
             if eligible_clean:
-                src, cr = eligible_clean
+                src, cr, shared_changed, review_plan, overlapping = eligible_clean
                 completed[scope] = cr['commit']
                 resume_base = cr['commit']
                 verified_completed[scope] = cr
-                if not equal_tree(d, cr['reviewed'], head, journal_paths(plan)):
+                if shared_changed:
+                    auth.append('completed_plan_requirements_changed')
+                    shared_plan_diffs.append({
+                        'scope': scope,
+                        'reviewed': cr['reviewed'],
+                        'diff': _shared_plan_diff(review_plan, current, plan=plan,
+                                                  old_rev=cr['reviewed'], new_rev=head),
+                    })
+                if overlapping or not equal_tree(d, cr['reviewed'], head, journal_paths(plan)):
                     patch = patch_summary(d, cr['base'], cr['reviewed'], review_exclusions(plan))
                     recheck.append({'scope': scope, 'base': cr['base'], 'paths': patch['paths']})
                     entries.append(_entry(src, f'{scope}:verify', 'stale', 'verification_input_changed',
                                           head=cr['reviewed'], reearn=f'{scope}:verify'))
-                adopted.append(_entry(src, f'{scope}:clean', 'adoptable', 'unchanged_reviewed_scope', head=cr['reviewed']))
+                adopted.append(_entry(
+                    src, f'{scope}:clean', 'adoptable',
+                    'shared_plan_changed' if shared_changed else 'unchanged_reviewed_scope',
+                    head=cr['reviewed'],
+                ))
                 if scope_cap:
                     entries.append(_entry(src, f"{scope}:review#{cr['round']}", 'adoptable',
                                           'matching_clean_review', head=cr['reviewed']))
@@ -712,12 +813,15 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
         if cap and cap[2] is not None:
             exact_name = f'{cap[0]}:{cap[1]}#{cap[2]}'
             available = bool(available and any(r['boundary'] == exact_name for r in entries))
+        defer_scope = active['scope'] if isinstance(active, dict) and active.get('first_stage') == 'implement' else None
+        resolved_recheck = [{**item, 'deferred_for': defer_scope} for item in recheck] if defer_scope else recheck
         results.append(dict(empty, available=bool(available), entries=entries, adopted=adopted,
                             partition={**part, 'modules': groups, 'source_run': choice['id']},
-                            completed=completed, completed_reviews=verified_completed, recheck=recheck,
+                            completed=completed, completed_reviews=verified_completed, recheck=resolved_recheck,
                             skipped=skipped, active=active,
                             next_stage=next_stage, final_clean=final_clean,
-                            authorization_reasons=sorted(set(auth))))
+                            authorization_reasons=sorted(set(auth)),
+                            **({'shared_plan_diffs': shared_plan_diffs} if shared_plan_diffs else {})))
     if not results:
         return dict(empty, available=False)
     return max(results, key=lambda r: (r['available'], len(r['completed'])+len(r['skipped']), bool(r['active']),
