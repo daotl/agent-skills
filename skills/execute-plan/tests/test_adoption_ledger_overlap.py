@@ -765,3 +765,30 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
         self.assertFalse(overlap.commits_only_next_module_and_plan(
             driver, self.plan, pure_partial_src, 'U2', u2_c, partial_pin,
         ))
+
+        # Positive 5: chained adoption at final:review carries prior final-plan fix review commits across hops
+        # (Run A final_fix -> Run B adopts & stops at audit_b -> Run C adopts Run B without dropping U1/U2/U3).
+        self.assertEqual(ok_final['active']['final_review_commits'], [final_fix])
+        driver.git('checkout', '-q', '-b', 'chained-final-fix-hop', final_fix)
+        log.write_text(log.read_text() + '\n## Adopt prior run progress e1f2a3b4c5d6e1f2a3b4c5d6\n')
+        audit_after_final = self.commit('execute-plan: adopt prior run progress e1f2a3b4c5d6e1f2a3b4c5d6')
+        src_run_b_final = {
+            **src_final, 'head': audit_after_final,
+            'reviews': [clean_u1, clean_u2, clean_u3],
+            'carried_final_review_commits': ok_final['active']['final_review_commits'],
+        }
+        ok_chained_final = ledger.select_prefix(driver, self.plan, audit_after_final, [src_run_b_final], None, policy={})
+        self.assertTrue(ok_chained_final['available'])
+        self.assertEqual(ok_chained_final['completed'], {'U1': u1_c, 'U2': u2_c, 'U3': u3_c})
+        self.assertEqual(ok_chained_final['active']['final_review_commits'], [final_fix])
+
+        # Positive 6: recovery after a failed adoption audit commit on top of verified U3 followed by a (U3) fix commit.
+        driver.git('checkout', '-q', '-b', 'failed-audit-recovery', u3_v)
+        log.write_text(log.read_text() + '\n## Adopt prior run progress f1e2d3c4b5a6f1e2d3c4b5a6\n')
+        self.commit('execute-plan: adopt prior run progress f1e2d3c4b5a6f1e2d3c4b5a6')
+        Path('shared.py').write_text('val = 88\n')
+        recovery_fix = self.commit('fix(core): recover failed adoption check (U3)')
+        ok_recovery = ledger.select_prefix(driver, self.plan, recovery_fix, [src_chain], None, policy={})
+        self.assertTrue(ok_recovery['available'])
+        self.assertEqual(ok_recovery['completed'], {'U1': u1_c, 'U2': u2_c})
+        self.assertEqual(ok_recovery['active']['imports'], [recovery_fix])

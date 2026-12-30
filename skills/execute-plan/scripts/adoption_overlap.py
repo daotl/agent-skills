@@ -85,6 +85,14 @@ def _ex_only_range(d, rev_range, allowed, *, allow_runtime_pin=False):
                            allow_runtime_pin=allow_runtime_pin)
 
 
+def _final_review_commits(source):
+    return {
+        *(r.get('commit') for r in (source.get('reviews') or ())
+          if r.get('scope') == 'final-plan' and r.get('commit')),
+        *(fc for fc in (source.get('carried_final_review_commits') or ()) if isinstance(fc, str)),
+    }
+
+
 def _tail_commits_ok(d, plan, source, rev_range, allowed_scopes):
     journals = journal_paths(plan)
     plan_only = plan_files(plan)
@@ -92,6 +100,9 @@ def _tail_commits_ok(d, plan, source, rev_range, allowed_scopes):
         r.get('commit'): r.get('scope') for r in (source.get('reviews') or [])
         if r.get('scope') in allowed_scopes and r.get('commit')
     }
+    if 'final-plan' in allowed_scopes:
+        for fc in _final_review_commits(source):
+            review_commits.setdefault(fc, 'final-plan')
     skipped_jumps = {
         e.get('jump_commit') for e in (source.get('skipped') or {}).values()
         if isinstance(e, dict) and e.get('jump_commit')
@@ -110,16 +121,21 @@ def _tail_commits_ok(d, plan, source, rev_range, allowed_scopes):
     return _all_commits_ok(d, rev_range, _ok, allow_runtime_pin=True)
 
 
-def _trailing_head_ok(d, source_head, head, plan_only, ex, *, next_scope=None, other_scopes=(),
+def _trailing_head_ok(d, plan, source_head, head, *, next_scope=None, other_scopes=(),
                       allow_runtime_pin=True):
-    if not next_scope:
-        return _ex_only_range(d, f'{source_head}..{head}', plan_only, allow_runtime_pin=allow_runtime_pin)
+    journals = journal_paths(plan)
+    plan_only = plan_files(plan)
+    ex = review_exclusions(plan)
 
     def _ok(_sha, subject, touched):
         if touched <= plan_only:
             return True
-        return (not any(p in ex or d.protected(p) for p in touched)
-                and subject_attributes_scope(subject, next_scope, other_scopes=other_scopes))
+        if touched <= journals and subject.startswith('execute-plan: adopt prior run progress '):
+            return True
+        if next_scope:
+            return (not any(p in ex or d.protected(p) for p in touched)
+                    and subject_attributes_scope(subject, next_scope, other_scopes=other_scopes))
+        return False
 
     return _all_commits_ok(d, f'{source_head}..{head}', _ok, allow_runtime_pin=allow_runtime_pin)
 
@@ -138,12 +154,13 @@ def _proof_hop_ok(d, plan, source, cursor, proof, end_commit, tail_scopes):
     return proof_tip == end_commit or _tail_commits_ok(d, plan, source, f'{proof_tip}..{end_commit}', tail_scopes)
 
 
-def _partial_window_ok(d, source, cursor, head, plan_only, ex, *, next_base, unverified_tail_from=None):
+def _partial_window_ok(d, plan, source, cursor, head, *, next_base, unverified_tail_from=None):
     source_head = source.get('head')
     if not (next_base and source_head
             and ancestor(cursor, next_base) and ancestor(next_base, source_head)
             and ancestor(source_head, head)):
         return False
+    ex = review_exclusions(plan)
     if unverified_tail_from and unverified_tail_from != source_head:
         if not (ancestor(unverified_tail_from, source_head)
                 and _all_commits_ok(d, f'{unverified_tail_from}..{source_head}',
@@ -153,7 +170,7 @@ def _partial_window_ok(d, source, cursor, head, plan_only, ex, *, next_base, unv
         return False
     if not d.git('rev-list', '-n', '1', f'{next_base}..{source_head}'):
         return False
-    return _trailing_head_ok(d, source_head, head, plan_only, ex, allow_runtime_pin=bool(unverified_tail_from))
+    return _trailing_head_ok(d, plan, source_head, head, allow_runtime_pin=bool(unverified_tail_from))
 
 
 def _module_is_clean(source, mod_scope, proof):
@@ -175,8 +192,6 @@ def commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
     skipped = source.get('skipped') or {}
     partial = source.get('partial_implementation')
     remaining = [m for m in mod_names[mod_names.index(scope) + 1:] if m not in skipped]
-    plan_only = plan_files(plan)
-    ex = review_exclusions(plan)
 
     def _has_partial(mod_scope):
         return (isinstance(partial, dict) and partial.get('scope') == mod_scope
@@ -205,29 +220,26 @@ def commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
                 continue
             if not _proof_hop_ok(d, plan, source, cursor, proof, source_head, {next_scope, 'final-plan'}):
                 return False
-            return _trailing_head_ok(d, source_head, head, plan_only, ex)
+            return _trailing_head_ok(d, plan, source_head, head)
 
         other_scopes = other_scope_tokens(source['partition'], next_scope)
         if proof:
             if (_proof_hop_ok(d, plan, source, cursor, proof, source_head, {next_scope})
-                    and _trailing_head_ok(d, source_head, head, plan_only, ex,
+                    and _trailing_head_ok(d, plan, source_head, head,
                                           next_scope=next_scope, other_scopes=other_scopes)):
                 return True
             if not proof.get('final_verified') and partial_ok:
                 return _partial_window_ok(
-                    d, source, cursor, head, plan_only, ex,
+                    d, plan, source, cursor, head,
                     next_base=partial['base'],
                     unverified_tail_from=proof.get('verified') or proof.get('implemented'),
                 )
             return False
-        return _partial_window_ok(d, source, cursor, head, plan_only, ex, next_base=partial['base'])
+        return _partial_window_ok(d, plan, source, cursor, head, next_base=partial['base'])
 
-    final_commits = {
-        r.get('commit') for r in (source.get('reviews') or ())
-        if r.get('scope') == 'final-plan' and r.get('commit')
-    }
+    final_commits = _final_review_commits(source)
     if not any(sha in final_commits for sha, _, _ in _range_commits(d, f'{cursor}..{source_head}')):
         return False
     if not _tail_commits_ok(d, plan, source, f'{cursor}..{source_head}', {'final-plan'}):
         return False
-    return _trailing_head_ok(d, source_head, head, plan_only, ex)
+    return _trailing_head_ok(d, plan, source_head, head)

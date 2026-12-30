@@ -1427,6 +1427,17 @@ def _load_source(run_id, plan, common, call, ancestors=()):
         carried_policy = proof['review_policy'] if 'review_policy' in proof else adopted_context.get('policy')
         carried_clean.add((name, proof['commit']))
         historical.append({**proof, 'review_policy': carried_policy})
+    carried_final_review_commits = []
+    raw_final_commits = adopted_scope.get('final_review_commits')
+    if raw_final_commits is not None:
+        require(isinstance(raw_final_commits, list), 'invalid carried final-plan review commits')
+        for fc in raw_final_commits:
+            _sha(fc)
+            git.ancestor(fc, head)
+            require(git.git('show', '-s', '--format=%s', fc).startswith('code review (final-plan): '),
+                    'carried final-plan review commit has unexpected subject')
+            if fc not in carried_final_review_commits:
+                carried_final_review_commits.append(fc)
     source_base = partition.get('historical_base', git.partition_base(partition)) if partition else None
     contexts = [(p, _decode(n.get('output'))) for p, n in nodes.rows
                 if p and n['node_id'] == 'modules.module' and n['state'] == 'completed']
@@ -1545,6 +1556,7 @@ def _load_source(run_id, plan, common, call, ancestors=()):
                     'artifacts': digests, 'lineage': _json_digest(lineage), 'branch': branch, 'head': head},
                 partition=partition, modules_state=state, completed=completed, skipped=skipped, scope=scope,
                 artifacts=artifacts, lineage=lineage, plan_result=plan_result, sizing=sizing, reviews=reviews,
+                carried_final_review_commits=carried_final_review_commits,
                 implementation=implementation, partial_implementation=partial_implementation,
                 resumed_blocker=resumed_blocker, human_decision_blocker=human_decision, blocked=blocked)
 

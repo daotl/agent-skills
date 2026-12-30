@@ -175,6 +175,47 @@ class JournalCanonicalizeTest(unittest.TestCase):
         loaded = load_with_proof(dict(base_proof))
         self.assertEqual(len(loaded['reviews']), 1)
         self.assertEqual(loaded['reviews'][0]['verification'], enriched_ver)
+        self.assertEqual(loaded['carried_final_review_commits'], [])
+
+        # Positive 1b & Negative 1b: carried final_review_commits are reloaded when authentic and rejected on wrong subject.
+        self.git(self.cwd, 'checkout', '-q', '-b', 'carried-final-commit', audit)
+        (self.cwd / 'u1.py').write_text('u1 = 2\n')
+        self.git(self.cwd, 'add', 'u1.py')
+        self.git(self.cwd, 'commit', '-qm', 'code review (final-plan): apply findings')
+        final_fix_sha = self.git(self.cwd, 'rev-parse', 'HEAD')
+        self.put('run', {**json.loads(self.path('run').read_text()), 'branch': 'carried-final-commit'})
+        final_active = {'scope': 'final-plan', 'base': hist_base, 'final_review_commits': [final_fix_sha]}
+        self.put('adoption', {'id': aid, 'audit': audit, 'active': final_active, 'next_stage': 'final:review',
+                              'require_independent_peer': False})
+        record_final = dict(id=aid, workspace=str(self.cwd), digest='bound-record', rev=u1_clean,
+                            authorization=auth, context={
+                                'partition': {'reviewed_sha': hist_base, 'partition_sha': hist_base, 'modules': adopted_groups},
+                                'completed': {'U1': u1_clean}, 'skipped': {},
+                                'completed_reviews': {'U1': dict(base_proof)},
+                                'policy': {'route': {'provider': 'codex'}},
+                                'original_limits': {'plan_review': 3, 'code_review': 3, 'final_review': 3},
+                                'active': final_active,
+                                'next_stage': 'final:review', 'require_independent_peer': False,
+                                'authorization_reasons': [],
+                            })
+        with patch('adoption_launch.inspect_record', return_value=record_final), \
+             patch('adoption_launch._proofs', return_value=RUN):
+            self.assertEqual(self.load()['carried_final_review_commits'], [final_fix_sha])
+        bad_final_active = {'scope': 'final-plan', 'base': hist_base, 'final_review_commits': [u1_reviewed]}
+        self.put('adoption', {'id': aid, 'audit': audit, 'active': bad_final_active, 'next_stage': 'final:review',
+                              'require_independent_peer': False})
+        bad_final_record = {
+            **record_final,
+            'context': {**record_final['context'], 'active': bad_final_active},
+        }
+        with patch('adoption_launch.inspect_record', return_value=bad_final_record), \
+             patch('adoption_launch._proofs', return_value=RUN):
+            with self.assertRaisesRegex(ValueError, 'carried final-plan review commit has unexpected subject'):
+                self.load()
+        self.git(self.cwd, 'checkout', '-q', self.branch)
+        self.put('run', {**json.loads(self.path('run').read_text()), 'branch': self.branch})
+        self.put('adoption', {'id': aid, 'audit': audit, 'active': None, 'next_stage': 'U2:implement',
+                              'require_independent_peer': False})
 
         # Negative 1: disagreement in driver, reported, or evidence is still refused.
         for bad_ver in (

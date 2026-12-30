@@ -677,6 +677,10 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                               findings=_inherited_findings(peers, 'final-plan', patch['base']),
                               used_rounds=max((s.get('review_round_floor', {}).get('final-plan', 0) for s in peers), default=0),
                               first_stage='review', fix_report=None, verification=None)
+                final_review_commits = list(dict.fromkeys(
+                    fc for s in peers for fc in (s.get('carried_final_review_commits') or ())
+                    if isinstance(fc, str) and ancestor(fc, head)
+                ))
                 imports = d.git('log', '--reverse', '--format=%H', f'{resume_base}..{head}', *pathspec(ex)).splitlines()
                 active['imports'] = imports
                 if imports:
@@ -686,6 +690,8 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                     number = r.get('logical_round', r['round'])
                     if cap and cap[0] == 'final' and not _stage_allowed(f'review#{number}', cap[1:]):
                         continue
+                    if r.get('commit') and ancestor(r['commit'], head) and r['commit'] not in final_review_commits:
+                        final_review_commits.append(r['commit'])
                     entries.append(_entry(src, f'final:review#{number}', 'adoptable' if exact else 'stale',
                                           'matching_review' if exact else 'review_input_changed',
                                           findings=(r.get('report') or {}).get('findings', []), head=r.get('reviewed')))
@@ -703,6 +709,8 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                         new_findings = (r.get('report') or {}).get('findings', [])
                         active['findings'] = list(dict.fromkeys([*active['findings'], *new_findings]))
                         auth.append('incomplete_review')
+                if final_review_commits:
+                    active['final_review_commits'] = final_review_commits
                 if active['findings'] and not final_clean and active.get('fix_report') is None:
                     auth.append('incomplete_review')
             if final_clean:
