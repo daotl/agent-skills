@@ -6,6 +6,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import adoption_ledger as ledger
+import adoption_overlap as overlap
 import execute_plan as driver
 import test_adoption_ledger as fixtures
 
@@ -542,13 +543,13 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
 
     def test_subject_attributes_scope_boundaries_and_grouped_scopes(self):
         # Hyphenated deliverable scope sharing another scope's prefix (auth / auth-middleware).
-        self.assertTrue(ledger._subject_attributes_scope(
+        self.assertTrue(overlap.subject_attributes_scope(
             'fix(auth-middleware): tighten check', 'auth-middleware', other_scopes=('auth',),
         ))
-        self.assertFalse(ledger._subject_attributes_scope(
+        self.assertFalse(overlap.subject_attributes_scope(
             'fix(auth): align with auth-middleware', 'auth-middleware', other_scopes=('auth',),
         ))
-        self.assertFalse(ledger._subject_attributes_scope(
+        self.assertFalse(overlap.subject_attributes_scope(
             'fix(auth-middleware): tighten check', 'auth', other_scopes=('auth-middleware',),
         ))
 
@@ -564,14 +565,105 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
             'fix(U3; other): update',
             'fix(U3 | other): update',
         ):
-            self.assertFalse(ledger._subject_attributes_scope(bad_multi, 'U3', other_scopes=('U2',)), bad_multi)
+            self.assertFalse(overlap.subject_attributes_scope(bad_multi, 'U3', other_scopes=('U2',)), bad_multi)
 
         # Grouped multi-unit scope (U2,U3) accepts single-scope attribution and rejects other units.
         grouped_part = {'modules': [{'refs': ['U1']}, {'refs': ['U2', 'U3']}, {'refs': ['U4']}]}
-        grouped_others = ledger._other_scope_tokens(grouped_part, 'U2,U3')
-        self.assertTrue(ledger._subject_attributes_scope(
+        grouped_others = overlap.other_scope_tokens(grouped_part, 'U2,U3')
+        self.assertTrue(overlap.subject_attributes_scope(
             'fix(U2,U3): tighten shared helper', 'U2,U3', other_scopes=grouped_others,
         ))
-        self.assertFalse(ledger._subject_attributes_scope(
+        self.assertFalse(overlap.subject_attributes_scope(
             'fix(U1): align with U2,U3', 'U2,U3', other_scopes=grouped_others,
         ))
+
+        # Lowercase conventional-commit header matching another capitalized deliverable scope is rejected.
+        self.assertFalse(overlap.subject_attributes_scope(
+            'fix(auth): align shared helper with Billing', 'Billing', other_scopes=('Auth',),
+        ))
+        self.assertFalse(overlap.subject_attributes_scope(
+            'fix(auth)!: breaking tweak for Billing', 'Billing', other_scopes=('Auth',),
+        ))
+        self.assertTrue(overlap.subject_attributes_scope(
+            'fix(billing): tighten Billing check', 'Billing', other_scopes=('Auth',),
+        ))
+
+    def test_multi_module_chain_and_final_plan_review_after_overlapping_clean_modules(self):
+        log, _ = ledger.wc.plan_journal_paths(self.plan)
+        plan3 = '### U1. First\nOne.\n### U2. Second\nTwo.\n### U3. Third\nThree.\n'
+        groups3 = [dict(refs=[u], reason='scope', acceptance=f'check {u}') for u in ('U1', 'U2', 'U3')]
+        self.plan.write_text(plan3)
+        base3 = self.commit('three-unit plan')
+        Path('shared.py').write_text('val = 1\n')
+        u1_v = self.commit('implement U1')
+        log.write_text('U1 clean\n')
+        u1_c = self.commit('code review (U1): no findings')
+        Path('shared.py').write_text('val = 2\n')
+        u2_v = self.commit('implement U2 overlapping U1')
+        log.write_text(log.read_text() + '\n## U2 clean\n')
+        u2_c = self.commit('code review (U2): no findings')
+        Path('u3.py').write_text('u3 = 1\n')
+        u3_v = self.commit('implement U3 after overlapping clean U1+U2')
+        Path('u3.py').write_text('u3 = 2\n')
+        u3_fix = self.commit('fix(core): tighten U3 check (U3)')
+
+        u1_p = ledger.patch_summary(driver, base3, u1_v, ledger.journal_paths(self.plan))['sha256']
+        u2_p = ledger.patch_summary(driver, u1_c, u2_v, ledger.journal_paths(self.plan))['sha256']
+        clean_u1 = dict(scope='U1', outcome='clean', round=1, base=base3, reviewed=u1_v, commit=u1_c,
+                        patch_sha256=u1_p,
+                        verification=dict(scope='U1', base=base3, sha=u1_v, driver=['git diff --check']),
+                        report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'))
+        clean_u2 = dict(scope='U2', outcome='clean', round=1, base=u1_c, reviewed=u2_v, commit=u2_c,
+                        patch_sha256=u2_p,
+                        verification=dict(scope='U2', base=u1_c, sha=u2_v, driver=['git diff --check']),
+                        report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'))
+        part3 = dict(reviewed_sha=base3, partition_sha=base3, modules=groups3)
+
+        # Positive 1: 3-module chain (U1 clean + U2 clean overlapping shared.py + U3 verified + trailing U3 fix).
+        src_chain = dict(
+            id='src-3mod', version='0.11.4', head=u3_v, rev=base3, review_policy={},
+            plan_result=dict(head=base3, outcome='accepted_by_human'), partition=part3,
+            completed={'U1': u1_c, 'U2': u2_c}, skipped={}, scope={'scope': 'U3', 'base': u2_c},
+            artifacts={
+                'verified': ['U3', u2_c, u3_v],
+                'verification': dict(scope='U3', base=u2_c, sha=u3_v, driver=['git diff --check'],
+                                     evidence={'behavior_change': True, 'entries': []}),
+            },
+            reviews=[clean_u1, clean_u2],
+            partial_implementation=None,
+        )
+        ok_chain = ledger.select_prefix(driver, self.plan, u3_fix, [src_chain], None, policy={})
+        self.assertTrue(ok_chain['available'])
+        self.assertEqual(ok_chain['completed'], {'U1': u1_c, 'U2': u2_c})
+        self.assertEqual(ok_chain['active']['scope'], 'U3')
+        self.assertEqual(ok_chain['active']['imports'], [u3_fix])
+
+        # Positive 2 & Negative: recorded final-plan review fix after overlapping clean U1+U2+U3 is allowed,
+        # while an unrecorded code commit after the last clean module U3 is refused.
+        driver.git('checkout', '-q', '-b', 'final-plan-after-overlap', u3_v)
+        log.write_text(log.read_text() + '\n## U3 clean\n')
+        u3_c = self.commit('code review (U3): no findings')
+        u3_p = ledger.patch_summary(driver, u2_c, u3_v, ledger.journal_paths(self.plan))['sha256']
+        clean_u3 = dict(scope='U3', outcome='clean', round=1, base=u2_c, reviewed=u3_v, commit=u3_c,
+                        patch_sha256=u3_p,
+                        verification=dict(scope='U3', base=u2_c, sha=u3_v, driver=['git diff --check']),
+                        report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'))
+        Path('shared.py').write_text('val = 99\n')
+        log.write_text(log.read_text() + '\n## final-plan fix\n')
+        final_fix = self.commit('code review (final-plan): apply findings')
+        final_rev = dict(scope='final-plan', outcome='fixed', round=1, base=base3, reviewed=u3_c, commit=final_fix,
+                         report=dict(coverage_complete=True, blockers=[], findings=['final fix'], summary='fixed'))
+        src_final = {
+            **src_chain, 'head': final_fix, 'completed': {'U1': u1_c, 'U2': u2_c, 'U3': u3_c},
+            'scope': None, 'artifacts': {}, 'reviews': [clean_u1, clean_u2, clean_u3, final_rev],
+        }
+        ok_final = ledger.select_prefix(driver, self.plan, final_fix, [src_final], None, policy={})
+        self.assertTrue(ok_final['available'])
+        self.assertEqual(ok_final['completed'], {'U1': u1_c, 'U2': u2_c, 'U3': u3_c})
+        self.assertEqual(ok_final['next_stage'], 'final:review')
+
+        # Negative: unrecorded overlapping edit after last clean module U3 drops U3 (and U1).
+        src_unrec_final = {**src_final, 'reviews': [clean_u1, clean_u2, clean_u3]}
+        bad_unrec_final = ledger.select_prefix(driver, self.plan, final_fix, [src_unrec_final], None, policy={})
+        self.assertFalse(bad_unrec_final['available'])
+        self.assertEqual(bad_unrec_final['completed'], {})

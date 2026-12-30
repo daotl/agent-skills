@@ -419,3 +419,17 @@ class JournalCanonicalizeTest(unittest.TestCase):
             self.assertIn(old_line, pre_journal)
             altered = pre_journal.replace(old_line, new_line, 1)
             self.assertFalse(pm.carried_section_recorded(altered, title, expected_section, verification=ver_sorted))
+
+        # Positive 2: free-form string fields containing unhashable/mixed-type dict literals do not raise TypeError.
+        for tricky in ("{[1]: 2}", "{1: 'a', 'b': 2}"):
+            tricky_ver = json.loads(json.dumps(ver_insertion))
+            tricky_ver['evidence']['observation_history'].append([{'target': 'U1', 'failure': tricky}])
+            tricky_sorted = json.loads(json.dumps(tricky_ver, sort_keys=True))
+            tricky_pre = pm.render_run(pm.record_completion(
+                pm.initial_state(PLAN, RUN, sha, sha, code.name, groups, b''), 'U1', sha, tricky_ver,
+            ))
+            tricky_ad = pm.render_run(pm.record_completion(
+                pm.initial_state(PLAN, RUN, sha, sha, code.name, adopted_groups, b''), 'U1', sha, tricky_sorted,
+            ))
+            tricky_exp = heading + tricky_ad.split(heading, 1)[1].split('\n### ', 1)[0].rstrip() + '\n'
+            self.assertTrue(pm.carried_section_recorded(tricky_pre, title, tricky_exp, verification=tricky_sorted))

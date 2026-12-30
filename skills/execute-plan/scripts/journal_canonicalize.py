@@ -110,12 +110,15 @@ def canonicalize_summary_line(line, *, evidence=None, prefix):
             if isinstance(val, str) and val[:1] in ('[', '{'):
                 try:
                     parsed = ast.literal_eval(val)
-                except (SyntaxError, ValueError):
+                except (SyntaxError, ValueError, TypeError):
                     if key == 'commands_run' and _truncated_commands_match(val, expected_cmds):
                         raw_val = ve.quote_untrusted(_sort_nested_dicts(expected_cmds))
                 else:
                     if isinstance(parsed, (list, dict)):
-                        raw_val = json.dumps(str(_sort_nested_dicts(parsed)), ensure_ascii=False)
+                        try:
+                            raw_val = json.dumps(str(_sort_nested_dicts(parsed)), ensure_ascii=False)
+                        except TypeError:
+                            pass
             pairs.append((key, raw_val))
             cursor = val_end
             if body.startswith(', ', cursor):

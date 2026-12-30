@@ -7,6 +7,11 @@ import shlex
 import subprocess
 
 from acceptance_cli import REV_RE, require
+from adoption_overlap import (
+    commits_only_next_module_and_plan,
+    other_scope_tokens,
+    subject_attributes_scope,
+)
 import linked_run as lr
 import plan_markdown as pmd
 import workflow_config as wc
@@ -243,163 +248,10 @@ def _shared_plan_diff(old_parts, new_parts, *, plan, old_rev, new_rev):
     return '\n'.join(lines) + ('\n' if lines else '')
 
 
-def _other_scope_tokens(partition, scope):
-    if not isinstance(partition, dict):
-        return ()
-    own = {scope, *scope.split(',')}
-    tokens = []
-    for name in names(partition):
-        if name == scope:
-            continue
-        for token in (name, *name.split(',')):
-            if token and token not in own and token not in tokens:
-                tokens.append(token)
-    return tuple(tokens)
-
-
-_UNIT_REF_RE = re.compile(r'^U\d+$', re.I)
-
-
-def _subject_attributes_scope(subject, scope, *, other_scopes=()):
-    all_tokens = sorted({scope, *(o for o in other_scopes if o)}, key=len, reverse=True)
-    alternation = '|'.join(
-        f'(?i:{re.escape(tok)})' if tok != scope and _UNIT_REF_RE.fullmatch(tok) else re.escape(tok)
-        for tok in all_tokens
-    )
-    matched = False
-    for match in re.finditer(rf'(?<!\w)(?:{alternation})(?!\w)', subject):
-        if match.group(0) != scope:
-            return False
-        before = subject[:match.start()]
-        after = subject[match.end():]
-        if re.search(r'(?:[\w,/+&;|-]|[,/+&;|-]\s+)$', before) or re.match(r'^(?:[\w,/+&;|-]|\s+[,/+&;|-])', after):
-            return False
-        matched = True
-    return matched
-
-
-def _next_module_window_ok(d, plan, source, next_scope, commit, head, *,
-                           next_base, proof_tip, allow_scoped_trailing, check_tail,
-                           unverified_tail_from=None):
-    source_head = source.get('head')
-    if not (next_base and proof_tip
-            and ancestor(commit, next_base) and ancestor(next_base, proof_tip)
-            and ancestor(proof_tip, source_head) and ancestor(source_head, head)):
-        return False
-    ex = review_exclusions(plan)
-    journals = journal_paths(plan)
-    plan_str = str(plan)
-
-    def _range_commits(rev_range):
-        out = []
-        for line in d.git('log', '--format=%H%x00%P%x00%s', rev_range).splitlines():
-            sha, parents_str, subject = line.split('\x00', 2)
-            out.append((sha, parents_str.split(), subject))
-        return out
-
-    def _touched(parent, sha):
-        return d.git_paths('diff', '--no-renames', '--name-only', '-z', parent, sha)
-
-    if check_tail and proof_tip != source_head:
-        next_review_commits = {
-            r.get('commit') for r in (source.get('reviews') or [])
-            if r.get('scope') == next_scope and r.get('commit')
-        }
-        skipped_jumps = {
-            e.get('jump_commit') for e in (source.get('skipped') or {}).values()
-            if isinstance(e, dict) and e.get('jump_commit')
-        }
-        for sha, parents, subject in _range_commits(f'{proof_tip}..{source_head}'):
-            if len(parents) != 1:
-                return False
-            if sha in next_review_commits and subject.startswith(f'code review ({next_scope}): '):
-                continue
-            touched = _touched(parents[0], sha)
-            if touched == {plan_str}:
-                continue
-            if (touched and touched <= journals
-                    and (subject.startswith('execute-plan: adopt prior run progress ')
-                         or sha in skipped_jumps)):
-                continue
-            return False
-    if unverified_tail_from and unverified_tail_from != source_head:
-        if not ancestor(unverified_tail_from, source_head):
-            return False
-        for sha, parents, _ in _range_commits(f'{unverified_tail_from}..{source_head}'):
-            if len(parents) != 1:
-                return False
-            touched = _touched(parents[0], sha)
-            if not touched or any(p in ex or d.protected(p) for p in touched):
-                return False
-    for sha, parents, _ in _range_commits(f'{commit}..{next_base}'):
-        if len(parents) != 1:
-            return False
-        touched = _touched(parents[0], sha)
-        if not touched or not (touched <= ex):
-            return False
-    if not d.git('rev-list', '-n', '1', f'{next_base}..{proof_tip}'):
-        return False
-    other_scopes = _other_scope_tokens(source['partition'], next_scope)
-    for sha, parents, subject in _range_commits(f'{source_head}..{head}'):
-        if len(parents) != 1:
-            return False
-        touched = _touched(parents[0], sha)
-        if not touched:
-            return False
-        if touched == {plan_str}:
-            continue
-        if allow_scoped_trailing and not any(p in ex or d.protected(p) for p in touched):
-            if _subject_attributes_scope(subject, next_scope, other_scopes=other_scopes):
-                continue
-        return False
-    return True
-
-
 def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
-    mod_names = names(source['partition'])
-    if scope not in mod_names:
-        return False
-    skipped = source.get('skipped') or {}
-    next_idx = mod_names.index(scope) + 1
-    while next_idx < len(mod_names) and mod_names[next_idx] in skipped:
-        next_idx += 1
-    if next_idx >= len(mod_names):
-        return False
-    next_scope = mod_names[next_idx]
-    source_head = source.get('head')
-    proof = _source_verification(d, source, next_scope)
-    partial = source.get('partial_implementation')
-    partial_ok = (isinstance(partial, dict) and partial.get('scope') == next_scope
-                  and partial.get('head') == source_head and bool(partial.get('base')))
-    candidates = []
-    if proof:
-        next_base = proof.get('base')
-        proof_tip = proof.get('verified') or proof.get('implemented')
-        if not next_base or not proof_tip:
-            return False
-        next_is_clean = (
-            proof.get('kind') == 'committed-review-verification'
-            or next_scope in (source.get('completed') or {})
-            or any(r.get('scope') == next_scope and r.get('outcome') == 'clean'
-                   for r in (source.get('reviews') or ()))
-        )
-        candidates.append((next_base, proof_tip, not next_is_clean, True, None))
-        final_ver = (source.get('artifacts') or {}).get('verified')
-        has_final_verified = (
-            isinstance(final_ver, list) and len(final_ver) == 3
-            and final_ver[:2] == [next_scope, next_base]
-        )
-        if not next_is_clean and not has_final_verified and partial_ok:
-            candidates.append((partial['base'], source_head, False, False, proof_tip))
-    elif partial_ok:
-        candidates.append((partial['base'], source_head, False, False, None))
-    return any(
-        _next_module_window_ok(
-            d, plan, source, next_scope, commit, head,
-            next_base=nb, proof_tip=pt, allow_scoped_trailing=ast_ok,
-            check_tail=ct, unverified_tail_from=utf,
-        )
-        for nb, pt, ast_ok, ct, utf in candidates
+    return commits_only_next_module_and_plan(
+        d, plan, source, scope, commit, head,
+        ancestor_fn=ancestor, source_verification_fn=_source_verification,
     )
 
 
@@ -488,10 +340,10 @@ def _active_plan(d, plan, head, scope, proof, selected, policy, cap, entries):
         # Keep a runtime-only pin change in the patch and checks, but not as ambiguous module work.
         allowed = {'skills-lock.json'} if _only_runtime_pin_changed(d, imported_since, head) else set()
         # Supplemental paths need a scope-labelled commit and fresh human authorization.
-        other_scopes = _other_scope_tokens(source.get('partition'), scope)
+        other_scopes = other_scope_tokens(source.get('partition'), scope)
         for commit in imported:
             subject = d.git('show', '-s', '--format=%s', commit)
-            if _subject_attributes_scope(subject, scope, other_scopes=other_scopes):
+            if subject_attributes_scope(subject, scope, other_scopes=other_scopes):
                 allowed |= d.git_paths('diff', '--no-renames', '--name-only', '-z', f'{commit}^', commit)
         require(new_paths <= allowed, f'{scope}: changes outside the retained module need explicit scope attribution: ' + ', '.join(sorted(new_paths - allowed)))
     require(patch['paths'] and not any(d.protected(p) for p in patch['paths']),
