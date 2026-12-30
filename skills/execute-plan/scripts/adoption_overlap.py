@@ -197,12 +197,17 @@ def commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
         return (isinstance(partial, dict) and partial.get('scope') == mod_scope
                 and partial.get('head') == source_head and bool(partial.get('base')))
 
+    def _tail_only(allowed_scopes):
+        return (cursor != head
+                and _tail_commits_ok(d, plan, source, f'{cursor}..{source_head}', allowed_scopes)
+                and _trailing_head_ok(d, plan, source_head, head))
+
     cursor = commit
     for i, next_scope in enumerate(remaining):
         proof = source_verification(d, source, next_scope)
         partial_ok = _has_partial(next_scope)
         if not proof and not partial_ok:
-            return False
+            return _tail_only(set())
         if _module_is_clean(source, next_scope, proof):
             later_started = any(
                 source_verification(d, source, m) or _has_partial(m) for m in remaining[i + 1:]
@@ -237,6 +242,4 @@ def commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
             return False
         return _partial_window_ok(d, plan, source, cursor, head, next_base=partial['base'])
 
-    return (cursor != head
-            and _tail_commits_ok(d, plan, source, f'{cursor}..{source_head}', {'final-plan'})
-            and _trailing_head_ok(d, plan, source_head, head))
+    return _tail_only({'final-plan'})

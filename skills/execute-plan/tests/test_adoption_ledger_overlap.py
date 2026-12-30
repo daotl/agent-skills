@@ -896,3 +896,50 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
         self.assertTrue(chained_after_capped['available'])
         self.assertEqual(chained_after_capped['completed'], {'U1': u1_c, 'U2': u2_c, 'U3': u3_c})
         self.assertEqual(chained_after_capped['active']['final_review_commits'], [final_fix, final_fix_2])
+
+        # Positive 10 & Negative: a clean module whose own patch already included skills-lock.json survives an
+        # inter-module runtime-only skills-lock.json pin bump before the next module starts, while a tampered
+        # skills-lock.json or unattributed code commit in that window fails closed.
+        driver.git('checkout', '-q', '-b', 'clean-mod-with-pin-in-patch', base3)
+        Path('shared.py').write_text('val = 300\n')
+        Path('skills-lock.json').write_text(
+            '{"skills":{"execute-plan":{"source":"daotl/agent-skills","sourceType":"github",'
+            '"skillPath":"skills/execute-plan/SKILL.md","commit":"3333333333333333333333333333333333333333"}}}\n'
+        )
+        u1_pin_rev = self.commit('feat(U1): include runtime pin in U1')
+        log.write_text('# Review\n## U1 clean with pin\n')
+        u1_pin_clean = self.commit('code review (U1): no findings')
+        clean_u1_pin = dict(
+            scope='U1', outcome='clean', round=1, base=base3, reviewed=u1_pin_rev, commit=u1_pin_clean,
+            patch_sha256=ledger.patch_summary(driver, base3, u1_pin_rev, ledger.journal_paths(self.plan))['sha256'],
+            verification={'driver': ['git diff --check'], 'reported': []},
+            report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'),
+        )
+        Path('skills-lock.json').write_text(
+            '{"skills":{"execute-plan":{"source":"daotl/agent-skills","sourceType":"github",'
+            '"skillPath":"skills/execute-plan/SKILL.md","commit":"4444444444444444444444444444444444444444"}}}\n'
+        )
+        inter_pin_head = self.commit('chore: bump pin before U2 starts')
+        src_u1_pin = {
+            **src_before_u2, 'head': u1_pin_clean, 'completed': {'U1': u1_pin_clean}, 'reviews': [clean_u1_pin],
+        }
+        ok_u1_pin = ledger.select_prefix(driver, self.plan, inter_pin_head, [src_u1_pin], None, policy={})
+        self.assertTrue(ok_u1_pin['available'])
+        self.assertEqual(ok_u1_pin['completed'], {'U1': u1_pin_clean})
+        self.assertEqual(ok_u1_pin['next_stage'], 'U2:implement')
+        Path('skills-lock.json').write_text(
+            '{"skills":{"execute-plan":{"source":"evil/fork","sourceType":"github",'
+            '"skillPath":"skills/execute-plan/SKILL.md","commit":"5555555555555555555555555555555555555555"}}}\n'
+        )
+        tampered_inter_pin = self.commit('chore: tamper pin before U2 starts')
+        self.assertFalse(overlap.commits_only_next_module_and_plan(
+            driver, self.plan, src_u1_pin, 'U1', u1_pin_clean, tampered_inter_pin,
+        ))
+        bad_u1_pin = ledger.select_prefix(driver, self.plan, tampered_inter_pin, [src_u1_pin], None, policy={})
+        self.assertEqual(bad_u1_pin['completed'], {})
+        self.assertEqual(bad_u1_pin['next_stage'], 'U1:verify')
+        Path('rogue.py').write_text('x = 1\n')
+        rogue_after_u1_pin = self.commit('unattributed rogue file before U2 starts')
+        bad_rogue = ledger.select_prefix(driver, self.plan, rogue_after_u1_pin, [src_u1_pin], None, policy={})
+        self.assertFalse(bad_rogue['available'])
+        self.assertEqual(bad_rogue['completed'], {})
