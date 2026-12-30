@@ -655,6 +655,7 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
                         verification=dict(scope='U3', base=u2_c, sha=u3_v, driver=['git diff --check']),
                         report=dict(coverage_complete=True, blockers=[], findings=[], summary='clean'))
         Path('shared.py').write_text('val = 99\n')
+        Path('u3.py').write_text('u3 = 99\n')
         log.write_text(log.read_text() + '\n## final-plan fix\n')
         final_fix = self.commit('code review (final-plan): apply findings')
         final_rev = dict(scope='final-plan', outcome='fixed', round=1, base=base3, reviewed=u3_c, commit=final_fix,
@@ -668,7 +669,25 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
         self.assertEqual(ok_final['completed'], {'U1': u1_c, 'U2': u2_c, 'U3': u3_c})
         self.assertEqual(ok_final['next_stage'], 'final:review')
 
-        # Negative: unrecorded overlapping edit after last clean module U3 drops U3 (and U1).
+        # Negative: unrecorded overlapping edit touching ONLY U3's file (u3.py) directly exercises
+        # the post-loop final-plan branch and drops U3 while keeping non-overlapping U1+U2 clean.
+        driver.git('checkout', '-q', '-b', 'unrec-last-module-overlap', u3_c)
+        Path('u3.py').write_text('u3 = 101\n')
+        unrec_u3_edit = self.commit('unrecorded edit on last clean module U3')
+        src_unrec_u3 = {
+            **src_chain, 'head': unrec_u3_edit, 'completed': {'U1': u1_c, 'U2': u2_c, 'U3': u3_c},
+            'scope': None, 'artifacts': {}, 'reviews': [clean_u1, clean_u2, clean_u3],
+        }
+        bad_unrec_u3 = ledger.select_prefix(driver, self.plan, unrec_u3_edit, [src_unrec_u3], None, policy={})
+        self.assertNotIn('U3', bad_unrec_u3['completed'])
+        self.assertFalse(overlap.commits_only_next_module_and_plan(
+            driver, self.plan, src_unrec_u3, 'U3', u3_c, unrec_u3_edit,
+        ))
+        self.assertTrue(overlap.commits_only_next_module_and_plan(
+            driver, self.plan, src_final, 'U3', u3_c, final_fix,
+        ))
+
+        # Negative: unrecorded overlapping edit on shared.py after last clean module U3 drops U1+U2+U3.
         src_unrec_final = {**src_final, 'reviews': [clean_u1, clean_u2, clean_u3]}
         bad_unrec_final = ledger.select_prefix(driver, self.plan, final_fix, [src_unrec_final], None, policy={})
         self.assertFalse(bad_unrec_final['available'])

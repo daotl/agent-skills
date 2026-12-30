@@ -66,19 +66,23 @@ def _range_commits(d, rev_range):
     return out
 
 
-def _ex_only_range(d, rev_range, allowed, *, allow_runtime_pin=False):
-    for sha, parents, _ in _range_commits(d, rev_range):
+def _all_commits_ok(d, rev_range, predicate, *, allow_runtime_pin=False):
+    for sha, parents, subject in _range_commits(d, rev_range):
         if len(parents) != 1:
             return False
         touched = d.git_paths('diff', '--no-renames', '--name-only', '-z', parents[0], sha)
         if not touched:
             return False
-        if touched <= allowed:
-            continue
         if allow_runtime_pin and touched == {'skills-lock.json'} and only_runtime_pin_changed(d, parents[0], sha):
             continue
-        return False
+        if not predicate(sha, subject, touched):
+            return False
     return True
+
+
+def _ex_only_range(d, rev_range, allowed, *, allow_runtime_pin=False):
+    return _all_commits_ok(d, rev_range, lambda _sha, _subj, touched: touched <= allowed,
+                           allow_runtime_pin=allow_runtime_pin)
 
 
 def _tail_commits_ok(d, plan, source, rev_range, allowed_scopes):
@@ -92,42 +96,32 @@ def _tail_commits_ok(d, plan, source, rev_range, allowed_scopes):
         e.get('jump_commit') for e in (source.get('skipped') or {}).values()
         if isinstance(e, dict) and e.get('jump_commit')
     }
-    for sha, parents, subject in _range_commits(d, rev_range):
-        if len(parents) != 1:
-            return False
+
+    def _ok(sha, subject, touched):
         r_scope = review_commits.get(sha)
         if r_scope and subject.startswith(f'code review ({r_scope}): '):
-            continue
-        touched = d.git_paths('diff', '--no-renames', '--name-only', '-z', parents[0], sha)
-        if touched and touched <= plan_only:
-            continue
-        if touched == {'skills-lock.json'} and only_runtime_pin_changed(d, parents[0], sha):
-            continue
-        if (touched and touched <= journals
+            return True
+        if touched <= plan_only:
+            return True
+        return (touched <= journals
                 and (subject.startswith('execute-plan: adopt prior run progress ')
-                     or sha in skipped_jumps)):
-            continue
-        return False
-    return True
+                     or sha in skipped_jumps))
+
+    return _all_commits_ok(d, rev_range, _ok, allow_runtime_pin=True)
 
 
 def _trailing_head_ok(d, source_head, head, plan_only, ex, *, next_scope=None, other_scopes=(),
                       allow_runtime_pin=True):
-    for sha, parents, subject in _range_commits(d, f'{source_head}..{head}'):
-        if len(parents) != 1:
-            return False
-        touched = d.git_paths('diff', '--no-renames', '--name-only', '-z', parents[0], sha)
-        if not touched:
-            return False
+    if not next_scope:
+        return _ex_only_range(d, f'{source_head}..{head}', plan_only, allow_runtime_pin=allow_runtime_pin)
+
+    def _ok(_sha, subject, touched):
         if touched <= plan_only:
-            continue
-        if allow_runtime_pin and touched == {'skills-lock.json'} and only_runtime_pin_changed(d, parents[0], sha):
-            continue
-        if next_scope and not any(p in ex or d.protected(p) for p in touched):
-            if subject_attributes_scope(subject, next_scope, other_scopes=other_scopes):
-                continue
-        return False
-    return True
+            return True
+        return (not any(p in ex or d.protected(p) for p in touched)
+                and subject_attributes_scope(subject, next_scope, other_scopes=other_scopes))
+
+    return _all_commits_ok(d, f'{source_head}..{head}', _ok, allow_runtime_pin=allow_runtime_pin)
 
 
 def _proof_hop_ok(d, plan, source, cursor, proof, end_commit, tail_scopes):
@@ -151,14 +145,10 @@ def _partial_window_ok(d, source, cursor, head, plan_only, ex, *, next_base, unv
             and ancestor(source_head, head)):
         return False
     if unverified_tail_from and unverified_tail_from != source_head:
-        if not ancestor(unverified_tail_from, source_head):
+        if not (ancestor(unverified_tail_from, source_head)
+                and _all_commits_ok(d, f'{unverified_tail_from}..{source_head}',
+                                    lambda _sha, _subj, touched: not any(p in ex or d.protected(p) for p in touched))):
             return False
-        for sha, parents, _ in _range_commits(d, f'{unverified_tail_from}..{source_head}'):
-            if len(parents) != 1:
-                return False
-            touched = d.git_paths('diff', '--no-renames', '--name-only', '-z', parents[0], sha)
-            if not touched or any(p in ex or d.protected(p) for p in touched):
-                return False
     if not _ex_only_range(d, f'{cursor}..{next_base}', ex, allow_runtime_pin=bool(unverified_tail_from)):
         return False
     if not d.git('rev-list', '-n', '1', f'{next_base}..{source_head}'):
