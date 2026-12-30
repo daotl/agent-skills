@@ -792,3 +792,25 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
         self.assertTrue(ok_recovery['available'])
         self.assertEqual(ok_recovery['completed'], {'U1': u1_c, 'U2': u2_c})
         self.assertEqual(ok_recovery['active']['imports'], [recovery_fix])
+
+        # Positive 7 & Negative: runtime-only skills-lock.json pin bump above last clean module U3 before any
+        # final-plan review commit is accepted; an unrecorded code commit alongside a valid final-plan review is refused.
+        driver.git('checkout', '-q', '-b', 'pin-bump-after-last-clean', u3_c)
+        Path('skills-lock.json').write_text(
+            '{"skills":{"execute-plan":{"source":"daotl/agent-skills","sourceType":"github",'
+            '"skillPath":"skills/execute-plan/SKILL.md","commit":"ffffffffffffffffffffffffffffffffffffffff"}}}\n'
+        )
+        pin_after_u3 = self.commit('chore: bump pin before final review')
+        src_u3_only_clean = {
+            **src_chain, 'head': u3_c, 'completed': {'U1': u1_c, 'U2': u2_c, 'U3': u3_c},
+            'scope': None, 'artifacts': {}, 'reviews': [clean_u1, clean_u2, clean_u3],
+        }
+        self.assertTrue(overlap.commits_only_next_module_and_plan(
+            driver, self.plan, src_u3_only_clean, 'U3', u3_c, pin_after_u3,
+        ))
+        driver.git('checkout', '-q', '-b', 'final-fix-plus-unrec', final_fix)
+        Path('u3.py').write_text('u3 = 102\n')
+        mixed_final_head = self.commit('sneaky edit after recorded final-plan fix')
+        self.assertFalse(overlap.commits_only_next_module_and_plan(
+            driver, self.plan, {**src_final, 'head': mixed_final_head}, 'U3', u3_c, mixed_final_head,
+        ))

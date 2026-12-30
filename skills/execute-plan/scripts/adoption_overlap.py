@@ -237,9 +237,6 @@ def commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
             return False
         return _partial_window_ok(d, plan, source, cursor, head, next_base=partial['base'])
 
-    final_commits = _final_review_commits(source)
-    if not any(sha in final_commits for sha, _, _ in _range_commits(d, f'{cursor}..{source_head}')):
-        return False
-    if not _tail_commits_ok(d, plan, source, f'{cursor}..{source_head}', {'final-plan'}):
-        return False
-    return _trailing_head_ok(d, plan, source_head, head)
+    return (cursor != head
+            and _tail_commits_ok(d, plan, source, f'{cursor}..{source_head}', {'final-plan'})
+            and _trailing_head_ok(d, plan, source_head, head))
