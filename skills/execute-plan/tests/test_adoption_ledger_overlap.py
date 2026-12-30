@@ -704,3 +704,45 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
         bad_pin_res = ledger.select_prefix(driver, self.plan, bad_pin, [src_chain], None, policy={})
         self.assertFalse(bad_pin_res['available'])
         self.assertEqual(bad_pin_res['completed'], {})
+
+        # Positive 4: runtime-only skills-lock.json pin bump inside proof_tip..source_head (before adoption audit &
+        # final-plan review fix) survives chained adoption, while a pure partial_implementation rejects trailing pin bumps.
+        driver.git('checkout', '-q', '-b', 'pin-inside-final-tail', u3_c)
+        Path('skills-lock.json').write_text(
+            '{"skills":{"execute-plan":{"source":"daotl/agent-skills","sourceType":"github",'
+            '"skillPath":"skills/execute-plan/SKILL.md","commit":"dddddddddddddddddddddddddddddddddddddddd"}}}\n'
+        )
+        self.commit('chore: bump pin before final-plan adoption')
+        log.write_text(log.read_text() + '\n## Adopt prior run progress d0e1f2a3b4c5d0e1f2a3b4c5\n')
+        self.commit('execute-plan: adopt prior run progress d0e1f2a3b4c5d0e1f2a3b4c5')
+        Path('shared.py').write_text('val = 100\n')
+        log.write_text(log.read_text() + '\n## final-plan fix after pin\n')
+        final_after_pin = self.commit('code review (final-plan): apply findings')
+        final_pin_rev = dict(scope='final-plan', outcome='fixed', round=1, base=base3, reviewed=u3_c,
+                             commit=final_after_pin,
+                             report=dict(coverage_complete=True, blockers=[], findings=['final fix'], summary='fixed'))
+        src_pin_in_tail = {
+            **src_final, 'head': final_after_pin,
+            'reviews': [clean_u1, clean_u2, clean_u3, final_pin_rev],
+        }
+        ok_pin_in_tail = ledger.select_prefix(driver, self.plan, final_after_pin, [src_pin_in_tail], None, policy={})
+        self.assertTrue(ok_pin_in_tail['available'])
+        self.assertEqual(ok_pin_in_tail['completed'], {'U1': u1_c, 'U2': u2_c, 'U3': u3_c})
+
+        # Negative: pure partial_implementation (no proof) matches _partial_active_plan and rejects trailing pin bumps.
+        driver.git('checkout', '-q', '-b', 'pure-partial-pin-bump', u2_c)
+        Path('shared.py').write_text('val = 50\n')
+        u3_partial_head = self.commit('wip partial U3')
+        Path('skills-lock.json').write_text(
+            '{"skills":{"execute-plan":{"source":"daotl/agent-skills","sourceType":"github",'
+            '"skillPath":"skills/execute-plan/SKILL.md","commit":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}}\n'
+        )
+        partial_pin = self.commit('chore: bump pin above pure partial')
+        pure_partial_src = {
+            **src_chain, 'head': u3_partial_head, 'artifacts': {}, 'scope': {'scope': 'U3', 'base': u2_c},
+            'partial_implementation': dict(scope='U3', base=u2_c, head=u3_partial_head,
+                                           receipt={'status': 'blocked', 'done': ['wip'], 'todo': ['finish']}),
+        }
+        self.assertFalse(overlap.commits_only_next_module_and_plan(
+            driver, self.plan, pure_partial_src, 'U2', u2_c, partial_pin,
+        ))
