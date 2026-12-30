@@ -278,39 +278,12 @@ def _subject_attributes_scope(subject, scope, *, other_scopes=()):
     return matched
 
 
-def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
-    mod_names = names(source['partition'])
-    if scope not in mod_names:
-        return False
-    idx = mod_names.index(scope)
-    if idx + 1 >= len(mod_names):
-        return False
-    next_scope = mod_names[idx + 1]
+def _next_module_window_ok(d, plan, source, next_scope, commit, head, *,
+                           next_base, proof_tip, allow_scoped_trailing, check_tail,
+                           unverified_tail_from=None):
     source_head = source.get('head')
-    proof = _source_verification(d, source, next_scope)
-    partial = source.get('partial_implementation')
-    partial_ok = (isinstance(partial, dict) and partial.get('scope') == next_scope
-                  and partial.get('head') == source_head and bool(partial.get('base')))
-    next_is_clean = False
-    if proof:
-        next_base = proof.get('base')
-        proof_tip = proof.get('verified') or proof.get('implemented')
-        if not next_base or not proof_tip:
-            return False
-        next_is_clean = (
-            proof.get('kind') == 'committed-review-verification'
-            or next_scope in (source.get('completed') or {})
-            or any(r.get('scope') == next_scope and r.get('outcome') == 'clean'
-                   for r in (source.get('reviews') or ()))
-        )
-        allow_scoped_trailing = not next_is_clean
-    elif partial_ok:
-        next_base = partial['base']
-        proof_tip = source_head
-        allow_scoped_trailing = False
-    else:
-        return False
-    if not (ancestor(commit, next_base) and ancestor(next_base, proof_tip)
+    if not (next_base and proof_tip
+            and ancestor(commit, next_base) and ancestor(next_base, proof_tip)
             and ancestor(proof_tip, source_head) and ancestor(source_head, head)):
         return False
     ex = review_exclusions(plan)
@@ -327,9 +300,7 @@ def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
     def _touched(parent, sha):
         return d.git_paths('diff', '--no-renames', '--name-only', '-z', parent, sha)
 
-    def _proof_tail_valid():
-        if proof_tip == source_head:
-            return True
+    if check_tail and proof_tip != source_head:
         next_review_commits = {
             r.get('commit') for r in (source.get('reviews') or [])
             if r.get('scope') == next_scope and r.get('commit')
@@ -351,17 +322,15 @@ def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
                          or sha in skipped_jumps)):
                 continue
             return False
-        return True
-
-    if not _proof_tail_valid():
-        if not next_is_clean and partial_ok:
-            next_base = partial['base']
-            proof_tip = source_head
-            allow_scoped_trailing = False
-            if not (ancestor(commit, next_base) and ancestor(next_base, proof_tip)):
-                return False
-        else:
+    if unverified_tail_from and unverified_tail_from != source_head:
+        if not ancestor(unverified_tail_from, source_head):
             return False
+        for sha, parents, _ in _range_commits(f'{unverified_tail_from}..{source_head}'):
+            if len(parents) != 1:
+                return False
+            touched = _touched(parents[0], sha)
+            if not touched or any(p in ex or d.protected(p) for p in touched):
+                return False
     for sha, parents, _ in _range_commits(f'{commit}..{next_base}'):
         if len(parents) != 1:
             return False
@@ -384,6 +353,54 @@ def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
                 continue
         return False
     return True
+
+
+def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
+    mod_names = names(source['partition'])
+    if scope not in mod_names:
+        return False
+    skipped = source.get('skipped') or {}
+    next_idx = mod_names.index(scope) + 1
+    while next_idx < len(mod_names) and mod_names[next_idx] in skipped:
+        next_idx += 1
+    if next_idx >= len(mod_names):
+        return False
+    next_scope = mod_names[next_idx]
+    source_head = source.get('head')
+    proof = _source_verification(d, source, next_scope)
+    partial = source.get('partial_implementation')
+    partial_ok = (isinstance(partial, dict) and partial.get('scope') == next_scope
+                  and partial.get('head') == source_head and bool(partial.get('base')))
+    candidates = []
+    if proof:
+        next_base = proof.get('base')
+        proof_tip = proof.get('verified') or proof.get('implemented')
+        if not next_base or not proof_tip:
+            return False
+        next_is_clean = (
+            proof.get('kind') == 'committed-review-verification'
+            or next_scope in (source.get('completed') or {})
+            or any(r.get('scope') == next_scope and r.get('outcome') == 'clean'
+                   for r in (source.get('reviews') or ()))
+        )
+        candidates.append((next_base, proof_tip, not next_is_clean, True, None))
+        final_ver = (source.get('artifacts') or {}).get('verified')
+        has_final_verified = (
+            isinstance(final_ver, list) and len(final_ver) == 3
+            and final_ver[:2] == [next_scope, next_base]
+        )
+        if not next_is_clean and not has_final_verified and partial_ok:
+            candidates.append((partial['base'], source_head, False, False, proof_tip))
+    elif partial_ok:
+        candidates.append((partial['base'], source_head, False, False, None))
+    return any(
+        _next_module_window_ok(
+            d, plan, source, next_scope, commit, head,
+            next_base=nb, proof_tip=pt, allow_scoped_trailing=ast_ok,
+            check_tail=ct, unverified_tail_from=utf,
+        )
+        for nb, pt, ast_ok, ct, utf in candidates
+    )
 
 
 def _matching_partition(d, plan, current, source):

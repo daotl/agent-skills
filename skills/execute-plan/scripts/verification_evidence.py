@@ -138,6 +138,9 @@ def _visible_text(value):
     return ''.join(cleaned)
 
 
+visible_text = _visible_text
+
+
 def sanitize_prompt_text(value, *, max_len=MAX_FIELD_LEN):
     text = _visible_text(value)
     if len(text) > max_len:

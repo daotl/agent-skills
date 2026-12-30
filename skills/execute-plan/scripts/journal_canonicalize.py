@@ -27,7 +27,7 @@ def _sort_nested_dicts(obj):
 def _truncated_commands_match(val, expected_cmds):
     if not (isinstance(val, str) and len(val) == ve.MAX_FIELD_LEN and val.endswith('...')
             and isinstance(expected_cmds, list) and expected_cmds
-            and len(ve._visible_text(expected_cmds)) > ve.MAX_FIELD_LEN):
+            and len(ve.visible_text(expected_cmds)) > ve.MAX_FIELD_LEN):
         return False
     prefix = val[:-3]
     if not prefix.startswith('['):
@@ -43,9 +43,9 @@ def _truncated_commands_match(val, expected_cmds):
             pos += 2
         if isinstance(item, dict) and len(item) <= 4:
             keys = list(item.keys())
-            candidates = [ve._visible_text({k: item[k] for k in perm}) for perm in itertools.permutations(keys)]
+            candidates = [ve.visible_text({k: item[k] for k in perm}) for perm in itertools.permutations(keys)]
         else:
-            candidates = [ve._visible_text(item)]
+            candidates = [ve.visible_text(item)]
         matched = False
         for text in candidates:
             if pos + len(text) >= len(prefix):
@@ -60,31 +60,11 @@ def _truncated_commands_match(val, expected_cmds):
     return prefix[pos:] in ('', ']')
 
 
-def canonicalize_summary_line(line, *, evidence=None, prefix=None):
+def canonicalize_summary_line(line, *, evidence=None, prefix):
     """Canonicalize dict-key ordering in historical/observation summary segments without relaxing values."""
-    if prefix is not None:
-        if not line.startswith(prefix):
-            return line
-        prefix_part, body = prefix, line[len(prefix):]
-    else:
-        base_summary = (
-            ve.format_summary({**evidence, 'superseded': [], 'observation_history': []})
-            if isinstance(evidence, dict) else None
-        )
-        anchor = None
-        for candidate in (
-            f'; evidence: {base_summary}; ' if base_summary else None,
-            '; evidence: behavior_change=',
-            '; evidence: ',
-        ):
-            if candidate and candidate in line:
-                anchor = candidate
-                break
-        if anchor:
-            prefix_part, body = line.split(anchor, 1)
-            prefix_part += anchor
-        else:
-            prefix_part, body = '', line
+    if not prefix or not line.startswith(prefix):
+        return line
+    prefix_part, body = prefix, line[len(prefix):]
     sup_cmds = []
     obs_cmds = []
     if isinstance(evidence, dict):
