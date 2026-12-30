@@ -166,7 +166,7 @@ def _partial_window_ok(d, plan, source, cursor, head, *, next_base, unverified_t
                 and _all_commits_ok(d, f'{unverified_tail_from}..{source_head}',
                                     lambda _sha, _subj, touched: not any(p in ex or d.protected(p) for p in touched))):
             return False
-    if not _ex_only_range(d, f'{cursor}..{next_base}', ex, allow_runtime_pin=bool(unverified_tail_from)):
+    if not _ex_only_range(d, f'{cursor}..{next_base}', ex, allow_runtime_pin=True):
         return False
     if not d.git('rev-list', '-n', '1', f'{next_base}..{source_head}'):
         return False

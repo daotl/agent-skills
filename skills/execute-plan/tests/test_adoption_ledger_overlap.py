@@ -814,3 +814,85 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
         self.assertFalse(overlap.commits_only_next_module_and_plan(
             driver, self.plan, {**src_final, 'head': mixed_final_head}, 'U3', u3_c, mixed_final_head,
         ))
+
+        # Positive 8 & Negative: runtime-only skills-lock.json pin bump between U1's clean commit and U2's base
+        # preserves both U1 and U2 (and allows starting U2:implement), whereas a tampered skills-lock.json fails closed.
+        driver.git('checkout', '-q', '-b', 'inter-module-pin-bump', u1_c)
+        Path('skills-lock.json').write_text(
+            '{"skills":{"execute-plan":{"source":"daotl/agent-skills","sourceType":"github",'
+            '"skillPath":"skills/execute-plan/SKILL.md","commit":"1111111111111111111111111111111111111111"}}}\n'
+        )
+        u2_pin_base = self.commit('chore: bump pin between U1 and U2')
+        src_before_u2 = {
+            **src_chain, 'head': u1_c, 'completed': {'U1': u1_c}, 'scope': None, 'artifacts': {},
+            'reviews': [clean_u1],
+        }
+        ok_before_u2 = ledger.select_prefix(driver, self.plan, u2_pin_base, [src_before_u2], None, policy={})
+        self.assertTrue(ok_before_u2['available'])
+        self.assertEqual(ok_before_u2['completed'], {'U1': u1_c})
+        self.assertEqual(ok_before_u2['next_stage'], 'U2:implement')
+        Path('shared.py').write_text('val = 21\n')
+        Path('u2.py').write_text('u2 = 21\n')
+        u2_after_pin = self.commit('feat(U2): overlap shared after pin bump')
+        ver_u2_after_pin = dict(scope='U2', base=u2_pin_base, sha=u2_after_pin, driver=['git diff --check'],
+                                reported=[], evidence={'behavior_change': False})
+        src_u2_after_pin = {
+            **src_before_u2, 'head': u2_after_pin,
+            'scope': {'scope': 'U2', 'base': u2_pin_base},
+            'artifacts': {'verified': ['U2', u2_pin_base, u2_after_pin], 'verification': ver_u2_after_pin},
+        }
+        ok_u2_after_pin = ledger.select_prefix(driver, self.plan, u2_after_pin, [src_u2_after_pin], None, policy={})
+        self.assertTrue(ok_u2_after_pin['available'])
+        self.assertEqual(ok_u2_after_pin['completed'], {'U1': u1_c})
+        self.assertEqual(ok_u2_after_pin['active']['scope'], 'U2')
+        driver.git('checkout', '-q', '-b', 'inter-module-bad-pin', u1_c)
+        Path('skills-lock.json').write_text(
+            '{"skills":{"execute-plan":{"source":"evil/fork","sourceType":"github",'
+            '"skillPath":"skills/execute-plan/SKILL.md","commit":"2222222222222222222222222222222222222222"}}}\n'
+        )
+        u2_bad_pin_base = self.commit('chore: tamper pin between U1 and U2')
+        bad_before_u2 = ledger.select_prefix(driver, self.plan, u2_bad_pin_base, [src_before_u2], None, policy={})
+        self.assertFalse(bad_before_u2['available'])
+        Path('shared.py').write_text('val = 22\n')
+        u2_after_bad_pin = self.commit('feat(U2): overlap after tampered pin')
+        ver_u2_bad = dict(scope='U2', base=u2_bad_pin_base, sha=u2_after_bad_pin, driver=['git diff --check'],
+                          reported=[], evidence={'behavior_change': False})
+        src_u2_bad = {
+            **src_before_u2, 'head': u2_after_bad_pin,
+            'scope': {'scope': 'U2', 'base': u2_bad_pin_base},
+            'artifacts': {'verified': ['U2', u2_bad_pin_base, u2_after_bad_pin], 'verification': ver_u2_bad},
+        }
+        bad_u2_res = ledger.select_prefix(driver, self.plan, u2_after_bad_pin, [src_u2_bad], None, policy={})
+        self.assertFalse(bad_u2_res['available'])
+        self.assertEqual(bad_u2_res['completed'], {})
+
+        # Positive 9: capped --to final:review#1 adoption on a multi-round final-plan run preserves all ancestor
+        # final-plan review commits in active['final_review_commits'] while capping used_rounds, so a subsequent
+        # chained adoption retains overlapping completed modules.
+        driver.git('checkout', '-q', '-b', 'capped-final-review-chain', final_fix)
+        Path('u3.py').write_text('u3 = 200\n')
+        log.write_text(log.read_text() + '\n## final-plan fix round 2\n')
+        final_fix_2 = self.commit('code review (final-plan): apply findings')
+        final_rev_2 = dict(scope='final-plan', outcome='fixed', round=2, base=base3, reviewed=final_fix,
+                           commit=final_fix_2,
+                           report=dict(coverage_complete=True, blockers=[], findings=['final fix 2'], summary='fixed'))
+        src_two_finals = {
+            **src_final, 'head': final_fix_2,
+            'reviews': [clean_u1, clean_u2, clean_u3, final_rev, final_rev_2],
+        }
+        capped_res = ledger.select_prefix(driver, self.plan, final_fix_2, [src_two_finals], 'final:review#1', policy={})
+        self.assertTrue(capped_res['available'])
+        self.assertEqual(capped_res['completed'], {'U1': u1_c, 'U2': u2_c, 'U3': u3_c})
+        self.assertEqual(capped_res['active']['used_rounds'], 1)
+        self.assertEqual(capped_res['active']['final_review_commits'], [final_fix, final_fix_2])
+        log.write_text(log.read_text() + '\n## Adopt prior run progress 0123456789abcdef01234567\n')
+        audit_capped = self.commit('execute-plan: adopt prior run progress 0123456789abcdef01234567')
+        src_after_capped = {
+            **src_two_finals, 'head': audit_capped,
+            'reviews': [clean_u1, clean_u2, clean_u3],
+            'carried_final_review_commits': capped_res['active']['final_review_commits'],
+        }
+        chained_after_capped = ledger.select_prefix(driver, self.plan, audit_capped, [src_after_capped], None, policy={})
+        self.assertTrue(chained_after_capped['available'])
+        self.assertEqual(chained_after_capped['completed'], {'U1': u1_c, 'U2': u2_c, 'U3': u3_c})
+        self.assertEqual(chained_after_capped['active']['final_review_commits'], [final_fix, final_fix_2])

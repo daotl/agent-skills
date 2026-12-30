@@ -84,6 +84,11 @@ def equal_tree(d, a, b, excluded):
     return not d.git_paths('diff', '--no-renames', '--name-only', '-z', a, b, *pathspec(excluded))
 
 
+def _equal_tree_or_runtime_pin(d, a, b, excluded):
+    diff = d.git_paths('diff', '--no-renames', '--name-only', '-z', a, b, *pathspec(excluded))
+    return not diff or (diff == {'skills-lock.json'} and _only_runtime_pin_changed(d, a, b))
+
+
 def _entry(source, boundary, status, reason, **fields):
     return dict(boundary=boundary, source_run=source['id'], runtime_version=source['version'],
                 status=status, reason_code=reason, **fields)
@@ -397,7 +402,7 @@ def _clean_candidates(d, plan, head, scope, resume_base, current, sources, polic
                 continue
             base, reviewed, commit = review['base'], review['reviewed'], review['commit']
             if (not ancestor(resume_base, base) or not ancestor(commit, head)
-                    or not equal_tree(d, resume_base, base, review_exclusions(plan))):
+                    or not _equal_tree_or_runtime_pin(d, resume_base, base, review_exclusions(plan))):
                 continue
             review_plan = plan_parts(d, approved_text(d, reviewed, plan))
             if _own_unit_changed(current, review_plan, scope):
@@ -441,7 +446,7 @@ def _skip_candidates(d, plan, head, scope, resume_base, sources):
             if earlier == scope:
                 break
             predecessor = (source.get('completed') or {}).get(earlier) or skipped[earlier]['jump_commit']
-        if ancestor(predecessor, jump) and equal_tree(d, resume_base, predecessor, review_exclusions(plan)):
+        if ancestor(predecessor, jump) and _equal_tree_or_runtime_pin(d, resume_base, predecessor, review_exclusions(plan)):
             yield source, entry
 
 
@@ -623,7 +628,7 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                 (s, p) for s in peers if (p := _source_verification(d, s, scope))
                 and not _changes_to_unit(current, plan_parts(d, approved_text(d, p['implemented'], plan)), scope)
                 and ancestor(resume_base, p['base']) and ancestor(p['implemented'], head)
-                and equal_tree(d, resume_base, p['base'], ex)
+                and _equal_tree_or_runtime_pin(d, resume_base, p['base'], ex)
                 and (not p['verified'] or ancestor(p['verified'], head))
             ]
             if proofs:
@@ -646,7 +651,7 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
             elif (partials := [(s, p) for s in peers if (p := s.get('partial_implementation'))
                                and p.get('scope') == scope
                                and ancestor(resume_base, p['base']) and ancestor(p['head'], head)
-                               and equal_tree(d, resume_base, p['base'], ex)]):
+                               and _equal_tree_or_runtime_pin(d, resume_base, p['base'], ex)]):
                 active = _select_active_candidate(
                     partials,
                     lambda cand, rows: _partial_active_plan(d, plan, head, scope, cand, rows,
@@ -688,10 +693,10 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
                 for src, r in reviews:
                     exact = _review_match(d, r, patch, src, head, policy, ex)
                     number = r.get('logical_round', r['round'])
-                    if cap and cap[0] == 'final' and not _stage_allowed(f'review#{number}', cap[1:]):
-                        continue
                     if r.get('commit') and ancestor(r['commit'], head) and r['commit'] not in final_review_commits:
                         final_review_commits.append(r['commit'])
+                    if cap and cap[0] == 'final' and not _stage_allowed(f'review#{number}', cap[1:]):
+                        continue
                     entries.append(_entry(src, f'final:review#{number}', 'adoptable' if exact else 'stale',
                                           'matching_review' if exact else 'review_input_changed',
                                           findings=(r.get('report') or {}).get('findings', []), head=r.get('reviewed')))
@@ -716,7 +721,7 @@ def select_prefix(d, plan, head, sources, boundary=None, *, policy=None):
             if final_clean:
                 next_stage = 'done'
         # A normal implementation start must not hide code already landed above the intended boundary.
-        unexpected = (active is None and next_stage.endswith(':implement') and not equal_tree(
+        unexpected = (active is None and next_stage.endswith(':implement') and not _equal_tree_or_runtime_pin(
             d, resume_base, head, review_exclusions(plan)))
         if unexpected:
             entries.append(_entry(choice, next_stage, 'rejected', 'unattributed_committed_work'))
