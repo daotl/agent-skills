@@ -7,6 +7,15 @@ import shlex
 import subprocess
 
 from acceptance_cli import REV_RE, require
+from adoption_common import (
+    ancestor,
+    blob,
+    journal_paths,
+    names,
+    only_runtime_pin_changed as _only_runtime_pin_changed,
+    review_exclusions,
+    source_verification as _source_verification,
+)
 from adoption_overlap import (
     commits_only_next_module_and_plan,
     other_scope_tokens,
@@ -25,23 +34,6 @@ _UNITS = re.compile(r'^(?P<scope>[^:#\s]+):(?P<stage>[a-z_]+)(?:#(?P<round>[1-9]
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
                                      ensure_ascii=True).encode()).hexdigest()
-
-
-def ancestor(a, b):
-    if not isinstance(a, str) or not REV_RE.fullmatch(a):
-        return False
-    result = subprocess.run(['git', 'merge-base', '--is-ancestor', a, b], capture_output=True)
-    require(result.returncode in (0, 1), 'cannot inspect evidence commit ancestry')
-    return result.returncode == 0
-
-
-def blob(d, rev, path):
-    entry = d.git('--literal-pathspecs', 'ls-tree', rev, '--', str(path))
-    if not entry:
-        return None
-    mode, kind, oid = entry.split('\t', 1)[0].split()
-    require(kind == 'blob' and mode in ('100644', '100755'), f'invalid evidence path: {path}')
-    return oid
 
 
 def approved_text(d, rev, plan):
@@ -72,19 +64,6 @@ def partition_origin(d, partition):
     return partition.get('historical_base', d.partition_base(partition))
 
 
-def names(partition):
-    return [','.join(m['refs']) for m in partition['modules']]
-
-
-def journal_paths(plan):
-    return {str(p) for p in wc.plan_journal_paths(plan)}
-
-
-def review_exclusions(plan):
-    # These files are independently approved/audited; only adoption may compare across them.
-    return journal_paths(plan) | {str(plan), str(plan.with_name(plan.stem + '-review.md'))}
-
-
 def pathspec(exclusions):
     return ['--', '.', *(f':(exclude,literal){p}' for p in sorted(exclusions))]
 
@@ -99,27 +78,6 @@ def patch_summary(d, base, head, exclusions):
     paths = d.git_paths('diff', '--no-renames', '--name-only', '-z', base, head, *pathspec(exclusions))
     return dict(base=base, head=head, sha256=hashlib.sha256(patch).hexdigest(),
                 paths=sorted(paths), excludes=sorted(exclusions))
-
-
-def _only_runtime_pin_changed(d, base, head):
-    path = 'skills-lock.json'
-    def parts(rev):
-        oid = blob(d, rev, path)
-        if oid is None:
-            return None
-        data = json.loads(subprocess.check_output(['git', 'cat-file', 'blob', oid]))
-        skill = data['skills']['execute-plan']
-        if (skill.get('source') != 'daotl/agent-skills' or skill.get('sourceType') != 'github'
-                or skill.get('skillPath') != 'skills/execute-plan/SKILL.md'):
-            return None
-        for key in ('commit', 'ref', 'computedHash'):
-            skill.pop(key, None)
-        return data
-    try:
-        prior = parts(base)
-        return prior is not None and prior == parts(head)
-    except (KeyError, TypeError, ValueError):
-        return False
 
 
 def equal_tree(d, a, b, excluded):
@@ -185,36 +143,6 @@ def _review_policy_ok(d, source, reviewed, head, policy, report, *, source_polic
     return True
 
 
-def _source_verification(d, source, scope):
-    arts = source.get('artifacts') or {}
-    current = source.get('scope') or {}
-    if current.get('scope') == scope:
-        base = current.get('base')
-        verified = arts.get('verified') or arts.get('impl-verified')
-        verified_at = verified[2] if isinstance(verified, list) and len(verified) == 3 and verified[:2] == [scope, base] else None
-        record = arts.get('verification')
-        impl = arts.get('impl-verified')
-        hint = (arts.get('impl-handoff') or {}).get('impl_head')
-        if hint and impl == [scope, base, hint]:
-            implemented_at = hint
-        else:
-            implemented_at = verified_at
-        if verified_at and d.pm.saved_verification(record, scope, base, verified_at):
-            return dict(scope=scope, base=base, implemented=implemented_at, verified=verified_at, verification=record,
-                        simplify=arts.get('simplify'), handoff=arts.get('impl-handoff'), kind='driver-verification')
-        delivery = source.get('implementation') or {}
-        if delivery.get('scope') == scope and delivery.get('base') == base:
-            return dict(scope=scope, base=base, implemented=delivery['head'], verified=None,
-                        verification=None, simplify=None, handoff=None, kind='implementation-delivery')
-    # Completed modules rotate the live verification/scope files. Use the matching committed review intent.
-    for review in reversed(source.get('reviews') or []):
-        if review.get('scope') == scope and review.get('outcome') == 'clean' and review.get('verification'):
-            return dict(scope=scope, base=review['base'], implemented=review['reviewed'], verified=review['reviewed'],
-                        verification=review['verification'], simplify=review.get('simplify'), handoff=None,
-                        kind='committed-review-verification')
-    return None
-
-
 def _own_unit_changed(current, old, scope):
     _, new_u, _ = current
     _, old_u, _ = old
@@ -246,14 +174,6 @@ def _shared_plan_diff(old_parts, new_parts, *, plan, old_rev, new_rev):
         lineterm='',
     ))
     return '\n'.join(lines) + ('\n' if lines else '')
-
-
-def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
-    return commits_only_next_module_and_plan(
-        d, plan, source, scope, commit, head,
-        ancestor_fn=ancestor, source_verification_fn=_source_verification,
-        runtime_pin_only_fn=_only_runtime_pin_changed,
-    )
 
 
 def _matching_partition(d, plan, current, source):
@@ -493,7 +413,7 @@ def _clean_candidates(d, plan, head, scope, resume_base, current, sources, polic
                 continue
             overlapping = bool(d.git('--literal-pathspecs', 'log', '--format=%H', '--full-history',
                                      f'{commit}..{head}', '--', *paths))
-            if overlapping and not _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
+            if overlapping and not commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
                 continue
             historical_patch = patch_summary(d, base, reviewed, journal_paths(plan))['sha256']
             if (review.get('patch_sha256') != historical_patch
