@@ -1304,11 +1304,16 @@ def retire_proof(prior, changes, reviewed):
     return updated
 
 
+HISTORICAL_PROOF_PREFIX = 'Historical superseded proof at '
+HISTORICAL_PROOF_SUFFIX = ' (not current proof): '
+PRIOR_OBSERVATION_PREFIX = 'Prior untrusted observation (not current proof): '
+
+
 def _historical_lines(structured):
     for item in structured.get('superseded', []):
         entry = item['entry']
         facts = ', '.join(f'{key}={quote_untrusted(value)}' for key, value in entry.items() if value)
-        yield f"Historical superseded proof at {item['sha'][:12]} (not current proof): {facts}"
+        yield f"{HISTORICAL_PROOF_PREFIX}{item['sha'][:12]}{HISTORICAL_PROOF_SUFFIX}{facts}"
 
 
 def merge_evidence(prior_ev, new_ev):
@@ -1486,7 +1491,7 @@ def format_summary(structured):
                                if observation.get(k)}
             text = (', '.join(f'{k}={quote_untrusted(v)}' for k, v in observation.items())
                     if isinstance(observation, dict) else quote_untrusted(observation))
-            parts.append('Prior untrusted observation (not current proof): ' + text)
+            parts.append(PRIOR_OBSERVATION_PREFIX + text)
     return '; '.join(parts)
 
 

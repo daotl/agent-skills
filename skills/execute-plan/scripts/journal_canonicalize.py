@@ -8,8 +8,8 @@ import verification_evidence as ve
 
 
 _KV_SEGMENT_RE = re.compile(
-    r'(?:Historical superseded proof at [0-9a-f]{12} \(not current proof\): '
-    r'|Prior untrusted observation \(not current proof\): )'
+    rf'(?:{re.escape(ve.HISTORICAL_PROOF_PREFIX)}[0-9a-f]{{12}}{re.escape(ve.HISTORICAL_PROOF_SUFFIX)}'
+    rf'|{re.escape(ve.PRIOR_OBSERVATION_PREFIX)})'
 )
 _KV_KEY_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=')
 
@@ -85,7 +85,7 @@ def canonicalize_summary_line(line, *, evidence=None, prefix):
         if match.start() > 0 and body[match.start() - 2:match.start()] != '; ':
             continue
         seg = match.group(0)
-        if seg.startswith('Historical superseded proof '):
+        if seg.startswith(ve.HISTORICAL_PROOF_PREFIX):
             expected_cmds = sup_cmds[sup_idx] if sup_idx < len(sup_cmds) else None
             sup_idx += 1
         else:

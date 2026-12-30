@@ -577,13 +577,15 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
             'fix(U1): align with U2,U3', 'U2,U3', other_scopes=grouped_others,
         ))
 
-        # Lowercase conventional-commit header matching another capitalized deliverable scope is rejected.
-        self.assertFalse(overlap.subject_attributes_scope(
-            'fix(auth): align shared helper with Billing', 'Billing', other_scopes=('Auth',),
-        ))
-        self.assertFalse(overlap.subject_attributes_scope(
-            'fix(auth)!: breaking tweak for Billing', 'Billing', other_scopes=('Auth',),
-        ))
+        # Lowercase conventional-commit header matching another capitalized or slash-bearing deliverable scope is rejected.
+        for bad_hdr, sc, others in (
+            ('fix(auth): align shared helper with Billing', 'Billing', ('Auth',)),
+            ('fix(auth)!: breaking tweak for Billing', 'Billing', ('Auth',)),
+            ('fix(auth and billing): align Billing', 'Billing', ('Auth',)),
+            ('fix(auth billing): align Billing', 'Billing', ('Auth',)),
+            ('fix(api/v2): align with Api/V1', 'Api/V1', ('Api/V2',)),
+        ):
+            self.assertFalse(overlap.subject_attributes_scope(bad_hdr, sc, other_scopes=others), bad_hdr)
         self.assertTrue(overlap.subject_attributes_scope(
             'fix(billing): tighten Billing check', 'Billing', other_scopes=('Auth',),
         ))
@@ -593,6 +595,10 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
         plan3 = '### U1. First\nOne.\n### U2. Second\nTwo.\n### U3. Third\nThree.\n'
         groups3 = [dict(refs=[u], reason='scope', acceptance=f'check {u}') for u in ('U1', 'U2', 'U3')]
         self.plan.write_text(plan3)
+        Path('skills-lock.json').write_text(
+            '{"skills":{"execute-plan":{"source":"daotl/agent-skills","sourceType":"github",'
+            '"skillPath":"skills/execute-plan/SKILL.md","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}\n'
+        )
         base3 = self.commit('three-unit plan')
         Path('shared.py').write_text('val = 1\n')
         u1_v = self.commit('implement U1')
@@ -667,3 +673,34 @@ class AdoptionLedgerOverlapTest(unittest.TestCase):
         bad_unrec_final = ledger.select_prefix(driver, self.plan, final_fix, [src_unrec_final], None, policy={})
         self.assertFalse(bad_unrec_final['available'])
         self.assertEqual(bad_unrec_final['completed'], {})
+
+        # Positive 3 & Negative: plan-review (<plan>-review.md) commit after final-plan review is allowed,
+        # and runtime-only skills-lock.json bump in source_head..head (alongside (U3) fix) is allowed while
+        # tampered skills-lock.json fails closed.
+        plan_rev_log = self.plan.with_name(self.plan.stem + '-review.md')
+        driver.git('checkout', '-q', '-b', 'plan-review-and-pin-tail', final_fix)
+        plan_rev_log.write_text('Plan review notes\n')
+        after_plan_rev = self.commit('plan review: record notes')
+        ok_plan_rev = ledger.select_prefix(driver, self.plan, after_plan_rev, [src_final], None, policy={})
+        self.assertTrue(ok_plan_rev['available'])
+        self.assertEqual(ok_plan_rev['completed'], {'U1': u1_c, 'U2': u2_c, 'U3': u3_c})
+
+        driver.git('checkout', '-q', '-b', 'pin-bump-tail', u3_fix)
+        Path('skills-lock.json').write_text(
+            '{"skills":{"execute-plan":{"source":"daotl/agent-skills","sourceType":"github",'
+            '"skillPath":"skills/execute-plan/SKILL.md","commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}\n'
+        )
+        pin_bump = self.commit('chore: bump execute-plan runtime pin')
+        ok_pin = ledger.select_prefix(driver, self.plan, pin_bump, [src_chain], None, policy={})
+        self.assertTrue(ok_pin['available'])
+        self.assertEqual(ok_pin['completed'], {'U1': u1_c, 'U2': u2_c})
+        self.assertEqual(ok_pin['active']['imports'], [u3_fix, pin_bump])
+
+        Path('skills-lock.json').write_text(
+            '{"skills":{"execute-plan":{"source":"evil/repo","sourceType":"github",'
+            '"skillPath":"skills/execute-plan/SKILL.md","commit":"cccccccccccccccccccccccccccccccccccccccc"}}}\n'
+        )
+        bad_pin = self.commit('chore: tamper skills-lock source')
+        bad_pin_res = ledger.select_prefix(driver, self.plan, bad_pin, [src_chain], None, policy={})
+        self.assertFalse(bad_pin_res['available'])
+        self.assertEqual(bad_pin_res['completed'], {})

@@ -252,6 +252,7 @@ def _commits_only_next_module_and_plan(d, plan, source, scope, commit, head):
     return commits_only_next_module_and_plan(
         d, plan, source, scope, commit, head,
         ancestor_fn=ancestor, source_verification_fn=_source_verification,
+        runtime_pin_only_fn=_only_runtime_pin_changed,
     )
 
 
